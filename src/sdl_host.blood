@@ -396,7 +396,7 @@ pub fn run_interactive(
         }
 
         m.render_rgba(mut rgba)
-        u64x.osd.render(mut rgba, m.bus.char_rom, osd, joy_mode, warp)
+        u64x.osd.render(mut rgba, m.bus.char_rom, osd, joy_mode, warp, m.bus.drive.activity())
         osd.tick()
         SdlHost.present(rgba, pitch)
 

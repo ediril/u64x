@@ -11,7 +11,7 @@ test "OSD renders toast pill and expires cleanly after TOAST_FRAMES ticks" {
     let osd = OsdState.new("A")
     assert osd.toast_frames == TOAST_FRAMES
 
-    render(mut rgba, char_rom, osd, 1u8, false)
+    render(mut rgba, char_rom, osd, 1u8, false, u64x.drive.DriveActivity.idle())
     // Toast pill border at (10, FB_H - 28) = (10, 244) must be drawn in border color
     let border_off = (244u64 * FB_W + 10u64) * 4u64
     assert rgba[border_off] == BORDER_R
@@ -27,7 +27,7 @@ test "OSD renders toast pill and expires cleanly after TOAST_FRAMES ticks" {
     }
     assert osd.toast_frames == 0u64
     let rgba2 = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
-    render(mut rgba2, char_rom, osd, 1u8, false)
+    render(mut rgba2, char_rom, osd, 1u8, false, u64x.drive.DriveActivity.idle())
     assert rgba2[border_off] == 0u8
 }
 
@@ -39,7 +39,7 @@ test "OSD controls overlay composites centered panel with border and text" {
     let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
     let osd = OsdState.new("")
     osd.show_help = true
-    render(mut rgba, char_rom, osd, 0u8, true)
+    render(mut rgba, char_rom, osd, 0u8, true, u64x.drive.DriveActivity.idle())
 
     // Centered 332x178 panel starts at x=(384-332)/2=26, y=(272-178)/2=47
     let corner = (47u64 * FB_W + 26u64) * 4u64
@@ -47,4 +47,23 @@ test "OSD controls overlay composites centered panel with border and text" {
     // Interior header 'U' starts at (26+10, 47+9) = (36, 56)
     let hdr_px = (56u64 * FB_W + 36u64) * 4u64
     assert rgba[hdr_px] == TEXT_R
+}
+
+test "OSD 1541 drive activity badge draws red LED when active and hides when idle" {
+    let char_rom = Vec.filled<u8>(u64x.bus.CHARGEN_ROM_SIZE, 0u8)
+    let osd = OsdState.new("")
+    let active = u64x.drive.DriveActivity { active: true, led_on: true, motor_on: true, track: 28u8 }
+
+    let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    render(mut rgba, char_rom, osd, 1u8, false, active)
+    // Bottom-right 66x18 badge at x=308, y=244; LED dot center at (317, 252)
+    let led_off = (252u64 * FB_W + 317u64) * 4u64
+    assert rgba[led_off] == LED_RED_R
+    assert rgba[led_off + 1u64] == LED_RED_G
+    assert rgba[led_off + 2u64] == LED_RED_B
+
+    // Idle drive renders nothing in the bottom-right corner
+    let rgba_idle = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    render(mut rgba_idle, char_rom, osd, 1u8, false, u64x.drive.DriveActivity.idle())
+    assert rgba_idle[led_off] == 0u8
 }

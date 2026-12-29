@@ -148,6 +148,19 @@ impl u64x.bus.CpuBus for Drive1541Bus {
     fn on_interrupt(mut _b: Self, _vector: u16, _clk: u64) -> () {}
 }
 
+/// Observable 1541 drive front-panel state (LED, motor, and current track 1..42).
+@derive(Copy, Eq)
+pub struct DriveActivity {
+    pub active: bool,
+    pub led_on: bool,
+    pub motor_on: bool,
+    pub track: u8,
+}
+
+pub fn DriveActivity.idle() -> DriveActivity {
+    DriveActivity { active: false, led_on: false, motor_on: false, track: 0u8 }
+}
+
 /// Complete Commodore 1541 floppy disk drive (Unit 8).
 pub struct Drive1541 {
     pub cpu: u64x.cpu.Cpu6510,
@@ -233,6 +246,22 @@ pub fn Drive1541.signal_atn(mut d: Drive1541, atn_edge: u8) {
     u64x.via.signal(mut d.bus.via1, mut d.bus.iec, u64x.via.VIA_SIG_CA1, sig)
     if d.bus.via1.irq_active {
         d.int.set_irq(INT_SRC_VIA1, true, d.bus.via1.irq_stamp)
+    }
+}
+
+/// Query observable 1541 front-panel activity (red LED, spindle motor, current track).
+pub fn Drive1541.activity(d: Drive1541) -> DriveActivity {
+    if !d.enabled {
+        return DriveActivity.idle()
+    }
+    let motor_on = (d.bus.rot.byte_ready_active & u64x.gcr.BRA_MOTOR_ON) != 0u8
+    let led_on = (d.bus.via2.via[u64x.via.VIA_PRB] & d.bus.via2.via[u64x.via.VIA_DDRB] & 0x08u8) != 0u8
+    let track = (d.bus.rot.current_half_track / 2u32).to_u8()
+    DriveActivity {
+        active: motor_on || led_on,
+        led_on,
+        motor_on,
+        track,
     }
 }
 

@@ -156,7 +156,7 @@ static void u64x_setup_macos_menu(void) {
     // Machine menu
     id mach_item = u64x_make_menu_item("Machine", nil, NULL, "", 0ULL, 0);
     id mach_menu = u64x_make_submenu("Machine");
-    g_mi_warp = u64x_make_menu_item("Warp Speed", g_menu_target, act, "t", CMD, 6);
+    g_mi_warp = u64x_make_menu_item("Warp Speed", g_menu_target, act, "w", CMD, 6);
     u64x_menu_add(mach_menu, g_mi_warp);
     u64x_menu_add_sep(mach_menu);
     u64x_menu_add(mach_menu, u64x_make_menu_item("Restore (NMI)", g_menu_target, act, "\x08", CMD, 7));
@@ -578,7 +578,7 @@ uint32_t u64x_sdl_queued_audio_bytes(void) {
 //   1                 -> QUIT (window close or Cmd+Q)
 //   4                 -> TOGGLE_JOY (Cmd+J)
 //   5                 -> RESET (Cmd+R)
-//   6                 -> TOGGLE_WARP (Cmd+T)
+//   6                 -> TOGGLE_WARP (Cmd+W)
 //   7                 -> RESTORE_PULSE (Cmd+Backspace or menu)
 //   8                 -> FOCUS_LOST (release all held keys & joystick)
 //   9                 -> SWAP_JOY_PORT (Cmd+Shift+J or Shift+F9)
@@ -621,7 +621,7 @@ int32_t u64x_sdl_poll_event(void) {
                     case SDL_SCANCODE_Q: return 1;
                     case SDL_SCANCODE_J: return (ev.key.keysym.mod & KMOD_SHIFT) ? 9 : 4;
                     case SDL_SCANCODE_R: return 5;
-                    case SDL_SCANCODE_T: return 6;
+                    case SDL_SCANCODE_W: return 6;
                     case SDL_SCANCODE_BACKSPACE: return 7;
                     case SDL_SCANCODE_2: return 10;
                     case SDL_SCANCODE_1: return 11;

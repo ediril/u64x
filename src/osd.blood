@@ -28,6 +28,14 @@ const MUTED_R: u8 = 166u8
 const MUTED_G: u8 = 172u8
 const MUTED_B: u8 = 204u8
 
+const LED_RED_R: u8 = 238u8
+const LED_RED_G: u8 = 62u8
+const LED_RED_B: u8 = 52u8
+
+const LED_AMBER_R: u8 = 232u8
+const LED_AMBER_G: u8 = 168u8
+const LED_AMBER_B: u8 = 56u8
+
 pub const TOAST_FRAMES: u64 = 95u64 // ~1.9 s at 50 Hz PAL
 
 /// Persistent OSD state owned by the interactive frontend loop.
@@ -169,13 +177,45 @@ priv fn draw_help_row(
     draw_text(mut rgba, char_rom, x0 + 128u64, y, desc, TEXT_R, TEXT_G, TEXT_B)
 }
 
-/// Composite active OSD elements (controls overlay and/or toast pill) onto `rgba`.
+priv fn draw_led_dot(mut rgba: [u8], x0: u64, y0: u64, r: u8, g: u8, b: u8) {
+    for dy in 0..6u64 {
+        for dx in 0..6u64 {
+            let is_corner = (dx == 0u64 || dx == 5u64) && (dy == 0u64 || dy == 5u64)
+            if !is_corner {
+                set_pixel(mut rgba, x0 + dx, y0 + dy, r, g, b)
+            }
+        }
+    }
+}
+
+priv fn draw_drive_badge(mut rgba: [u8], char_rom: [u8], drive_act: u64x.drive.DriveActivity) {
+    let pw: u64 = 66u64
+    let ph: u64 = 18u64
+    let px: u64 = FB_W - pw - 10u64
+    let py: u64 = FB_H - ph - 10u64
+    draw_panel(mut rgba, px, py, pw, ph)
+
+    if drive_act.led_on {
+        draw_led_dot(mut rgba, px + 7u64, py + 6u64, LED_RED_R, LED_RED_G, LED_RED_B)
+    } else {
+        draw_led_dot(mut rgba, px + 7u64, py + 6u64, LED_AMBER_R, LED_AMBER_G, LED_AMBER_B)
+    }
+
+    let trk = drive_act.track
+    let tens = trk / 10u8
+    let ones = trk % 10u8
+    let label = "8:T${tens}${ones}"
+    draw_text(mut rgba, char_rom, px + 18u64, py + 5u64, label, TEXT_R, TEXT_G, TEXT_B)
+}
+
+/// Composite active OSD elements (controls overlay, toast pill, 1541 drive LED) onto `rgba`.
 pub fn render(
     mut rgba: [u8],
     char_rom: [u8],
     osd: OsdState,
     joy_mode: u8,
     warp: bool,
+    drive_act: u64x.drive.DriveActivity,
 ) {
     if osd.show_help {
         let pw: u64 = 332u64
@@ -203,7 +243,7 @@ pub fn render(
         draw_help_row(mut rgba, char_rom, lx, py + 43u64, "CMD+J / F9", "JOYSTICK ON/OFF")
         draw_help_row(mut rgba, char_rom, lx, py + 56u64, "CMD+SHF+J", "SWAP PORT 2 / 1")
         draw_help_row(mut rgba, char_rom, lx, py + 69u64, "CMD+2 / 1 / 0", "PORT 2 / 1 / KEYS")
-        draw_help_row(mut rgba, char_rom, lx, py + 82u64, "CMD+T / F12", "WARP SPEED")
+        draw_help_row(mut rgba, char_rom, lx, py + 82u64, "CMD+W / F12", "WARP SPEED")
         draw_help_row(mut rgba, char_rom, lx, py + 95u64, "CMD+DEL / F10", "RESTORE (NMI)")
         draw_help_row(mut rgba, char_rom, lx, py + 108u64, "CMD+R / F11", "HARDWARE RESET")
         draw_help_row(mut rgba, char_rom, lx, py + 121u64, "CMD+/", "SHOW/HIDE HELP")
@@ -221,5 +261,9 @@ pub fn render(
         let ty: u64 = FB_H - th - 10u64
         draw_panel(mut rgba, tx, ty, clamped_w, th)
         draw_text(mut rgba, char_rom, tx + 8u64, ty + 5u64, osd.toast_text, TEXT_R, TEXT_G, TEXT_B)
+    }
+
+    if drive_act.active {
+        draw_drive_badge(mut rgba, char_rom, drive_act)
     }
 }
