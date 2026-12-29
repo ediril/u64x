@@ -20,4 +20,5 @@ tmp-*.md
 *.dylib
 *.a
 *.wasm
+*.prg
 /u64x
