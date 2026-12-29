@@ -1,0 +1,259 @@
+// Cycle-accurate Commodore 1541 disk drive (6502 CPU via u64x.cpu, 2 KB RAM,
+// 16 KB DOS ROM, VIA 1 IEC, VIA 2 GCR disk controller, PAL 16.16 clock sync).
+//
+// Ported from TRX64 crates/trx64-core/src/drive.rs (GPL-3.0-or-later),
+// matching VICE drive/iec/memiec.c and drive/drivecpu.c (GPL-2.0-or-later).
+
+namespace u64x.drive
+
+pub const DRIVE_RAM_SIZE: u64 = 2048u64
+pub const DRIVE_ROM_SIZE: u64 = 16384u64
+// VICE drivesync.c: floor(65536 * 1_000_000 / 985_248) = 66517 for PAL
+pub const PAL_SYNC_FACTOR: u32 = 66517u32
+
+const INT_SRC_VIA1: u64 = 0u64
+const INT_SRC_VIA2: u64 = 1u64
+
+/// 1541 internal bus implementing `u64x.bus.CpuBus` so the drive reuses the
+/// verified cycle-exact `u64x.cpu` core directly.
+pub struct Drive1541Bus {
+    pub ram: Vec<u8>,
+    pub rom: Vec<u8>, // 16 KB DOS ROM mapped at $C000-$FFFF
+    pub via1: u64x.via.ViaContext,
+    pub via2: u64x.via.ViaContext,
+    pub iec: u64x.iec.IecBus,
+    pub rot: u64x.gcr.Rotation,
+    pub cpu_last_data: u8,
+    pub clk: u64,
+}
+
+pub fn Drive1541Bus.new() -> Drive1541Bus {
+    let via1 = u64x.via.ViaContext.new()
+    let via2 = u64x.via.ViaContext.new()
+    via1.write_offset = 0u64
+    via2.write_offset = 0u64
+    Drive1541Bus {
+        ram: Vec.filled<u8>(DRIVE_RAM_SIZE, 0u8),
+        rom: Vec.filled<u8>(DRIVE_ROM_SIZE, 0u8),
+        via1,
+        via2,
+        iec: u64x.iec.IecBus.new(),
+        rot: u64x.gcr.Rotation.new(),
+        cpu_last_data: 0u8,
+        clk: 0u64,
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn Drive1541Bus.mem_read(mut b: Drive1541Bus, addr: u16) -> u8 {
+    if addr >= 0xC000u16 {
+        let v = b.rom[(addr - 0xC000u16).to_u64()]
+        b.cpu_last_data = v
+        return v
+    }
+    if addr >= 0x8000u16 {
+        // $8000-$BFFF open bus on 1541 (reads 0 on stock 32 KB ROM mirror)
+        b.cpu_last_data = 0u8
+        return 0u8
+    }
+    let page = (addr >> 8u16) & 0x1Fu16
+    if page >= 0x18u16 && page <= 0x1Bu16 {
+        b.via1.clk = b.clk
+        let v = u64x.via.read(mut b.via1, mut b.iec, addr)
+        b.cpu_last_data = v
+        return v
+    }
+    if page >= 0x1Cu16 && page <= 0x1Fu16 {
+        b.via2.clk = b.clk
+        let v = u64x.via.read(mut b.via2, mut b.rot, addr)
+        b.cpu_last_data = v
+        return v
+    }
+    if page < 0x08u16 {
+        let v = b.ram[(addr & 0x07FFu16).to_u64()]
+        b.cpu_last_data = v
+        return v
+    }
+    b.cpu_last_data
+}
+
+@overflow(wrap)
+@inline
+priv fn Drive1541Bus.mem_write(mut b: Drive1541Bus, addr: u16, value: u8) {
+    b.cpu_last_data = value
+    if addr >= 0x8000u16 {
+        return
+    }
+    let page = (addr >> 8u16) & 0x1Fu16
+    if page >= 0x18u16 && page <= 0x1Bu16 {
+        b.via1.clk = b.clk
+        u64x.via.store(mut b.via1, mut b.iec, addr, value)
+    } else if page >= 0x1Cu16 && page <= 0x1Fu16 {
+        b.via2.clk = b.clk
+        u64x.via.store(mut b.via2, mut b.rot, addr, value)
+    } else if page < 0x08u16 {
+        b.ram[(addr & 0x07FFu16).to_u64()] = value
+    }
+}
+
+impl u64x.bus.CpuBus for Drive1541Bus {
+    fn read_raw(mut b: Self, addr: u16) -> u8 { b.mem_read(addr) }
+    fn write_raw(mut b: Self, addr: u16, value: u8) -> () { b.mem_write(addr, value) }
+    fn read_raw_fetch(mut b: Self, addr: u16) -> u8 { b.mem_read(addr) }
+    fn read_raw_dummy(mut b: Self, addr: u16) -> u8 { b.mem_read(addr) }
+    fn write_raw_dummy(mut b: Self, addr: u16, value: u8) -> () { b.mem_write(addr, value) }
+
+    fn check_ba(mut _b: Self, mut _last_opcode_info: u32, _check_ba_low: bool) -> u64 { 0u64 }
+
+    fn vic_cycle(mut b: Self, clk: u64) -> () {
+        b.clk = clk
+        b.via1.clk = clk
+        b.via2.clk = clk
+    }
+
+    fn process_alarms(mut b: Self, clk: u64) -> () {
+        if clk > b.via1.next_alarm_clk {
+            b.via1.clk = clk
+            u64x.via.run_pending_alarms(mut b.via1, clk, 0u64)
+        }
+        if clk > b.via2.next_alarm_clk {
+            b.via2.clk = clk
+            u64x.via.run_pending_alarms(mut b.via2, clk, 0u64)
+        }
+    }
+
+    fn drain_cia_int(mut b: Self, mut int: u64x.cpu.IntStatus) -> () {
+        int.set_irq(INT_SRC_VIA1, b.via1.irq_active, if b.via1.irq_active { b.via1.irq_stamp } else { b.clk })
+        int.set_irq(INT_SRC_VIA2, b.via2.irq_active, if b.via2.irq_active { b.via2.irq_stamp } else { b.clk })
+    }
+
+    fn vic_irq_line(_b: Self) -> bool { false }
+    fn restore_nmi_press(mut _b: Self, _clk: u64) -> bool { false }
+
+    fn poll_set_overflow(mut b: Self, clk: u64) -> bool {
+        let fired = b.via2.pending_set_overflow
+        b.via2.pending_set_overflow = false
+        if b.rot.image.loaded {
+            b.rot.rotate_disk(clk)
+            if b.rot.byte_ready_edge != 0u8 {
+                b.rot.byte_ready_edge = 0u8
+                fired = true
+            }
+        }
+        fired
+    }
+
+    fn cpu_reset(mut _b: Self) -> () {}
+    fn on_interrupt(mut _b: Self, _vector: u16, _clk: u64) -> () {}
+}
+
+/// Complete Commodore 1541 floppy disk drive (Unit 8).
+pub struct Drive1541 {
+    pub cpu: u64x.cpu.Cpu6510,
+    pub int: u64x.cpu.IntStatus,
+    pub bus: Drive1541Bus,
+    pub rom_loaded: bool,
+    pub enabled: bool,
+    pub c64_clk_ref: u64,
+    pub sync_accum: u32,
+    pub sync_factor: u32,
+    pub stop_clk: u64,
+}
+
+pub fn Drive1541.new() -> Drive1541 {
+    Drive1541 {
+        cpu: u64x.cpu.Cpu6510.new(),
+        int: u64x.cpu.IntStatus.new(),
+        bus: Drive1541Bus.new(),
+        rom_loaded: false,
+        enabled: false,
+        c64_clk_ref: 0u64,
+        sync_accum: 0u32,
+        sync_factor: PAL_SYNC_FACTOR,
+        stop_clk: 0u64,
+    }
+}
+
+/// Load a 16 KB Commodore 1541 DOS ROM image and enable the drive.
+pub fn Drive1541.load_rom(mut d: Drive1541, data: [u8]) fails { u64x.bus.RomSizeError } {
+    if data.len() != DRIVE_ROM_SIZE {
+        fail u64x.bus.RomSizeError { slot: "DOS1541", expected: DRIVE_ROM_SIZE, actual: data.len() }
+    }
+    for i in 0..DRIVE_ROM_SIZE {
+        d.bus.rom[i] = data[i]
+    }
+    d.rom_loaded = true
+    d.enabled = true
+    d.bus.iec.drive_enabled = true
+}
+
+/// Mount a `.d64` image into the 1541 drive (GCR-encodes all tracks immediately).
+pub fn Drive1541.attach_d64(mut d: Drive1541, data: [u8]) fails { u64x.gcr.D64Error } {
+    let img = u64x.gcr.GcrImage.from_d64(data)?
+    d.bus.rot.attach(move img, d.cpu.clk)
+}
+
+/// Reset 1541 RAM, VIAs, IEC bus state, rotation head, and CPU to DOS reset vector (`$FFFC/$FFFD`).
+pub fn Drive1541.reset(mut d: Drive1541) {
+    for i in 0..DRIVE_RAM_SIZE {
+        d.bus.ram[i] = 0u8
+    }
+    d.bus.clk = 0u64
+    d.bus.via1.clk = 0u64
+    d.bus.via2.clk = 0u64
+    d.bus.iec.reset()
+    d.bus.iec.drive_enabled = d.enabled
+    u64x.via.reset(mut d.bus.via1, mut d.bus.iec)
+    u64x.via.reset(mut d.bus.via2, mut d.bus.rot)
+    d.bus.rot.reset()
+    d.bus.cpu_last_data = 0u8
+    d.int.reset()
+    d.c64_clk_ref = 0u64
+    d.sync_accum = 0u32
+    d.stop_clk = 0u64
+
+    if d.rom_loaded {
+        let lo = d.bus.rom[0x3FFCu64].to_u16()
+        let hi = d.bus.rom[0x3FFDu64].to_u16()
+        d.cpu.reset_to(lo | (hi << 8u16))
+    } else {
+        d.cpu.reset_to(0x0000u16)
+    }
+}
+
+/// Deliver an ATN edge from C64 CIA2 `$DD00` to 1541 VIA1 CA1 at the current drive clock.
+@inline
+pub fn Drive1541.signal_atn(mut d: Drive1541, atn_edge: u8) {
+    if !d.enabled || atn_edge == u64x.iec.ATN_EDGE_NONE {
+        return
+    }
+    d.bus.via1.clk = d.cpu.clk
+    let sig = if atn_edge == u64x.iec.ATN_EDGE_RISE { u64x.via.VIA_SIG_RISE } else { u64x.via.VIA_SIG_FALL }
+    u64x.via.signal(mut d.bus.via1, mut d.bus.iec, u64x.via.VIA_SIG_CA1, sig)
+    if d.bus.via1.irq_active {
+        d.int.set_irq(INT_SRC_VIA1, true, d.bus.via1.irq_stamp)
+    }
+}
+
+/// Catch the 1 MHz 1541 drive CPU up to the C64 master clock `c64_clk` (16.16 fixed-point sync).
+@overflow(wrap)
+pub fn Drive1541.catch_up(mut d: Drive1541, c64_clk: u64) {
+    if !d.enabled || !d.rom_loaded || c64_clk <= d.c64_clk_ref {
+        return
+    }
+    let delta_c64 = c64_clk - d.c64_clk_ref
+    d.c64_clk_ref = c64_clk
+
+    // Accumulate delta_c64 * sync_factor (16.16 fixed point)
+    let prod = d.sync_accum.to_u64() + delta_c64 * d.sync_factor.to_u64()
+    d.sync_accum = (prod & 0xFFFFu64).to_u32()
+    d.stop_clk += prod >> 16u64
+
+    while d.cpu.clk < d.stop_clk {
+        let st = u64x.cpu.execute(mut d.cpu, mut d.bus, mut d.int)
+        if st == .Jammed {
+            break
+        }
+    }
+}

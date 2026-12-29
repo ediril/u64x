@@ -45,6 +45,10 @@ pub trait CpuBus {
     /// True once per RESTORE key press edge at `clk`.
     fn restore_nmi_press(mut b: Self, clk: u64) -> bool;
 
+    /// True when the CPU `/SO` (Set Overflow) pin latched a rising edge (1541 VIA2 byte-ready).
+    /// Always `false` on the C64 main CPU (inlined out by LLVM).
+    fn poll_set_overflow(mut b: Self, clk: u64) -> bool;
+
     /// Host callback invoked during `IK_RESET` dispatch.
     fn cpu_reset(mut b: Self) -> ();
 

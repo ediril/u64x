@@ -1,0 +1,751 @@
+// MOS 6522 VIA core + 1541 VIA 1 (IEC) and VIA 2 (disk controller) backends.
+//
+// Ported from TRX64 crates/trx64-core/src/viacore.rs (GPL-3.0-or-later),
+// matching VICE core/viacore.c, drive/iec/via1d1541.c, and drive/iecieee/via2d.c
+// (GPL-2.0-or-later).
+
+namespace u64x.via
+
+// Register indices (via.h)
+pub const VIA_PRB: u64 = 0u64
+pub const VIA_PRA: u64 = 1u64
+pub const VIA_DDRB: u64 = 2u64
+pub const VIA_DDRA: u64 = 3u64
+pub const VIA_T1CL: u64 = 4u64
+pub const VIA_T1CH: u64 = 5u64
+pub const VIA_T1LL: u64 = 6u64
+pub const VIA_T1LH: u64 = 7u64
+pub const VIA_T2CL: u64 = 8u64
+pub const VIA_T2LL: u64 = 8u64
+pub const VIA_T2CH: u64 = 9u64
+pub const VIA_T2LH: u64 = 9u64
+pub const VIA_SR: u64 = 10u64
+pub const VIA_ACR: u64 = 11u64
+pub const VIA_PCR: u64 = 12u64
+pub const VIA_IFR: u64 = 13u64
+pub const VIA_IER: u64 = 14u64
+pub const VIA_PRA_NHS: u64 = 15u64
+
+// IFR / IER bits
+pub const VIA_IM_IRQ: u8 = 0x80u8
+pub const VIA_IM_T1: u8 = 0x40u8
+pub const VIA_IM_T2: u8 = 0x20u8
+pub const VIA_IM_CB1: u8 = 0x10u8
+pub const VIA_IM_CB2: u8 = 0x08u8
+pub const VIA_IM_SR: u8 = 0x04u8
+pub const VIA_IM_CA1: u8 = 0x02u8
+pub const VIA_IM_CA2: u8 = 0x01u8
+
+// ACR masks
+const VIA_ACR_T1_FREE_RUN: u8 = 0x40u8
+const VIA_ACR_T1_PB7_USED: u8 = 0x80u8
+const VIA_ACR_T2_CONTROL: u8 = 0x20u8
+const VIA_ACR_T2_COUNTPB6: u8 = 0x20u8
+const VIA_ACR_SR_CONTROL: u8 = 0x1Cu8
+const VIA_ACR_SR_DISABLED: u8 = 0x00u8
+
+// PCR masks
+const VIA_PCR_CA1_CONTROL: u8 = 0x01u8
+const VIA_PCR_CA2_CONTROL: u8 = 0x0Eu8
+const VIA_PCR_CA2_I_OR_O: u8 = 0x08u8
+const VIA_PCR_CA2_INPUT: u8 = 0x00u8
+const VIA_PCR_CA2_LOW_OUTPUT: u8 = 0x0Cu8
+const VIA_PCR_CA2_HIGH_OUTPUT: u8 = 0x0Eu8
+const VIA_PCR_CB2_CONTROL: u8 = 0xE0u8
+const VIA_PCR_CB2_I_OR_O: u8 = 0x80u8
+const VIA_PCR_CB2_INPUT: u8 = 0x00u8
+const VIA_PCR_CB2_LOW_OUTPUT: u8 = 0xC0u8
+
+// Signal lines & edges
+pub const VIA_SIG_CA1: u8 = 0u8
+pub const VIA_SIG_CA2: u8 = 1u8
+pub const VIA_SIG_FALL: u8 = 0u8
+pub const VIA_SIG_RISE: u8 = 1u8
+
+// Alarm slots
+const ALM_T1_ZERO: u64 = 0u64
+const ALM_T2_ZERO: u64 = 1u64
+const ALM_T2_UFLOW: u64 = 2u64
+const FULL_CYCLE_2: u64 = 2u64
+pub const CLOCK_MAX: u64 = 18446744073709551615u64
+
+/// Board-specific pin hooks implemented directly by `IecBus` (VIA1) and `Rotation` (VIA2).
+pub trait ViaBackend {
+    fn set_ca2(mut b: Self, mut ctx: ViaContext, state: u32) -> ();
+    fn set_cb2(mut b: Self, mut ctx: ViaContext, state: u32) -> ();
+    fn store_pra(mut b: Self, mut ctx: ViaContext, byte: u8, oldpa: u8) -> ();
+    fn store_prb(mut b: Self, mut ctx: ViaContext, byte: u8, oldpb: u8) -> ();
+    fn store_pcr(mut b: Self, mut ctx: ViaContext, byte: u8) -> ();
+    fn read_pra(mut b: Self, ctx: ViaContext) -> u8;
+    fn read_prb(mut b: Self, ctx: ViaContext) -> u8;
+}
+
+/// MOS 6522 VIA state (VICE `via_context_t`).
+pub struct ViaContext {
+    pub via: [u8; 16],
+    pub ifr: u8,
+    pub ier: u8,
+    pub tal: u16,
+    pub t2cl: u8,
+    pub t2ch: u8,
+    pub t1reload: u64,
+    pub t2zero: u64,
+    pub t1zero: u64,
+    pub t2xx00: bool,
+    pub t1_pb7: u8,
+    pub oldpa: u8,
+    pub oldpb: u8,
+    pub ca2_out_state: bool,
+    pub cb2_out_state: bool,
+    pub t2_irq_allowed: bool,
+    pub last_read: u8,
+    pub clk: u64,
+    pub write_offset: u64,
+    // Compact 3-alarm schedule (T1Zero, T2Zero, T2Underflow)
+    pub alarm_clks: [u64; 3],
+    pub next_alarm_clk: u64,
+    // IRQ line mirror & VIA2 set-overflow latch
+    pub irq_active: bool,
+    pub irq_stamp: u64,
+    pub pending_set_overflow: bool,
+}
+
+pub fn ViaContext.new() -> ViaContext {
+    ViaContext {
+        via: [0u8; 16],
+        ifr: 0u8,
+        ier: 0u8,
+        tal: 0xFFFFu16,
+        t2cl: 0xFFu8,
+        t2ch: 0xFFu8,
+        t1reload: 0u64,
+        t2zero: 0u64,
+        t1zero: 0u64,
+        t2xx00: false,
+        t1_pb7: 0x80u8,
+        oldpa: 0u8,
+        oldpb: 0u8,
+        ca2_out_state: true,
+        cb2_out_state: true,
+        t2_irq_allowed: false,
+        last_read: 0u8,
+        clk: 0u64,
+        write_offset: 0u64,
+        alarm_clks: [CLOCK_MAX; 3],
+        next_alarm_clk: CLOCK_MAX,
+        irq_active: false,
+        irq_stamp: CLOCK_MAX,
+        pending_set_overflow: false,
+    }
+}
+
+@inline
+priv fn ViaContext.update_next_alarm(mut ctx: ViaContext) {
+    let best = ctx.alarm_clks[0u64]
+    if ctx.alarm_clks[1u64] < best { best = ctx.alarm_clks[1u64] }
+    if ctx.alarm_clks[2u64] < best { best = ctx.alarm_clks[2u64] }
+    ctx.next_alarm_clk = best
+}
+
+@inline
+priv fn ViaContext.alarm_set(mut ctx: ViaContext, slot: u64, clk: u64) {
+    ctx.alarm_clks[slot] = clk
+    ctx.update_next_alarm()
+}
+
+@inline
+priv fn ViaContext.alarm_unset(mut ctx: ViaContext, slot: u64) {
+    ctx.alarm_clks[slot] = CLOCK_MAX
+    ctx.update_next_alarm()
+}
+
+@inline
+priv fn ViaContext.update_irq(mut ctx: ViaContext, rclk: u64) {
+    let asserted = (ctx.ifr & ctx.ier & 0x7Fu8) != 0u8
+    if asserted {
+        if !ctx.irq_active {
+            ctx.irq_active = true
+            ctx.irq_stamp = rclk
+        }
+    } else if ctx.irq_active {
+        ctx.irq_active = false
+        ctx.irq_stamp = CLOCK_MAX
+    }
+}
+
+@inline
+priv fn is_ca2_indinput(ctx: ViaContext) -> bool { (ctx.via[VIA_PCR] & 0x0Au8) == 0x02u8 }
+@inline
+priv fn is_ca2_handshake(ctx: ViaContext) -> bool { (ctx.via[VIA_PCR] & 0x0Cu8) == 0x08u8 }
+@inline
+priv fn is_ca2_pulse_mode(ctx: ViaContext) -> bool { (ctx.via[VIA_PCR] & 0x0Eu8) == 0x0Au8 }
+@inline
+priv fn is_ca2_toggle_mode(ctx: ViaContext) -> bool { (ctx.via[VIA_PCR] & 0x0Eu8) == 0x08u8 }
+@inline
+priv fn is_cb2_handshake(ctx: ViaContext) -> bool { (ctx.via[VIA_PCR] & 0xC0u8) == 0x80u8 }
+@inline
+priv fn is_cb2_pulse_mode(ctx: ViaContext) -> bool { (ctx.via[VIA_PCR] & 0xE0u8) == 0xA0u8 }
+
+@overflow(wrap)
+@inline
+priv fn viacore_t1(ctx: ViaContext, rclk: u64) -> u16 {
+    if rclk < ctx.t1reload {
+        return ((ctx.t1reload - rclk) - FULL_CYCLE_2).to_u16()
+    }
+    let full_cycle = ctx.tal.to_u64() + FULL_CYCLE_2
+    let past = rclk - ctx.t1reload
+    let partial = past % full_cycle
+    (ctx.tal.to_u64() - partial).to_u16()
+}
+
+@overflow(wrap)
+@inline
+priv fn viacore_t2(ctx: ViaContext, rclk: u64) -> u16 {
+    if (ctx.via[VIA_ACR] & VIA_ACR_T2_COUNTPB6) != 0u8 {
+        return (ctx.t2ch.to_u16() << 8u16) | ctx.t2cl.to_u16()
+    }
+    let t = (ctx.t2zero - rclk).to_u16()
+    if ctx.t2xx00 {
+        (ctx.t2ch.to_u16() << 8u16) | (t & 0xFFu16)
+    } else {
+        t
+    }
+}
+
+@overflow(wrap)
+priv fn update_via_t1_latch(mut ctx: ViaContext, rclk: u64) {
+    if rclk >= ctx.t1reload {
+        let full_cycle = ctx.tal.to_u64() + FULL_CYCLE_2
+        let past = rclk - ctx.t1reload
+        let nuf = 1u64 + (past / full_cycle)
+        ctx.t1reload += nuf * full_cycle
+    }
+    ctx.tal = ctx.via[VIA_T1LL].to_u16() | (ctx.via[VIA_T1LH].to_u16() << 8u16)
+}
+
+@inline
+priv fn schedule_t2_zero_alarm(mut ctx: ViaContext, rclk: u64) {
+    ctx.t2zero = rclk + ctx.t2cl.to_u64()
+    ctx.t2xx00 = true
+    ctx.alarm_unset(ALM_T2_UFLOW)
+    ctx.alarm_set(ALM_T2_ZERO, ctx.t2zero)
+}
+
+@overflow(wrap)
+priv fn fire_t1_zero(mut ctx: ViaContext, offset: u64) {
+    let rclk = ctx.clk - offset
+    if (ctx.via[VIA_ACR] & VIA_ACR_T1_FREE_RUN) == 0u8 {
+        ctx.alarm_unset(ALM_T1_ZERO)
+        ctx.t1zero = 0u64
+    } else {
+        let full_cycle = ctx.tal.to_u64() + FULL_CYCLE_2
+        ctx.t1zero += full_cycle
+        ctx.alarm_set(ALM_T1_ZERO, ctx.t1zero)
+    }
+    ctx.t1_pb7 ^= 0x80u8
+    ctx.ifr |= VIA_IM_T1
+    ctx.update_irq(rclk + 1u64)
+}
+
+@overflow(wrap)
+priv fn fire_t2_zero(mut ctx: ViaContext, offset: u64) {
+    let rclk = ctx.clk - offset
+    ctx.t2ch = ctx.t2ch - 1u8
+    if ctx.t2ch == 0xFFu8 && ctx.t2_irq_allowed {
+        ctx.ifr |= VIA_IM_T2
+        ctx.update_irq(rclk)
+        ctx.t2_irq_allowed = false
+    }
+    ctx.alarm_unset(ALM_T2_ZERO)
+    ctx.alarm_set(ALM_T2_UFLOW, rclk + 1u64)
+}
+
+@overflow(wrap)
+priv fn fire_t2_uflow(mut ctx: ViaContext) {
+    let next_alarm: u64 = if ctx.t2ch != 0xFFu8 { 256u64 } else { 0u64 }
+    ctx.t2cl = 0xFFu8
+    if next_alarm != 0u64 {
+        ctx.t2zero += next_alarm
+        ctx.t2xx00 = true
+        ctx.alarm_set(ALM_T2_ZERO, ctx.t2zero)
+    } else {
+        ctx.alarm_unset(ALM_T2_ZERO)
+        ctx.t2xx00 = false
+    }
+    ctx.alarm_unset(ALM_T2_UFLOW)
+}
+
+/// Dispatch all VIA timer alarms due before `clk`.
+@overflow(wrap)
+pub fn run_pending_alarms(mut ctx: ViaContext, clk: u64, offset: u64) {
+    while clk > ctx.next_alarm_clk {
+        let cpu_clk = clk + offset
+        let next_clk = ctx.next_alarm_clk
+        let off = cpu_clk - next_clk
+        if ctx.alarm_clks[ALM_T1_ZERO] == next_clk {
+            fire_t1_zero(mut ctx, off)
+        } else if ctx.alarm_clks[ALM_T2_ZERO] == next_clk {
+            fire_t2_zero(mut ctx, off)
+        } else if ctx.alarm_clks[ALM_T2_UFLOW] == next_clk {
+            fire_t2_uflow(mut ctx)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn set_cb2_output_state<B: ViaBackend>(mut ctx: ViaContext, mut b: B, pcr: u8) {
+    let mode = pcr & VIA_PCR_CB2_CONTROL
+    if (mode & VIA_PCR_CB2_I_OR_O) == VIA_PCR_CB2_INPUT {
+        ctx.cb2_out_state = true
+        b.set_cb2(mut ctx, 1u32)
+    } else {
+        ctx.cb2_out_state = mode != VIA_PCR_CB2_LOW_OUTPUT
+        b.set_cb2(mut ctx, if ctx.cb2_out_state { 1u32 } else { 0u32 })
+    }
+}
+
+/// Reset VIA registers, timers, alarms, and control pins (`viacore_reset`).
+pub fn reset<B: ViaBackend>(mut ctx: ViaContext, mut b: B) {
+    for i in 0..4u64 { ctx.via[i] = 0u8 }
+    for i in 11..16u64 { ctx.via[i] = 0u8 }
+    ctx.tal = 0xFFFFu16
+    ctx.t2cl = 0xFFu8
+    ctx.t2ch = 0xFFu8
+    ctx.t1reload = ctx.clk
+    ctx.t2zero = ctx.clk
+    ctx.t1zero = 0u64
+    ctx.t2xx00 = false
+    ctx.ier = 0u8
+    ctx.ifr = 0u8
+    ctx.t1_pb7 = 0x80u8
+    ctx.t2_irq_allowed = false
+    ctx.oldpa = 0u8
+    ctx.oldpb = 0u8
+    ctx.alarm_clks = [CLOCK_MAX; 3]
+    ctx.next_alarm_clk = CLOCK_MAX
+    ctx.irq_active = false
+    ctx.irq_stamp = CLOCK_MAX
+    ctx.pending_set_overflow = false
+    ctx.ca2_out_state = true
+    ctx.cb2_out_state = true
+    b.set_ca2(mut ctx, 1u32)
+    b.set_cb2(mut ctx, 1u32)
+}
+
+/// Deliver an external edge on CA1 or CA2 (`viacore_signal`).
+pub fn signal<B: ViaBackend>(mut ctx: ViaContext, mut b: B, line: u8, edge: u8) {
+    if line == VIA_SIG_CA1 {
+        let e: u8 = if edge != 0u8 { 1u8 } else { 0u8 }
+        if e == (ctx.via[VIA_PCR] & VIA_PCR_CA1_CONTROL) {
+            if is_ca2_toggle_mode(ctx) && !ctx.ca2_out_state {
+                ctx.ca2_out_state = true
+                b.set_ca2(mut ctx, 1u32)
+            }
+            ctx.ifr |= VIA_IM_CA1
+            ctx.update_irq(ctx.clk)
+        }
+    } else if line == VIA_SIG_CA2 {
+        if (ctx.via[VIA_PCR] & VIA_PCR_CA2_I_OR_O) == VIA_PCR_CA2_INPUT {
+            let e_bit: u8 = if edge != 0u8 { 0x04u8 } else { 0u8 }
+            if ((e_bit ^ ctx.via[VIA_PCR]) & 0x04u8) == 0u8 {
+                ctx.ifr |= VIA_IM_CA2
+                ctx.update_irq(ctx.clk)
+            }
+        }
+    }
+}
+
+/// Write a 6522 VIA register (`viacore_store`).
+@overflow(wrap)
+pub fn store<B: ViaBackend>(mut ctx: ViaContext, mut b: B, addr: u16, byte: u8) {
+    let rclk = ctx.clk - ctx.write_offset
+    let a = (addr & 0x0Fu16).to_u64()
+
+    if a == VIA_PRB || (a >= VIA_T1CL && a <= VIA_IER) {
+        run_pending_alarms(mut ctx, rclk, ctx.write_offset)
+    }
+
+    match a {
+        1u64 => { // VIA_PRA
+            ctx.ifr &= ~VIA_IM_CA1
+            if !is_ca2_indinput(ctx) {
+                ctx.ifr &= ~VIA_IM_CA2
+            }
+            if is_ca2_handshake(ctx) {
+                ctx.ca2_out_state = false
+                b.set_ca2(mut ctx, 0u32)
+                if is_ca2_pulse_mode(ctx) {
+                    ctx.ca2_out_state = true
+                    b.set_ca2(mut ctx, 1u32)
+                }
+            }
+            if (ctx.ier & (VIA_IM_CA1 | VIA_IM_CA2)) != 0u8 {
+                ctx.update_irq(rclk)
+            }
+            ctx.via[VIA_PRA_NHS] = byte
+            ctx.via[VIA_PRA] = byte
+            let out = ctx.via[VIA_PRA] | ~ctx.via[VIA_DDRA]
+            b.store_pra(mut ctx, out, ctx.oldpa)
+            ctx.oldpa = out
+        }
+        15u64 => { // VIA_PRA_NHS
+            ctx.via[VIA_PRA_NHS] = byte
+            ctx.via[VIA_PRA] = byte
+            let out = ctx.via[VIA_PRA] | ~ctx.via[VIA_DDRA]
+            b.store_pra(mut ctx, out, ctx.oldpa)
+            ctx.oldpa = out
+        }
+        3u64 => { // VIA_DDRA
+            ctx.via[VIA_DDRA] = byte
+            let out = ctx.via[VIA_PRA] | ~ctx.via[VIA_DDRA]
+            b.store_pra(mut ctx, out, ctx.oldpa)
+            ctx.oldpa = out
+        }
+        0u64 => { // VIA_PRB
+            ctx.ifr &= ~VIA_IM_CB1
+            if (ctx.via[VIA_PCR] & 0xA0u8) != 0x20u8 {
+                ctx.ifr &= ~VIA_IM_CB2
+            }
+            if is_cb2_handshake(ctx) {
+                ctx.cb2_out_state = false
+                b.set_cb2(mut ctx, 0u32)
+                if is_cb2_pulse_mode(ctx) {
+                    ctx.cb2_out_state = true
+                    b.set_cb2(mut ctx, 1u32)
+                }
+            }
+            if (ctx.ier & (VIA_IM_CB1 | VIA_IM_CB2)) != 0u8 {
+                ctx.update_irq(rclk)
+            }
+            ctx.via[VIA_PRB] = byte
+            let out = ctx.via[VIA_PRB] | ~ctx.via[VIA_DDRB]
+            if (ctx.via[VIA_ACR] & VIA_ACR_T1_PB7_USED) != 0u8 {
+                out = (out & 0x7Fu8) | ctx.t1_pb7
+            }
+            b.store_prb(mut ctx, out, ctx.oldpb)
+            ctx.oldpb = out
+        }
+        2u64 => { // VIA_DDRB
+            ctx.via[VIA_DDRB] = byte
+            let out = ctx.via[VIA_PRB] | ~ctx.via[VIA_DDRB]
+            if (ctx.via[VIA_ACR] & VIA_ACR_T1_PB7_USED) != 0u8 {
+                out = (out & 0x7Fu8) | ctx.t1_pb7
+            }
+            b.store_prb(mut ctx, out, ctx.oldpb)
+            ctx.oldpb = out
+        }
+        10u64 => { // VIA_SR
+            ctx.via[VIA_SR] = byte
+            if (ctx.ifr & VIA_IM_SR) != 0u8 {
+                ctx.ifr &= ~VIA_IM_SR
+                ctx.update_irq(rclk)
+            }
+        }
+        4u64 | 6u64 => { // VIA_T1CL / VIA_T1LL
+            ctx.via[VIA_T1LL] = byte
+            update_via_t1_latch(mut ctx, rclk)
+        }
+        5u64 => { // VIA_T1CH
+            ctx.via[VIA_T1LH] = byte
+            update_via_t1_latch(mut ctx, rclk)
+            ctx.t1reload = rclk + 1u64 + ctx.tal.to_u64() + FULL_CYCLE_2
+            ctx.t1zero = rclk + 1u64 + ctx.tal.to_u64()
+            ctx.alarm_set(ALM_T1_ZERO, ctx.t1zero)
+            ctx.t1_pb7 = 0u8
+            ctx.ifr &= ~VIA_IM_T1
+            ctx.update_irq(rclk)
+        }
+        7u64 => { // VIA_T1LH
+            ctx.via[VIA_T1LH] = byte
+            update_via_t1_latch(mut ctx, rclk)
+            ctx.ifr &= ~VIA_IM_T1
+            ctx.update_irq(rclk)
+        }
+        8u64 => { // VIA_T2LL
+            ctx.via[VIA_T2LL] = byte
+        }
+        9u64 => { // VIA_T2CH
+            ctx.via[VIA_T2LH] = byte
+            ctx.t2cl = ctx.via[VIA_T2LL]
+            ctx.t2ch = byte
+            if (ctx.via[VIA_ACR] & VIA_ACR_T2_COUNTPB6) == 0u8 {
+                schedule_t2_zero_alarm(mut ctx, rclk + 1u64)
+            }
+            ctx.ifr &= ~VIA_IM_T2
+            ctx.update_irq(rclk)
+            ctx.t2_irq_allowed = true
+        }
+        13u64 => { // VIA_IFR
+            ctx.ifr &= ~byte
+            ctx.update_irq(rclk)
+        }
+        14u64 => { // VIA_IER
+            if (byte & VIA_IM_IRQ) != 0u8 {
+                ctx.ier |= byte & 0x7Fu8
+            } else {
+                ctx.ier &= ~byte
+            }
+            ctx.update_irq(rclk)
+        }
+        11u64 => { // VIA_ACR
+            let old_acr = ctx.via[VIA_ACR]
+            if ((old_acr ^ byte) & VIA_ACR_T1_PB7_USED) != 0u8 && (byte & VIA_ACR_T1_PB7_USED) != 0u8 {
+                ctx.t1_pb7 = 0x80u8
+            }
+            if ((old_acr ^ byte) & VIA_ACR_T2_CONTROL) != 0u8 {
+                if (byte & VIA_ACR_T2_COUNTPB6) != 0u8 {
+                    let stop = viacore_t2(ctx, rclk) - 1u16
+                    ctx.t2cl = (stop & 0xFFu16).to_u8()
+                    ctx.t2ch = ((stop >> 8u16) & 0xFFu16).to_u8()
+                    ctx.alarm_unset(ALM_T2_ZERO)
+                    ctx.t2xx00 = false
+                } else if ctx.alarm_clks[ALM_T2_ZERO] == CLOCK_MAX && ctx.alarm_clks[ALM_T2_UFLOW] == CLOCK_MAX {
+                    let cur = viacore_t2(ctx, rclk)
+                    ctx.t2cl = (cur & 0xFFu16).to_u8()
+                    ctx.t2ch = ((cur >> 8u16) & 0xFFu16).to_u8()
+                    schedule_t2_zero_alarm(mut ctx, rclk + 1u64)
+                }
+            }
+            if (byte & VIA_ACR_SR_CONTROL) == VIA_ACR_SR_DISABLED {
+                if (ctx.ifr & VIA_IM_SR) != 0u8 {
+                    ctx.ifr &= ~VIA_IM_SR
+                    ctx.update_irq(rclk)
+                }
+                set_cb2_output_state(mut ctx, mut b, ctx.via[VIA_PCR])
+            }
+            ctx.via[VIA_ACR] = byte
+        }
+        12u64 => { // VIA_PCR
+            let ca2_ctrl = byte & VIA_PCR_CA2_CONTROL
+            ctx.ca2_out_state = ca2_ctrl != VIA_PCR_CA2_LOW_OUTPUT
+            b.set_ca2(mut ctx, if ctx.ca2_out_state { 1u32 } else { 0u32 })
+            if (ctx.via[VIA_ACR] & VIA_ACR_SR_CONTROL) == VIA_ACR_SR_DISABLED {
+                set_cb2_output_state(mut ctx, mut b, byte)
+            }
+            b.store_pcr(mut ctx, byte)
+            ctx.via[VIA_PCR] = byte
+        }
+        _ => {
+            ctx.via[a] = byte
+        }
+    }
+}
+
+/// Read a 6522 VIA register (`viacore_read`).
+@overflow(wrap)
+pub fn read<B: ViaBackend>(mut ctx: ViaContext, mut b: B, addr: u16) -> u8 {
+    let a = (addr & 0x0Fu16).to_u64()
+    let rclk = ctx.clk
+
+    if a == VIA_PRB || (a >= VIA_T1CL && a <= VIA_IER) {
+        run_pending_alarms(mut ctx, rclk, 0u64)
+    }
+
+    let out: u8 = match a {
+        1u64 => { // VIA_PRA
+            ctx.ifr &= ~VIA_IM_CA1
+            if (ctx.via[VIA_PCR] & 0x0Au8) != 0x02u8 {
+                ctx.ifr &= ~VIA_IM_CA2
+            }
+            if is_ca2_handshake(ctx) {
+                ctx.ca2_out_state = false
+                b.set_ca2(mut ctx, 0u32)
+                if is_ca2_pulse_mode(ctx) {
+                    ctx.ca2_out_state = true
+                    b.set_ca2(mut ctx, 1u32)
+                }
+            }
+            if (ctx.ier & (VIA_IM_CA1 | VIA_IM_CA2)) != 0u8 {
+                ctx.update_irq(rclk)
+            }
+            b.read_pra(ctx)
+        }
+        15u64 => b.read_pra(ctx)
+        0u64 => { // VIA_PRB
+            ctx.ifr &= ~VIA_IM_CB1
+            if (ctx.via[VIA_PCR] & 0xA0u8) != 0x20u8 {
+                ctx.ifr &= ~VIA_IM_CB2
+            }
+            if (ctx.ier & (VIA_IM_CB1 | VIA_IM_CB2)) != 0u8 {
+                ctx.update_irq(rclk)
+            }
+            let pin = b.read_prb(ctx)
+            let byte = (pin & ~ctx.via[VIA_DDRB]) | (ctx.via[VIA_PRB] & ctx.via[VIA_DDRB])
+            if (ctx.via[VIA_ACR] & VIA_ACR_T1_PB7_USED) != 0u8 {
+                byte = (byte & 0x7Fu8) | ctx.t1_pb7
+            }
+            byte
+        }
+        4u64 => { // VIA_T1CL
+            ctx.ifr &= ~VIA_IM_T1
+            ctx.update_irq(rclk)
+            (viacore_t1(ctx, rclk) & 0xFFu16).to_u8()
+        }
+        5u64 => ((viacore_t1(ctx, rclk) >> 8u16) & 0xFFu16).to_u8()
+        8u64 => { // VIA_T2CL
+            ctx.ifr &= ~VIA_IM_T2
+            ctx.update_irq(rclk)
+            (viacore_t2(ctx, rclk) & 0xFFu16).to_u8()
+        }
+        9u64 => ((viacore_t2(ctx, rclk) >> 8u16) & 0xFFu16).to_u8()
+        10u64 => { // VIA_SR
+            if (ctx.ifr & VIA_IM_SR) != 0u8 {
+                ctx.ifr &= ~VIA_IM_SR
+                ctx.update_irq(rclk)
+            }
+            ctx.via[VIA_SR]
+        }
+        13u64 => { // VIA_IFR
+            if (ctx.ifr & ctx.ier & 0x7Fu8) != 0u8 {
+                ctx.ifr | 0x80u8
+            } else {
+                ctx.ifr & 0x7Fu8
+            }
+        }
+        14u64 => ctx.ier | 0x80u8
+        _ => ctx.via[a],
+    }
+    ctx.last_read = out
+    out
+}
+
+// =============================================================================
+// VIA 1 (IEC serial bus — via1d1541.c) implemented directly on IecBus
+// =============================================================================
+
+impl ViaBackend for u64x.iec.IecBus {
+    fn set_ca2(mut _b: Self, mut _ctx: ViaContext, _state: u32) -> () {}
+    fn set_cb2(mut _b: Self, mut _ctx: ViaContext, _state: u32) -> () {}
+    fn store_pra(mut _b: Self, mut _ctx: ViaContext, _byte: u8, _oldpa: u8) -> () {}
+
+    fn store_prb(mut b: Self, mut _ctx: ViaContext, byte: u8, oldpb: u8) -> () {
+        if byte != oldpb {
+            b.drive_store_pb(byte)
+        }
+    }
+
+    fn store_pcr(mut _b: Self, mut _ctx: ViaContext, _byte: u8) -> () {}
+
+    fn read_pra(mut _b: Self, ctx: ViaContext) -> u8 {
+        (ctx.via[VIA_PRA] & ctx.via[VIA_DDRA]) | (0xFFu8 & ~ctx.via[VIA_DDRA])
+    }
+
+    fn read_prb(mut b: Self, ctx: ViaContext) -> u8 {
+        // Unit 8 device-id jumper bits 6-5 = 00; IN mask = $E5, OUT mask = $1A
+        let tmp = (b.drv_port ^ 0x85u8) | 0x1Au8
+        (ctx.via[VIA_PRB] & ctx.via[VIA_DDRB]) | (tmp & ~ctx.via[VIA_DDRB])
+    }
+}
+
+// =============================================================================
+// VIA 2 (1541 disk controller — via2d.c) implemented directly on Rotation
+// =============================================================================
+
+impl ViaBackend for u64x.gcr.Rotation {
+    fn set_ca2(mut r: Self, mut ctx: ViaContext, state: u32) -> () {
+        if !r.image.loaded {
+            return
+        }
+        let curr = ((r.byte_ready_active >> 1u8) & 1u8).to_u32()
+        if state != curr {
+            r.rotate_disk(ctx.clk)
+            r.byte_ready_active &= ~u64x.gcr.BRA_BYTE_READY
+            if state != 0u32 {
+                r.byte_ready_active |= u64x.gcr.BRA_BYTE_READY
+            }
+            if r.byte_ready_edge != 0u8 {
+                ctx.pending_set_overflow = true
+                r.byte_ready_edge = 0u8
+            }
+        }
+    }
+
+    fn set_cb2(mut r: Self, mut ctx: ViaContext, state: u32) -> () {
+        if !r.image.loaded {
+            return
+        }
+        let next_read = state != 0u32
+        if next_read != r.read_write_mode {
+            r.rotate_disk(ctx.clk)
+            r.read_write_mode = next_read
+        }
+    }
+
+    fn store_pra(mut r: Self, mut ctx: ViaContext, byte: u8, _oldpa: u8) -> () {
+        if !r.image.loaded {
+            return
+        }
+        r.rotate_disk(ctx.clk)
+        r.gcr_write_value = byte
+        r.byte_ready_level = 0u8
+    }
+
+    fn store_prb(mut r: Self, mut ctx: ViaContext, byte: u8, oldpb: u8) -> () {
+        let clk = ctx.clk
+        r.rotate_disk(clk)
+
+        let track_num = r.current_half_track - 2u32
+        let new_step = (byte & 3u8).to_i32()
+        let old_step = (track_num & 3u32).to_i32()
+        let step_count = (new_step - old_step) & 3i32
+        if step_count == 3i32 {
+            step_count = -1i32
+        }
+
+        if (byte & 0x04u8) != 0u8 {
+            if step_count == 1i32 || step_count == -1i32 {
+                r.move_head(step_count)
+            }
+        }
+
+        if ((oldpb ^ byte) & 0x60u8) != 0u8 {
+            r.speed_zone_set(((byte >> 5u8) & 0x03u8).to_u64())
+        }
+
+        if ((oldpb ^ byte) & u64x.gcr.BRA_MOTOR_ON) != 0u8 {
+            r.byte_ready_active = (r.byte_ready_active & ~u64x.gcr.BRA_MOTOR_ON) | (byte & u64x.gcr.BRA_MOTOR_ON)
+            if (byte & u64x.gcr.BRA_MOTOR_ON) != 0u8 {
+                r.begins(clk)
+            } else if r.byte_ready_edge != 0u8 {
+                ctx.pending_set_overflow = true
+                r.byte_ready_edge = 0u8
+            }
+            if new_step != old_step && (byte & 0x04u8) != 0u8 {
+                r.move_head(step_count)
+            }
+        }
+
+        r.byte_ready_level = 0u8
+    }
+
+    fn store_pcr(mut r: Self, mut ctx: ViaContext, _byte: u8) -> () {
+        if r.image.loaded {
+            r.rotate_disk(ctx.clk)
+        }
+    }
+
+    fn read_pra(mut r: Self, ctx: ViaContext) -> u8 {
+        if !r.image.loaded {
+            return 0xFFu8
+        }
+        r.byte_read(ctx.clk)
+        let ddra = ctx.via[VIA_DDRA]
+        let pra = ctx.via[VIA_PRA]
+        let byte = (r.gcr_read & ~ddra) | (pra & ddra)
+        r.byte_ready_level = 0u8
+        byte
+    }
+
+    fn read_prb(mut r: Self, ctx: ViaContext) -> u8 {
+        let clk = ctx.clk
+        r.rotate_disk(clk)
+        let sync = r.sync_found()
+        let wps = r.writeprotect_sense(clk)
+        let ddrb = ctx.via[VIA_DDRB]
+        let prb = ctx.via[VIA_PRB]
+        let byte = ((sync | wps | 0x6Fu8) & ~ddrb) | (prb & ddrb)
+        r.byte_ready_level = 0u8
+        byte
+    }
+}

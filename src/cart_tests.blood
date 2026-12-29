@@ -1,0 +1,145 @@
+namespace u64x.cart
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn make_crt_header(hw_type: u16, exrom: u8, game: u8) -> Vec<u8> {
+    let hdr = Vec.filled<u8>(64u64, 0u8)
+    let sig = std.bytes.of_str("C64 CARTRIDGE   ")
+    for i in 0..16u64 { hdr[i] = sig[i] }
+    hdr[0x13u64] = 64u8 // header length = 64 BE
+    hdr[0x14u64] = 1u8  // version 1.0
+    hdr[0x16u64] = ((hw_type >> 8u16) & 0xFFu16).to_u8()
+    hdr[0x17u64] = (hw_type & 0xFFu16).to_u8()
+    hdr[0x18u64] = exrom
+    hdr[0x19u64] = game
+    hdr
+}
+
+priv fn append_chip(mut crt: Vec<u8>, bank: u16, load_addr: u16, fill: u8, size: u16) {
+    crt.push(0x43u8); crt.push(0x48u8); crt.push(0x49u8); crt.push(0x50u8) // "CHIP"
+    push_u32_be(mut crt, 16u32 + size.to_u32())
+    push_u16_be(mut crt, 0u16) // ROM
+    push_u16_be(mut crt, bank)
+    push_u16_be(mut crt, load_addr)
+    push_u16_be(mut crt, size)
+    for _ in 0..size.to_u64() {
+        crt.push(fill)
+    }
+}
+
+test "crt parser maps Normal 8K, 16K, Ultimax and rejects invalid images" {
+    // 8K cart at $8000 (EXROM=0, GAME=1)
+    let crt8 = make_crt_header(0u16, 0u8, 1u8)
+    append_chip(mut crt8, 0u16, 0x8000u16, 0xA8u8, 8192u16)
+    let bus = u64x.bus.C64Bus.new()
+    bus.attach_cartridge(Cartridge.from_crt(crt8)?)
+    assert !bus.exrom && bus.game
+    assert bus.read(0x8000u16) == 0xA8u8
+    assert bus.read(0x9FFFu16) == 0xA8u8
+
+    // 16K cart at $8000 + $A000 (EXROM=0, GAME=0)
+    let crt16 = make_crt_header(0u16, 0u8, 0u8)
+    append_chip(mut crt16, 0u16, 0x8000u16, 0x11u8, 8192u16)
+    append_chip(mut crt16, 0u16, 0xA000u16, 0x22u8, 8192u16)
+    bus.attach_cartridge(Cartridge.from_crt(crt16)?)
+    assert !bus.exrom && !bus.game
+    assert bus.read(0x8000u16) == 0x11u8
+    assert bus.read(0xA000u16) == 0x22u8
+
+    // Invalid signature fails with NotCrt
+    let bad = Vec.filled<u8>(64u64, 0u8)
+    let not_crt = try {
+        let _ = Cartridge.from_crt(bad)?
+        false
+    } catch {
+        CrtError.NotCrt => true
+        CrtError.TruncatedHeader { .. } => false
+        CrtError.UnknownHardware { .. } => false
+        CrtError.NoBanks => false
+        CrtError.BankOutOfRange { .. } => false
+    }
+    assert not_crt
+}
+
+test "crt Magic Desk, Ocean, C64GS, and EasyFlash bank switching and mode transitions" {
+    let bus = u64x.bus.C64Bus.new()
+
+    // Magic Desk (type 19): 4 banks at $8000, bit 7 disables cartridge
+    let md = make_crt_header(19u16, 0u8, 1u8)
+    append_chip(mut md, 0u16, 0x8000u16, 0xB0u8, 8192u16)
+    append_chip(mut md, 1u16, 0x8000u16, 0xB1u8, 8192u16)
+    append_chip(mut md, 2u16, 0x8000u16, 0xB2u8, 8192u16)
+    append_chip(mut md, 3u16, 0x8000u16, 0xB3u8, 8192u16)
+    bus.ram[0x8000u64] = 0x55u8
+    bus.attach_cartridge(Cartridge.from_crt(md)?)
+    assert bus.read(0x8000u16) == 0xB0u8
+    bus.write(0xDE00u16, 0x02u8)
+    assert bus.read(0x8000u16) == 0xB2u8
+    bus.write(0xDE00u16, 0x80u8) // disable -> RAM visible
+    assert bus.read(0x8000u16) == 0x55u8
+
+    // Ocean (type 5): 128 KB (16 banks) mirrors active 8K bank at both $8000 and $A000
+    let oc = make_crt_header(5u16, 0u8, 0u8)
+    append_chip(mut oc, 0u16, 0x8000u16, 0xC0u8, 8192u16)
+    append_chip(mut oc, 1u16, 0x8000u16, 0xC1u8, 8192u16)
+    bus.attach_cartridge(Cartridge.from_crt(oc)?)
+    assert bus.read(0x8000u16) == 0xC0u8
+    assert bus.read(0xA000u16) == 0xC0u8
+    bus.write(0xDE00u16, 0x01u8)
+    assert bus.read(0x8000u16) == 0xC1u8
+    assert bus.read(0xA000u16) == 0xC1u8
+
+    // C64GS (type 15): write address selects bank, IO1 read resets bank to 0
+    let gs = make_crt_header(15u16, 0u8, 1u8)
+    append_chip(mut gs, 0u16, 0x8000u16, 0xD0u8, 8192u16)
+    append_chip(mut gs, 3u16, 0x8000u16, 0xD3u8, 8192u16)
+    bus.attach_cartridge(Cartridge.from_crt(gs)?)
+    bus.write(0xDE03u16, 0x00u8)
+    assert bus.read(0x8000u16) == 0xD3u8
+    let _ = bus.read(0xDE00u16)
+    assert bus.read(0x8000u16) == 0xD0u8
+
+    // EasyFlash (type 32): reset starts in Ultimax ($E000=ROMH), $DE02 switches to 16K ($A000=ROMH), $DF00 RAM works
+    let ef = make_crt_header(32u16, 1u8, 0u8)
+    append_chip(mut ef, 0u16, 0x8000u16, 0xE0u8, 8192u16)
+    append_chip(mut ef, 0u16, 0xE000u16, 0xF0u8, 8192u16)
+    append_chip(mut ef, 1u16, 0x8000u16, 0xE1u8, 8192u16)
+    append_chip(mut ef, 1u16, 0xA000u16, 0xF1u8, 8192u16)
+    bus.attach_cartridge(Cartridge.from_crt(ef)?)
+    assert bus.config.ultimax
+    assert bus.read(0xE000u16) == 0xF0u8
+    // Switch EasyFlash to 16K mode ($DE02 = $07) and bank 1 ($DE00 = $01)
+    bus.write(0xDE02u16, 0x07u8)
+    bus.write(0xDE00u16, 0x01u8)
+    assert !bus.config.ultimax
+    assert bus.read(0x8000u16) == 0xE1u8
+    assert bus.read(0xA000u16) == 0xF1u8
+    // 256-byte EasyFlash RAM at $DF00-$DFFF
+    bus.write(0xDF42u16, 0x9Au8)
+    assert bus.read(0xDF42u16) == 0x9Au8
+}
+
+test "ultimax cartridge exposes ROMH upper 4 KB to VIC-II Phi1 fetches" {
+    let crt = make_crt_header(0u16, 1u8, 0u8) // EXROM=1, GAME=0 -> Ultimax
+    append_chip(mut crt, 0u16, 0xE000u16, 0x7Eu8, 8192u16)
+
+    let bus = u64x.bus.C64Bus.new()
+    bus.ram[0x3FFFu64] = 0x11u8
+    bus.attach_cartridge(Cartridge.from_crt(crt)?)
+    assert bus.cart.has_ultimax_romh()
+
+    // Tick VIC-II during idle fetch ($3FFF): must read 0x7E from Ultimax ROMH, not RAM 0x11
+    let off = bus.cart.current_romh_offset()
+    let _ = bus.vic.tick_with_romh(bus.ram, bus.char_rom, bus.cart.romh, off, true, bus.color_ram, 0u16)
+    assert bus.vic.last_read_phi1 == 0x7Eu8
+}

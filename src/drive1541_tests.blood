@@ -1,0 +1,124 @@
+namespace u64x.drive
+
+test "iec wired-AND bus propagates ATN edge and drive CLK/DATA pulls" {
+    let iec = u64x.iec.IecBus.new()
+    iec.drive_enabled = true
+
+    // Idle: C64 releases all lines (PA=$FF -> ~PA=$00), drive releases PB=$00 -> ~PB=$FF
+    let edge0 = iec.cpu_write_pa(0x00u8)
+    assert edge0 == u64x.iec.ATN_EDGE_NONE
+    // Pulling ATN low (CIA2 PA bit 3 = 1 -> inverted bit 3 = 0 -> cpu_bus bit 4 = 0)
+    let edge1 = iec.cpu_write_pa(0x08u8)
+    assert edge1 == u64x.iec.ATN_EDGE_RISE
+    // Drive sees ATN asserted (drv_port bit 7 = 0)
+    assert (iec.drv_port & u64x.iec.IECBUS_DEVICE_READ_ATN) == 0u8
+
+    // Releasing ATN fires falling edge
+    let edge2 = iec.cpu_write_pa(0x00u8)
+    assert edge2 == u64x.iec.ATN_EDGE_FALL
+    assert (iec.drv_port & u64x.iec.IECBUS_DEVICE_READ_ATN) != 0u8
+
+    // Drive pulling CLK out low (VIA1 PB bit 3 = 1) pulls C64 CLK in (bit 6) low
+    iec.drive_store_pb(0x08u8)
+    assert (iec.cpu_read_pins() & 0x40u8) == 0u8
+    // Drive releasing CLK out releases C64 CLK in high
+    iec.drive_store_pb(0x00u8)
+    assert (iec.cpu_read_pins() & 0x40u8) == 0x40u8
+}
+
+test "6522 VIA timers fire IFR/IER IRQ and CA1 edge triggers IRQ" {
+    let via = u64x.via.ViaContext.new()
+    let iec = u64x.iec.IecBus.new()
+    u64x.via.reset(mut via, mut iec)
+
+    // Enable T1 ($C0) and CA1 ($82) interrupts
+    u64x.via.store(mut via, mut iec, u64x.via.VIA_IER.to_u16(), 0xC2u8)
+    // Load T1 = 20 cycles (T1CL=20, T1CH=0)
+    u64x.via.store(mut via, mut iec, u64x.via.VIA_T1CL.to_u16(), 20u8)
+    u64x.via.store(mut via, mut iec, u64x.via.VIA_T1CH.to_u16(), 0u8)
+    assert !via.irq_active
+
+    // Advance clock past T1 underflow and dispatch alarms
+    via.clk = 30u64
+    u64x.via.run_pending_alarms(mut via, 30u64, 0u64)
+    assert via.irq_active
+    let ifr = u64x.via.read(mut via, mut iec, u64x.via.VIA_IFR.to_u16())
+    assert (ifr & 0xC0u8) == 0xC0u8
+
+    // Reading T1CL clears T1 IFR and deasserts IRQ
+    let _ = u64x.via.read(mut via, mut iec, u64x.via.VIA_T1CL.to_u16())
+    assert !via.irq_active
+
+    // Positive CA1 edge (PCR bit 0 = 1) sets CA1 IFR and asserts IRQ
+    u64x.via.store(mut via, mut iec, u64x.via.VIA_PCR.to_u16(), 0x01u8)
+    u64x.via.signal(mut via, mut iec, u64x.via.VIA_SIG_CA1, u64x.via.VIA_SIG_RISE)
+    assert via.irq_active
+    assert (u64x.via.read(mut via, mut iec, u64x.via.VIA_IFR.to_u16()) & 0x82u8) == 0x82u8
+}
+
+test "d64 validator, GCR encoder, and rotating head find sync and assert byte-ready" {
+    // 35-track bare and with error map; 40-track bare; reject invalid length
+    assert u64x.gcr.d64_tracks_for_len(683u64 * 256u64)? == 35u8
+    assert u64x.gcr.d64_tracks_for_len(683u64 * 256u64 + 683u64)? == 35u8
+    assert u64x.gcr.d64_tracks_for_len(768u64 * 256u64)? == 40u8
+    let bad = try {
+        let _ = u64x.gcr.d64_tracks_for_len(12345u64)?
+        false
+    } catch {
+        u64x.gcr.D64Error.InvalidSize { actual } => actual == 12345u64
+    }
+    assert bad
+
+    // Encode blank 35-track D64, spin motor with byte-ready enabled -> must find SYNC and latch GCR bytes
+    let d64 = Vec.filled<u8>(683u64 * 256u64, 0u8)
+    let img = u64x.gcr.GcrImage.from_d64(d64)?
+    let rot = u64x.gcr.Rotation.new()
+    rot.attach(move img, 0u64)
+    rot.byte_ready_active = u64x.gcr.BRA_MOTOR_ON | u64x.gcr.BRA_BYTE_READY
+    rot.speed_zone_set(2u64) // Track 18 = zone 2
+    rot.begins(0u64)
+
+    let saw_sync = false
+    let saw_byte = false
+    let clk: u64 = 0u64
+    for _ in 0..400u64 {
+        clk += 32u64
+        rot.rotate_disk(clk)
+        if rot.sync_found() == 0u8 {
+            saw_sync = true
+        }
+        if rot.byte_ready_edge != 0u8 {
+            saw_byte = true
+            rot.byte_ready_edge = 0u8
+        }
+    }
+    assert saw_sync
+    assert saw_byte
+}
+
+test "1541 drive CPU breaks out of BVC loop when VIA2 byte-ready sets V flag" {
+    let d = Drive1541.new()
+    // Build a minimal 16 KB DOS ROM with reset at $C000:
+    //   CLV ; BVC -2 ; LDA $1C01 ; STA $00 ; JMP self
+    let rom = Vec.filled<u8>(DRIVE_ROM_SIZE, 0xEAu8)
+    rom[0x3FFCu64] = 0x00u8
+    rom[0x3FFDu64] = 0xC0u8
+    rom[0u64] = 0xB8u8              // CLV
+    rom[1u64] = 0x50u8; rom[2u64] = 0xFEu8 // BVC -2 (spin until SO sets V!)
+    rom[3u64] = 0xADu8; rom[4u64] = 0x01u8; rom[5u64] = 0x1Cu8 // LDA $1C01
+    rom[6u64] = 0x85u8; rom[7u64] = 0x00u8 // STA $00
+    rom[8u64] = 0x4Cu8; rom[9u64] = 0x08u8; rom[10u64] = 0xC0u8 // JMP $C008
+
+    d.load_rom(rom)?
+    let d64 = Vec.filled<u8>(683u64 * 256u64, 0u8)
+    d.attach_d64(d64)?
+    d.reset()
+    // Enable motor + byte-ready so the rotating GCR head raises /SO -> V flag
+    d.bus.rot.byte_ready_active = u64x.gcr.BRA_MOTOR_ON | u64x.gcr.BRA_BYTE_READY
+    d.bus.rot.begins(0u64)
+
+    d.catch_up(5000u64)
+    // Must have escaped the BVC loop, read a non-zero GCR byte into $00, and reached $C008
+    assert d.cpu.reg_pc == 0xC008u16
+    assert d.bus.ram[0u64] != 0u8
+}

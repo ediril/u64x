@@ -139,6 +139,8 @@ pub struct C64Bus {
     pub vic: u64x.vic.VicII,
     pub cia1: u64x.cia.CiaCore,
     pub cia2: u64x.cia.CiaCore,
+    pub cart: u64x.cart.Cartridge,
+    pub drive: u64x.drive.Drive1541,
     pub keyboard: u64x.input.KeyboardMatrix,
     pub joy1: u64x.input.JoystickState,
     pub joy2: u64x.input.JoystickState,
@@ -173,6 +175,8 @@ pub fn C64Bus.new() -> C64Bus {
         vic: u64x.vic.VicII.new(),
         cia1,
         cia2,
+        cart: u64x.cart.Cartridge.empty(),
+        drive: u64x.drive.Drive1541.new(),
         keyboard: u64x.input.KeyboardMatrix.new(),
         joy1: u64x.input.JoystickState.idle(),
         joy2: u64x.input.JoystickState.idle(),
@@ -184,6 +188,22 @@ pub fn C64Bus.new() -> C64Bus {
         memconfig_table: table,
         clk: 0u64,
     }
+}
+
+/// Sync bus `exrom`/`game` lines from the attached cartridge and recompute PLA `config`.
+@inline
+pub fn C64Bus.sync_cart_lines(mut b: C64Bus) {
+    let l = b.cart.lines()
+    b.exrom = l.exrom
+    b.game = l.game
+    b.pla_config_changed()
+}
+
+/// Attach a parsed `.crt` cartridge and assert its EXROM/GAME lines on the PLA.
+pub fn C64Bus.attach_cartridge(mut b: C64Bus, move cart: u64x.cart.Cartridge) {
+    b.cart = move cart
+    b.cart.reset()
+    b.sync_cart_lines()
 }
 
 /// Recompute the active PLA `MemConfig` from `$0000`/`$0001` and `EXROM`/`GAME`.
@@ -260,8 +280,12 @@ pub fn C64Bus.reset_port(mut b: C64Bus) {
     b.pla_config_changed()
 }
 
-/// Reset CPU port, VIC-II, SID, both CIAs, and keyboard/joystick state.
+/// Reset CPU port, VIC-II, SID, both CIAs, cartridge registers, and keyboard/joystick state.
 pub fn C64Bus.reset_chips(mut b: C64Bus) {
+    b.cart.reset()
+    let l = b.cart.lines()
+    b.exrom = l.exrom
+    b.game = l.game
     b.reset_port()
     b.clk = 0u64
     b.vic.reset()
@@ -277,6 +301,7 @@ pub fn C64Bus.reset_chips(mut b: C64Bus) {
     u64x.cia.reset(mut b.cia2, mut p2)
     b.cia1.irq_events.clear()
     b.cia2.irq_events.clear()
+    b.drive.reset()
 }
 
 /// Dispatch any due CIA 1 / CIA 2 alarms at or before `clk`.
@@ -321,9 +346,19 @@ priv fn C64Bus.io_read(mut b: C64Bus, addr: u16) -> u8 {
     } else if addr < 0xDE00u16 {
         b.cia2.clk = b.clk
         let p2 = u64x.cia.Cia2Ports.idle()
+        if (addr & 0x0Fu16) == 0u16 && b.drive.enabled {
+            b.drive.catch_up(b.clk)
+            p2.iec_pins = b.drive.bus.iec.cpu_read_pins()
+        }
         u64x.cia.read(mut b.cia2, mut p2, addr)
     } else {
-        // $DE00-$DFFF empty expansion port: VIC-II last Phi1 bus value (open bus)
+        // $DE00-$DFFF expansion port IO1/IO2: cartridge first, then VIC-II Phi1 open bus
+        if b.cart.is_attached() {
+            match b.cart.io_read(addr) {
+                .Some(v) => return v
+                .None => {}
+            }
+        }
         b.vic.last_read_phi1
     }
 }
@@ -345,6 +380,19 @@ priv fn C64Bus.io_write(mut b: C64Bus, addr: u16, value: u8) {
         b.cia2.clk = b.clk
         let p2 = u64x.cia.Cia2Ports.idle()
         u64x.cia.store(mut b.cia2, mut p2, addr, value)
+        if p2.pa_changed && b.drive.enabled {
+            // VICE iecbus_cpu_write_conf1 order: drive catch-up to clk+1, update cpu_bus,
+            // ATN edge -> VIA1 CA1, recompute drv_bus & ports.
+            b.drive.catch_up(b.clk + 1u64)
+            let edge = b.drive.bus.iec.cpu_write_pa(p2.pa_new)
+            if edge != u64x.iec.ATN_EDGE_NONE {
+                b.drive.signal_atn(edge)
+            }
+        }
+    } else if b.cart.is_attached() {
+        if b.cart.io_write(addr, value) {
+            b.sync_cart_lines()
+        }
     }
 }
 
@@ -356,13 +404,31 @@ pub fn C64Bus.read(mut b: C64Bus, addr: u16) -> u8 {
         b.port_dir
     } else if addr == 0x0001u16 {
         b.cpu_port_data_read()
-    } else if addr < 0xA000u16 {
+    } else if addr < 0x8000u16 {
         if b.config.ultimax && addr >= 0x1000u16 {
             b.vic.last_read_phi1
         } else {
             b.ram[addr.to_u64()]
         }
+    } else if addr < 0xA000u16 {
+        if b.config.bank8 is .CartLo {
+            match b.cart.read_roml(addr) {
+                .Some(v) => return v
+                .None => {}
+            }
+        }
+        if b.config.ultimax {
+            b.vic.last_read_phi1
+        } else {
+            b.ram[addr.to_u64()]
+        }
     } else if addr < 0xC000u16 {
+        if b.config.bank_a is .CartHi {
+            match b.cart.read_romh(addr) {
+                .Some(v) => return v
+                .None => {}
+            }
+        }
         if b.config.basic {
             b.basic_rom[(addr - 0xA000u16).to_u64()]
         } else if b.config.ultimax {
@@ -385,10 +451,15 @@ pub fn C64Bus.read(mut b: C64Bus, addr: u16) -> u8 {
             b.ram[addr.to_u64()]
         }
     } else {
+        if b.config.bank_e is .CartHiUltimax {
+            match b.cart.read_romh(addr) {
+                .Some(v) => return v
+                .None => {}
+            }
+            return b.vic.last_read_phi1
+        }
         if b.config.kernal {
             b.kernal_rom[(addr - 0xE000u16).to_u64()]
-        } else if b.config.ultimax {
-            b.vic.last_read_phi1
         } else {
             b.ram[addr.to_u64()]
         }
@@ -445,7 +516,12 @@ impl CpuBus for C64Bus {
 
     fn check_ba(mut b: Self, mut _last_opcode_info: u32, _check_ba_low: bool) -> u64 {
         let vbank = b.vic_bank_base()
-        let stolen = b.vic.steal_cycles(b.ram, b.char_rom, b.color_ram, vbank)
+        let stolen = if b.cart.has_ultimax_romh() {
+            let romh_off = b.cart.current_romh_offset()
+            b.vic.steal_cycles_with_romh(b.ram, b.char_rom, b.cart.romh, romh_off, true, b.color_ram, vbank)
+        } else {
+            b.vic.steal_cycles(b.ram, b.char_rom, b.color_ram, vbank)
+        }
         if stolen != 0u64 {
             b.clk += stolen
             b.cia1.clk = b.clk
@@ -457,7 +533,12 @@ impl CpuBus for C64Bus {
 
     fn vic_cycle(mut b: Self, clk: u64) -> () {
         let vbank = b.vic_bank_base()
-        let _ = b.vic.tick(b.ram, b.char_rom, b.color_ram, vbank)
+        if b.cart.has_ultimax_romh() {
+            let romh_off = b.cart.current_romh_offset()
+            let _ = b.vic.tick_with_romh(b.ram, b.char_rom, b.cart.romh, romh_off, true, b.color_ram, vbank)
+        } else {
+            let _ = b.vic.tick(b.ram, b.char_rom, b.color_ram, vbank)
+        }
         b.clk = clk
         b.cia1.clk = clk
         b.cia2.clk = clk
@@ -484,6 +565,10 @@ impl CpuBus for C64Bus {
 
     fn restore_nmi_press(mut b: Self, _clk: u64) -> bool {
         b.keyboard.poll_restore_press_edge()
+    }
+
+    fn poll_set_overflow(mut _b: Self, _clk: u64) -> bool {
+        false
     }
 
     fn cpu_reset(mut b: Self) -> () {

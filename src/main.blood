@@ -7,7 +7,10 @@ priv struct CliConfig {
     basic_path: str,
     kernal_path: str,
     chargen_path: str,
+    dos1541_path: str,
     prg_path: str,
+    crt_path: str,
+    d64_path: str,
     auto_run: bool,
     headless: bool,
     frames: u64,
@@ -29,7 +32,10 @@ priv fn default_config() -> CliConfig {
         basic_path: "",
         kernal_path: "",
         chargen_path: "",
+        dos1541_path: "",
         prg_path: "",
+        crt_path: "",
+        d64_path: "",
         auto_run: true,
         headless: false,
         frames: 0u64,
@@ -44,6 +50,25 @@ priv fn default_config() -> CliConfig {
         scale: 3i32,
         show_help: false,
     }
+}
+
+priv fn ends_with_ci(s: str, ext: str) -> bool {
+    let sn = s.len()
+    let en = ext.len()
+    if sn < en {
+        return false
+    }
+    let off = sn - en
+    for i in 0..en {
+        let sb = s.byte(off + i)
+        let eb = ext.byte(i)
+        let sl = if sb >= 65u8 && sb <= 90u8 { sb + 32u8 } else { sb }
+        let el = if eb >= 65u8 && eb <= 90u8 { eb + 32u8 } else { eb }
+        if sl != el {
+            return false
+        }
+    }
+    true
 }
 
 priv fn parse_u64_arg(s: str) -> Option<u64> {
@@ -70,15 +95,15 @@ priv fn unescape_type_text(raw: str) -> str {
         let b = raw.byte(i)
         if b == 92u8 && (i + 1u64) < n {
             let next = raw.byte(i + 1u64)
-            if next == 110u8 { // \n
+            if next == 110u8 {
                 out.push(10u8)
                 i += 2u64
                 continue
-            } else if next == 114u8 { // \r
+            } else if next == 114u8 {
                 out.push(13u8)
                 i += 2u64
                 continue
-            } else if next == 92u8 { // \\
+            } else if next == 92u8 {
                 out.push(92u8)
                 i += 2u64
                 continue
@@ -94,17 +119,20 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("u64x — cycle-accurate Commodore 64 / C64 Ultimate emulator")
     std.sys.Stdio.eprintln("")
     std.sys.Stdio.eprintln("Usage:")
-    std.sys.Stdio.eprintln("  u64x --rom-dir <dir> [options] [program.prg]")
+    std.sys.Stdio.eprintln("  u64x --rom-dir <dir> [options] [program.prg | cart.crt | disk.d64]")
     std.sys.Stdio.eprintln("")
     std.sys.Stdio.eprintln("ROM Options (or set U64X_ROM_DIR):")
-    std.sys.Stdio.eprintln("  --rom-dir <dir>        Directory with basic/kernal/chargen ROM files")
+    std.sys.Stdio.eprintln("  --rom-dir <dir>        Directory with basic/kernal/chargen (and 1541) ROM files")
     std.sys.Stdio.eprintln("  --basic <path>         Explicit 8 KB BASIC ROM path")
     std.sys.Stdio.eprintln("  --kernal <path>        Explicit 8 KB KERNAL ROM path")
     std.sys.Stdio.eprintln("  --chargen <path>       Explicit 4 KB CHARGEN ROM path")
+    std.sys.Stdio.eprintln("  --dos1541 <path>       Explicit 16 KB 1541 DOS ROM path (auto-discovered for .d64)")
     std.sys.Stdio.eprintln("")
-    std.sys.Stdio.eprintln("Execution Options:")
+    std.sys.Stdio.eprintln("Media & Execution Options:")
     std.sys.Stdio.eprintln("  --prg <path>           Load a .prg file after booting to READY.")
-    std.sys.Stdio.eprintln("  --no-run               Load .prg without injecting RUN")
+    std.sys.Stdio.eprintln("  --crt <path>           Attach a .crt cartridge image (8K/16K/Ultimax/Ocean/C64GS/MagicDesk/EasyFlash)")
+    std.sys.Stdio.eprintln("  --d64 <path>           Mount a .d64 disk image into cycle-accurate 1541 Drive 8")
+    std.sys.Stdio.eprintln("  --no-run               Load .prg / mount .d64 without auto-running")
     std.sys.Stdio.eprintln("  --type <text>          Type ASCII text after READY. (supports \\n)")
     std.sys.Stdio.eprintln("  --headless             Run without opening an SDL2 window or audio device")
     std.sys.Stdio.eprintln("  --frames <N>           Number of PAL frames to run (default: 180 headless, 0=unlimited)")
@@ -156,18 +184,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         } else if a == "--dump-regs" {
             cfg.dump_regs = true
             i += 1u64
-        } else if a == "--cycles" && (i + 1u64) < n {
-            match parse_u64_arg(args[i + 1u64]) {
-                .Some(v) => {
-                    cfg.cycles = v
-                    cfg.cycles_set = true
-                }
-                .None => {
-                    std.sys.Stdio.eprintln("error: invalid --cycles value: ${args[i + 1u64]}")
-                    return 2u8
-                }
-            }
-            i += 2u64
         } else if a == "--rom-dir" && (i + 1u64) < n {
             cfg.rom_dir = args[i + 1u64].clone()
             i += 2u64
@@ -180,8 +196,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         } else if a == "--chargen" && (i + 1u64) < n {
             cfg.chargen_path = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--dos1541" && (i + 1u64) < n {
+            cfg.dos1541_path = args[i + 1u64].clone()
+            i += 2u64
         } else if a == "--prg" && (i + 1u64) < n {
             cfg.prg_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--crt" && (i + 1u64) < n {
+            cfg.crt_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--d64" && (i + 1u64) < n {
+            cfg.d64_path = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--type" && (i + 1u64) < n {
             cfg.type_str = unescape_type_text(args[i + 1u64])
@@ -200,6 +225,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 }
                 .None => {
                     std.sys.Stdio.eprintln("error: invalid --frames value: ${args[i + 1u64]}")
+                    return 2u8
+                }
+            }
+            i += 2u64
+        } else if a == "--cycles" && (i + 1u64) < n {
+            match parse_u64_arg(args[i + 1u64]) {
+                .Some(v) => {
+                    cfg.cycles = v
+                    cfg.cycles_set = true
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid --cycles value: ${args[i + 1u64]}")
                     return 2u8
                 }
             }
@@ -223,6 +260,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             std.sys.Stdio.eprintln("error: unknown or incomplete option: ${a}")
             print_usage()
             return 2u8
+        } else if ends_with_ci(a, ".crt") && cfg.crt_path.len() == 0u64 {
+            cfg.crt_path = a.clone()
+            i += 1u64
+        } else if ends_with_ci(a, ".d64") && cfg.d64_path.len() == 0u64 {
+            cfg.d64_path = a.clone()
+            i += 1u64
         } else if cfg.prg_path.len() == 0u64 {
             cfg.prg_path = a.clone()
             i += 1u64
@@ -247,7 +290,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 
     let m = C64Machine.new()
 
-    // Load ROMs (explicit paths or directory auto-discovery)
+    // Load C64 ROMs
     let roms_ok = if cfg.basic_path.len() > 0u64 || cfg.kernal_path.len() > 0u64 || cfg.chargen_path.len() > 0u64 {
         if cfg.basic_path.len() == 0u64 || cfg.kernal_path.len() == 0u64 || cfg.chargen_path.len() == 0u64 {
             std.sys.Stdio.eprintln("error: --basic, --kernal, and --chargen must all be provided together")
@@ -285,13 +328,106 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         print_usage()
         return 2u8
     }
-
     if !roms_ok {
         return 1u8
     }
 
-    // Boot cleanly before injecting PRG or typing text
-    let need_ready = cfg.prg_path.len() > 0u64 || cfg.type_str.len() > 0u64
+    // Load 1541 DOS ROM when explicit --dos1541 or a .d64 disk image is specified
+    if cfg.dos1541_path.len() > 0u64 {
+        let d_ok = try {
+            u64x.rom.load_dos1541_file(mut m.bus.drive, cfg.dos1541_path)?
+            true
+        } catch {
+            u64x.bus.RomSizeError { slot, expected, actual } => {
+                std.sys.Stdio.eprintln("error: ${slot} ROM must be ${expected} bytes (got ${actual})")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read 1541 DOS ROM '${cfg.dos1541_path}'")
+                false
+            }
+        }
+        if !d_ok {
+            return 1u8
+        }
+    } else if cfg.d64_path.len() > 0u64 {
+        let found = try {
+            if cfg.rom_dir.len() > 0u64 {
+                u64x.rom.try_load_dos1541_from_dir(mut m.bus.drive, cfg.rom_dir)?
+            } else {
+                false
+            }
+        } catch {
+            u64x.bus.RomSizeError { slot, expected, actual } => {
+                std.sys.Stdio.eprintln("error: ${slot} ROM must be ${expected} bytes (got ${actual})")
+                return 1u8
+            }
+        }
+        if !found {
+            std.sys.Stdio.eprintln("error: 1541 DOS ROM required for .d64 (place dos1541*.bin in --rom-dir or ../DRIVES, or pass --dos1541)")
+            return 1u8
+        }
+    }
+
+    // Attach optional .crt cartridge BEFORE cold reset (so reset vector sees EXROM/GAME/Ultimax)
+    if cfg.crt_path.len() > 0u64 {
+        let crt_ok = try {
+            m.attach_crt_file(cfg.crt_path)?
+            true
+        } catch {
+            u64x.cart.CrtError.NotCrt => {
+                std.sys.Stdio.eprintln("error: '${cfg.crt_path}' is not a valid .crt cartridge file")
+                false
+            }
+            u64x.cart.CrtError.TruncatedHeader { actual } => {
+                std.sys.Stdio.eprintln("error: truncated .crt header (${actual} bytes)")
+                false
+            }
+            u64x.cart.CrtError.UnknownHardware { hw_type } => {
+                std.sys.Stdio.eprintln("error: unsupported .crt hardware type ${hw_type}")
+                false
+            }
+            u64x.cart.CrtError.NoBanks => {
+                std.sys.Stdio.eprintln("error: .crt file contains no ROM banks")
+                false
+            }
+            u64x.cart.CrtError.BankOutOfRange { bank, limit } => {
+                std.sys.Stdio.eprintln("error: .crt bank ${bank} out of range (max ${limit})")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read .crt file '${cfg.crt_path}'")
+                false
+            }
+        }
+        if !crt_ok {
+            return 1u8
+        }
+    }
+
+    // Mount optional .d64 disk image into 1541 Drive 8
+    if cfg.d64_path.len() > 0u64 {
+        let d64_ok = try {
+            m.attach_d64_file(cfg.d64_path)?
+            true
+        } catch {
+            u64x.gcr.D64Error.InvalidSize { actual } => {
+                std.sys.Stdio.eprintln("error: invalid .d64 image size (${actual} bytes)")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read .d64 file '${cfg.d64_path}'")
+                false
+            }
+        }
+        if !d64_ok {
+            return 1u8
+        }
+    }
+
+    // Boot cleanly before injecting PRG, auto-loading D64, or typing text
+    let d64_autorun = cfg.d64_path.len() > 0u64 && cfg.auto_run && cfg.crt_path.len() == 0u64 && cfg.prg_path.len() == 0u64 && cfg.type_str.len() == 0u64
+    let need_ready = cfg.prg_path.len() > 0u64 || cfg.type_str.len() > 0u64 || d64_autorun
     if need_ready {
         let ready = m.boot_to_ready(300u64)
         if !ready {
@@ -328,6 +464,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
     }
 
+    // Auto-start .d64 by typing LOAD"*",8,1 through the real CIA 1 keyboard matrix
+    if d64_autorun {
+        m.type_text("LOAD\"*\",8,1\n")
+    }
+
     // Queue optional typed text via C64 keyboard matrix
     if cfg.type_str.len() > 0u64 {
         m.type_text(cfg.type_str)
@@ -354,18 +495,24 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 }
             }
         } else {
-            let total_frames = if cfg.frames_set { cfg.frames } else { 180u64 }
-            for _ in 0..total_frames {
-                if m.run_frame() == .Jammed {
-                    std.sys.Stdio.eprintln("warning: CPU jammed at PC=${m.cpu.reg_pc}")
-                    break
-                }
-                if collect_audio {
-                    let _ = m.drain_audio(mut recorded_pcm)
-                } else {
-                    m.bus.sid.clear_pcm()
-                }
+        let total_frames = if cfg.frames_set { cfg.frames } else { 180u64 }
+        let pending_run = d64_autorun
+        let ready_before = if pending_run { u64x.prg.count_ready_on_screen(m.bus.ram) } else { 0u64 }
+        for _ in 0..total_frames {
+            if m.run_frame() == .Jammed {
+                std.sys.Stdio.eprintln("warning: CPU jammed at PC=${m.cpu.reg_pc}")
+                break
             }
+            if pending_run && u64x.prg.count_ready_on_screen(m.bus.ram) > ready_before {
+                u64x.prg.inject_run_command(mut m.bus)
+                pending_run = false
+            }
+            if collect_audio {
+                let _ = m.drain_audio(mut recorded_pcm)
+            } else {
+                m.bus.sid.clear_pcm()
+            }
+        }
         }
 
         if cfg.dump_regs {
@@ -439,7 +586,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     // Interactive macOS SDL2 frontend
     let max_frames = if cfg.frames_set { cfg.frames } else { 0u64 }
     let rc = provide { u64x.host.SdlHost } {
-        u64x.host.run_interactive(mut m, cfg.scale, max_frames)
+        u64x.host.run_interactive(mut m, cfg.scale, max_frames, d64_autorun)
     }
     if rc != 0i32 {
         std.sys.Stdio.eprintln("error: SDL2 initialization failed (code ${rc})")

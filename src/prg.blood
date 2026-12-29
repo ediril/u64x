@@ -96,9 +96,9 @@ pub fn inject_run_command(mut bus: u64x.bus.C64Bus) {
     inject_kernal_keys(mut bus, cmd)
 }
 
-/// Return true once the KERNAL startup banner has printed `READY.` in `$0400..$07E7`.
-pub fn screen_contains_ready(ram: [u8]) -> bool {
-    // C64 uppercase screen codes for "READY.": R=18, E=5, A=1, D=4, Y=25, .=46
+/// Count occurrences of `READY.` in screen RAM `$0400..$07E7`.
+pub fn count_ready_on_screen(ram: [u8]) -> u64 {
+    let count: u64 = 0u64
     for i in 0..994u64 {
         let p = 0x0400u64 + i
         if ram[p] == 18u8
@@ -108,10 +108,15 @@ pub fn screen_contains_ready(ram: [u8]) -> bool {
             && ram[p + 4u64] == 25u8
             && ram[p + 5u64] == 46u8
         {
-            return true
+            count += 1u64
         }
     }
-    false
+    count
+}
+
+/// Return true once the KERNAL startup banner has printed `READY.` in `$0400..$07E7`.
+pub fn screen_contains_ready(ram: [u8]) -> bool {
+    count_ready_on_screen(ram) > 0u64
 }
 
 /// Decode one C64 screen code (0..255) to printable ASCII.

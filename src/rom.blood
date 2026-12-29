@@ -1,4 +1,4 @@
-// Host filesystem ROM loader for user-supplied local C64 ROM images.
+// Host filesystem ROM loader for user-supplied local C64 and 1541 ROM images.
 // Copyrighted Commodore ROM images are never bundled in this repository.
 
 namespace u64x.rom
@@ -64,7 +64,6 @@ priv fn find_rom_in_dir(
             .None => {}
         }
     }
-    // None of the candidates existed: surface a real IoError on the canonical filename
     let fallback = "${dir}/${candidates[0u64]}"
     let _ = std.sys.Fs.read(fallback)?
     Vec.new<u8>()
@@ -86,4 +85,47 @@ pub fn load_c64_roms_from_dir(
     bus.load_basic_rom(basic)?
     bus.load_kernal_rom(kernal)?
     bus.load_chargen_rom(chargen)?
+}
+
+/// Load a 16 KB Commodore 1541 DOS ROM file into `drive`.
+pub fn load_dos1541_file(
+    mut drive: u64x.drive.Drive1541,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, u64x.bus.RomSizeError } {
+    let data = load_rom_file(path, "DOS1541", u64x.drive.DRIVE_ROM_SIZE)?
+    drive.load_rom(data)?
+}
+
+/// Auto-discover a 16 KB 1541 DOS ROM in `rom_dir` or VICE's sibling `../DRIVES` directory.
+/// Returns `true` if loaded, `false` if no 1541 DOS ROM file was found.
+pub fn try_load_dos1541_from_dir(
+    mut drive: u64x.drive.Drive1541,
+    rom_dir: str,
+) -> bool needs { std.sys.Fs } fails { u64x.bus.RomSizeError } {
+    let paths: [str; 8] = [
+        "${rom_dir}/dos1541-325302-01+901229-05.bin",
+        "${rom_dir}/dos1541ii-251968-03.bin",
+        "${rom_dir}/dos1541.bin",
+        "${rom_dir}/dos1541",
+        "${rom_dir}/1541.rom",
+        "${rom_dir}/../DRIVES/dos1541-325302-01+901229-05.bin",
+        "${rom_dir}/../DRIVES/dos1541ii-251968-03.bin",
+        "${rom_dir}/../DRIVES/dos1541.bin",
+    ]
+    for i in 0..8u64 {
+        let found: Option<Vec<u8>> = try {
+            let bytes = std.sys.Fs.read(paths[i])?
+            .Some(bytes)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match found {
+            .Some(data) => {
+                drive.load_rom(data)?
+                return true
+            }
+            .None => {}
+        }
+    }
+    false
 }

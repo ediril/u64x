@@ -50,11 +50,14 @@ pub fn C64Machine.run_cycles(mut m: C64Machine, cycles: u64) -> u64x.cpu.JamStat
         }
     }
     m.bus.sid.catch_up(m.cpu.clk)
+    if m.bus.drive.enabled {
+        m.bus.drive.catch_up(m.cpu.clk)
+    }
     .Ok
 }
 
 /// Advance the machine until the VIC-II completes and publishes the next frame,
-/// catching SID PCM audio up to the frame boundary.
+/// catching SID PCM audio and any active 1541 drive up to the frame boundary.
 pub fn C64Machine.run_frame(mut m: C64Machine) -> u64x.cpu.JamStatus {
     let start_frame = m.bus.vic.frame
     while m.bus.vic.frame == start_frame {
@@ -64,6 +67,9 @@ pub fn C64Machine.run_frame(mut m: C64Machine) -> u64x.cpu.JamStatus {
         }
     }
     m.bus.sid.catch_up(m.cpu.clk)
+    if m.bus.drive.enabled {
+        m.bus.drive.catch_up(m.cpu.clk)
+    }
     .Ok
 }
 
@@ -98,6 +104,18 @@ pub fn C64Machine.load_prg_bytes(mut m: C64Machine, data: [u8]) -> u64x.prg.PrgI
 /// Read and inject a `.prg` file from the host filesystem into RAM.
 pub fn C64Machine.load_prg_file(mut m: C64Machine, path: str) -> u64x.prg.PrgInfo needs { std.sys.Fs } fails { std.sys.IoError, u64x.prg.PrgError } {
     u64x.prg.load_prg_file(mut m.bus, path)?
+}
+
+/// Attach a parsed `.crt` cartridge from file and configure EXROM/GAME lines.
+pub fn C64Machine.attach_crt_file(mut m: C64Machine, path: str) needs { std.sys.Fs } fails { std.sys.IoError, u64x.cart.CrtError } {
+    let cart = u64x.cart.Cartridge.from_file(path)?
+    m.bus.attach_cartridge(move cart)
+}
+
+/// Mount a `.d64` disk image from file into 1541 Drive 8.
+pub fn C64Machine.attach_d64_file(mut m: C64Machine, path: str) needs { std.sys.Fs } fails { std.sys.IoError, u64x.gcr.D64Error } {
+    let data = std.sys.Fs.read(path)?
+    m.bus.drive.attach_d64(data)?
 }
 
 /// Queue ASCII text as timed matrix key presses starting at the current CPU clock.

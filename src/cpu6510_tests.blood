@@ -153,6 +153,9 @@ impl u64x.bus.CpuBus for FlatTestBus {
     fn restore_nmi_press(mut _b: Self, _clk: u64) -> bool {
         false
     }
+    fn poll_set_overflow(mut _b: Self, _clk: u64) -> bool {
+        false
+    }
 
     fn cpu_reset(mut b: Self) -> () {
         b.reset_calls += 1u64

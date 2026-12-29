@@ -1,0 +1,575 @@
+// Commodore 1541 D64 disk image encoder, GCR codec, and rotating magnetic head model.
+//
+// Ported from TRX64 crates/trx64-core/src/gcr.rs and rotation.rs (GPL-3.0-or-later),
+// matching VICE gcr.c, fsimage-dxx.c, and drive/rotation.c (GPL-2.0-or-later).
+
+namespace u64x.gcr
+
+pub const DRIVE_HALFTRACKS_1541: u64 = 84u64
+pub const D64_TRACKS_STD: u8 = 35u8
+pub const MAX_TRACKS_1541: u8 = 42u8
+const D64_BLOCKS_35: u64 = 683u64
+
+// byte_ready_active flags (VICE drive.h)
+pub const BRA_BYTE_READY: u8 = 0x02u8
+pub const BRA_MOTOR_ON: u8 = 0x04u8
+
+// Settle delays in 1 MHz drive cycles (VICE drive.h)
+pub const DRIVE_ATTACH_DELAY: u64 = 1800000u64 // 3 * 600,000
+pub const DRIVE_DETACH_DELAY: u64 = 600000u64  // 3 * 200,000
+
+// 4-bit nybble -> 5-bit GCR lookup (VICE gcr.c)
+const GCR_CONV_DATA: [u8; 16] = [
+    0x0Au8, 0x0Bu8, 0x12u8, 0x13u8, 0x0Eu8, 0x0Fu8, 0x16u8, 0x17u8,
+    0x09u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x0Du8, 0x1Du8, 0x1Eu8, 0x15u8,
+]
+
+// D64 geometry tables indexed by speed zone 0..3
+const SECTOR_MAP_D64: [u8; 4] = [17u8, 18u8, 19u8, 21u8]
+const RAW_TRACK_SIZE_D64: [u64; 4] = [6250u64, 6666u64, 7142u64, 7692u64]
+const GAP_SIZE_D64: [u64; 4] = [9u64, 12u64, 17u64, 8u64]
+const HEADER_GAP_D64: u64 = 9u64
+const SYNC_LEN_D64: u64 = 5u64
+const SECTOR_GCR_SIZE_WITH_HEADER: u64 = 335u64
+
+// Bitrate (bps) in the 4 speed zones at 1 MHz (VICE rotation.c rot_speed_bps[0])
+const ROT_SPEED_BPS: [u32; 4] = [250000u32, 266667u32, 285714u32, 307692u32]
+
+@derive(Copy, Eq, Show)
+pub enum D64Error {
+    InvalidSize { actual: u64 },
+}
+
+/// Validate a `.d64` file length (35..=42 tracks, with or without per-sector error bytes).
+/// Returns the track count (35..=42), or fails with `D64Error.InvalidSize`.
+pub fn d64_tracks_for_len(len: u64) -> u8 fails { D64Error } {
+    let tracks: u8 = D64_TRACKS_STD
+    let blocks: u64 = D64_BLOCKS_35
+    while tracks <= MAX_TRACKS_1541 {
+        if len == blocks * 256u64 || len == blocks * 256u64 + blocks {
+            return tracks
+        }
+        tracks += 1u8
+        blocks += 17u64
+    }
+    fail D64Error.InvalidSize { actual: len }
+}
+
+/// Speed zone (0..3) for a 1-based D64 track number.
+@inline
+pub fn d64_speed_zone(track: u8) -> u64 {
+    let z: u64 = 0u64
+    if track < 31u8 { z += 1u64 }
+    if track < 25u8 { z += 1u64 }
+    if track < 18u8 { z += 1u64 }
+    z
+}
+
+@inline
+pub fn d64_sectors_per_track(track: u8) -> u8 {
+    SECTOR_MAP_D64[d64_speed_zone(track)]
+}
+
+@inline
+pub fn d64_raw_track_size(track: u8) -> u64 {
+    RAW_TRACK_SIZE_D64[d64_speed_zone(track)]
+}
+
+/// Linear 0-based sector index for 1-based `(track, sector)` in a `tracks`-track D64.
+pub fn d64_linear_sector(track: u8, sector: u8, tracks: u8) -> Option<u64> {
+    if track < 1u8 || track > tracks {
+        return .None
+    }
+    if sector >= d64_sectors_per_track(track) {
+        return .None
+    }
+    let linear: u64 = 0u64
+    let t: u8 = 1u8
+    while t < track {
+        linear += d64_sectors_per_track(t).to_u64()
+        t += 1u8
+    }
+    .Some(linear + sector.to_u64())
+}
+
+/// Encode 4 raw bytes into 5 GCR bytes at `dest[dest_off..dest_off+5]`.
+@overflow(wrap)
+priv fn gcr_convert_4bytes(src: [u8], src_off: u64, mut dest: Vec<u8>, dest_off: u64) {
+    let tdest: u32 = 0u32
+    let s = src_off
+    let d = dest_off
+    let shift: u32 = 2u32
+    while shift < 10u32 {
+        tdest = (tdest << 5u32) & 0xFFFFu32
+        tdest |= GCR_CONV_DATA[((src[s] >> 4u8) & 0x0Fu8).to_u64()].to_u32()
+        tdest = (tdest << 5u32) & 0xFFFFu32
+        tdest |= GCR_CONV_DATA[(src[s] & 0x0Fu8).to_u64()].to_u32()
+        dest[d] = ((tdest >> shift) & 0xFFu32).to_u8()
+        shift += 2u32
+        s += 1u64
+        d += 1u64
+    }
+    dest[d] = (tdest & 0xFFu32).to_u8()
+}
+
+/// Encode one 256-byte sector + sync/header/gaps into `dest` at `dest_off` (VICE gcr.c).
+@overflow(wrap)
+priv fn gcr_encode_sector(
+    sec_buf: [u8],
+    mut dest: Vec<u8>,
+    dest_off: u64,
+    track: u8,
+    sector: u8,
+    id1: u8,
+    id2: u8,
+) {
+    let buf: [u8; 4] = [0u8; 4]
+    let d = dest_off
+
+    // 5-byte header sync ($FF)
+    for i in 0..5u64 {
+        dest[d + i] = 0xFFu8
+    }
+    d += 5u64
+
+    // Header block ($08, checksum, sector, track)
+    let hdr_chk = sector ^ track ^ id2 ^ id1
+    buf[0u64] = 0x08u8
+    buf[1u64] = hdr_chk
+    buf[2u64] = sector
+    buf[3u64] = track
+    gcr_convert_4bytes(buf, 0u64, mut dest, d)
+    d += 5u64
+
+    // Header ID block (id2, id1, $0F, $0F)
+    buf[0u64] = id2
+    buf[1u64] = id1
+    buf[2u64] = 0x0Fu8
+    buf[3u64] = 0x0Fu8
+    gcr_convert_4bytes(buf, 0u64, mut dest, d)
+    d += 5u64
+
+    // 9-byte header gap (already filled with $55)
+    d += HEADER_GAP_D64
+
+    // 5-byte data sync ($FF)
+    for i in 0..SYNC_LEN_D64 {
+        dest[d + i] = 0xFFu8
+    }
+    d += SYNC_LEN_D64
+
+    // Data block: first group ($07, data[0..2])
+    let data_chk = sec_buf[0u64] ^ sec_buf[1u64] ^ sec_buf[2u64]
+    buf[0u64] = 0x07u8
+    buf[1u64] = sec_buf[0u64]
+    buf[2u64] = sec_buf[1u64]
+    buf[3u64] = sec_buf[2u64]
+    gcr_convert_4bytes(buf, 0u64, mut dest, d)
+    let b: u64 = 3u64
+    d += 5u64
+
+    // 63 middle groups of 4 bytes each
+    for _ in 0..63u64 {
+        data_chk ^= sec_buf[b] ^ sec_buf[b + 1u64] ^ sec_buf[b + 2u64] ^ sec_buf[b + 3u64]
+        gcr_convert_4bytes(sec_buf, b, mut dest, d)
+        b += 4u64
+        d += 5u64
+    }
+
+    // Final group (data[255], checksum, 0, 0)
+    buf[0u64] = sec_buf[255u64]
+    buf[1u64] = data_chk ^ sec_buf[255u64]
+    buf[2u64] = 0u8
+    buf[3u64] = 0u8
+    gcr_convert_4bytes(buf, 0u64, mut dest, d)
+}
+
+/// 84-half-track GCR disk representation stored as a flat buffer + per-track offsets/sizes.
+pub struct GcrImage {
+    pub loaded: bool,
+    pub track_off: [u64; 84],
+    pub track_size: [u64; 84],
+    pub data: Vec<u8>,
+}
+
+pub fn GcrImage.empty() -> GcrImage {
+    GcrImage {
+        loaded: false,
+        track_off: [0u64; 84],
+        track_size: [0u64; 84],
+        data: Vec.new<u8>(),
+    }
+}
+
+/// Build an 84-half-track GCR image from a validated 35..42-track `.d64` buffer.
+/// Byte-exact port of VICE `fsimage_read_dxx_image` (including BAM ID and track skew).
+pub fn GcrImage.from_d64(bytes: [u8]) -> GcrImage fails { D64Error } {
+    let num_tracks = d64_tracks_for_len(bytes.len())?
+
+    // Extract 2-byte disk ID from BAM (track 18, sector 0, offset $A2/$A3)
+    let id1: u8 = 0xA0u8
+    let id2: u8 = 0xA0u8
+    match d64_linear_sector(18u8, 0u8, num_tracks) {
+        .Some(lin) => {
+            let off = lin * 256u64 + 162u64
+            if off + 1u64 < bytes.len() {
+                id1 = bytes[off]
+                id2 = bytes[off + 1u64]
+            }
+        }
+        .None => {}
+    }
+
+    // Precompute total buffer size across all 84 half-tracks
+    let track_off: [u64; 84] = [0u64; 84]
+    let track_size: [u64; 84] = [0u64; 84]
+    let total_bytes: u64 = 0u64
+    for t_idx in 0..42u64 {
+        let track = (t_idx + 1u64).to_u8()
+        let sz = d64_raw_track_size(track)
+        let ht = t_idx * 2u64
+        track_off[ht] = total_bytes
+        track_size[ht] = sz
+        total_bytes += sz
+        track_off[ht + 1u64] = total_bytes
+        track_size[ht + 1u64] = sz
+        total_bytes += sz
+    }
+
+    let data = Vec.filled<u8>(total_bytes, 0u8)
+    let tempgcr = Vec.filled<u8>(8192u64, 0x55u8)
+    let sec_buf: [u8; 256] = [0u8; 256]
+    let trackoffset: u64 = 0u64
+
+    for t_idx in 0..42u64 {
+        let track = (t_idx + 1u64).to_u8()
+        let ht = t_idx * 2u64
+        let t_off = track_off[ht]
+        let t_sz = track_size[ht]
+
+        if track <= num_tracks {
+            let gap = GAP_SIZE_D64[d64_speed_zone(track)]
+            let max_sec = d64_sectors_per_track(track)
+            for i in 0..t_sz {
+                tempgcr[i] = 0x55u8
+            }
+            let ptr_off: u64 = 0u64
+            for s_idx in 0..max_sec.to_u64() {
+                let sector = s_idx.to_u8()
+                match d64_linear_sector(track, sector, num_tracks) {
+                    .Some(lin) => {
+                        let base = lin * 256u64
+                        for k in 0..256u64 {
+                            sec_buf[k] = bytes[base + k]
+                        }
+                        gcr_encode_sector(sec_buf, mut tempgcr, ptr_off, track, sector, id1, id2)
+                    }
+                    .None => {}
+                }
+                ptr_off += SECTOR_GCR_SIZE_WITH_HEADER + HEADER_GAP_D64 + gap + SYNC_LEN_D64 * 2u64
+            }
+
+            // Inter-track skew rotation (VICE fsimage-dxx.c)
+            trackoffset += ptr_off - gap
+            trackoffset += (t_sz * 100u64) / 270u64
+            trackoffset = trackoffset % t_sz
+
+            let split = t_sz - trackoffset
+            for i in 0..split {
+                data[t_off + trackoffset + i] = tempgcr[i]
+            }
+            for i in 0..trackoffset {
+                data[t_off + i] = tempgcr[split + i]
+            }
+        } else {
+            // Unpopulated tracks above num_tracks: 0x55-filled
+            for i in 0..t_sz {
+                data[t_off + i] = 0x55u8
+            }
+        }
+        // Odd half-track stays zero-filled
+    }
+
+    GcrImage {
+        loaded: true,
+        track_off,
+        track_size,
+        data,
+    }
+}
+
+/// 1541 rotating GCR disk head model (VICE `rotation_1541_simple` + head/motor/WPS state).
+pub struct Rotation {
+    pub image: GcrImage,
+    pub accum: u32,
+    pub rotation_last_clk: u64,
+    pub last_read_data: u32,
+    pub last_write_data: u8,
+    pub bit_counter: i32,
+    pub speed_zone: u64,
+    pub gcr_head_offset: u32,
+    pub current_half_track: u32, // 2..=84 (power-on 36 = Track 18)
+    pub gcr_current_track_size: u64,
+    pub gcr_write_value: u8,
+    pub read_write_mode: bool,   // true = read, false = write
+    pub byte_ready_active: u8,   // BRA_BYTE_READY | BRA_MOTOR_ON
+    pub gcr_read: u8,
+    pub byte_ready_edge: u8,
+    pub byte_ready_level: u8,
+    pub attach_clk: u64,
+    pub detach_clk: u64,
+    pub read_only: bool,
+}
+
+pub fn Rotation.new() -> Rotation {
+    Rotation {
+        image: GcrImage.empty(),
+        accum: 0u32,
+        rotation_last_clk: 0u64,
+        last_read_data: 0u32,
+        last_write_data: 0u8,
+        bit_counter: 0i32,
+        speed_zone: 0u64,
+        gcr_head_offset: 0u32,
+        current_half_track: 36u32,
+        gcr_current_track_size: 0u64,
+        gcr_write_value: 0u8,
+        read_write_mode: true,
+        byte_ready_active: 0u8,
+        gcr_read: 0u8,
+        byte_ready_edge: 0u8,
+        byte_ready_level: 0u8,
+        attach_clk: 0u64,
+        detach_clk: 0u64,
+        read_only: false,
+    }
+}
+
+pub fn Rotation.reset(mut r: Rotation) {
+    r.accum = 0u32
+    r.rotation_last_clk = 0u64
+    r.last_read_data = 0u32
+    r.last_write_data = 0u8
+    r.bit_counter = 0i32
+    r.speed_zone = 0u64
+    r.gcr_head_offset = 0u32
+    r.gcr_write_value = 0u8
+    r.read_write_mode = true
+    r.byte_ready_active = 0u8
+    r.gcr_read = 0u8
+    r.byte_ready_edge = 0u8
+    r.byte_ready_level = 0u8
+    r.attach_clk = 0u64
+    r.detach_clk = 0u64
+    r.set_half_track(36u32)
+}
+
+pub fn Rotation.attach(mut r: Rotation, move img: GcrImage, clk: u64) {
+    r.image = move img
+    r.gcr_current_track_size = 0u64
+    r.gcr_head_offset = 0u32
+    let ht = r.current_half_track
+    r.current_half_track = 0u32
+    r.set_half_track(ht)
+    // Immediate attach when clk == 0 (pre-boot mount), or settle window if hot-swapped
+    r.attach_clk = if clk == 0u64 { 0u64 } else { clk }
+    r.rotation_last_clk = clk
+}
+
+pub fn Rotation.set_half_track(mut r: Rotation, num_in: u32) {
+    let num = num_in
+    if num > 84u32 { num = 84u32 }
+    if num < 2u32 { num = 2u32 }
+    r.current_half_track = num
+    let idx = (num - 2u32).to_u64()
+    if r.image.loaded && idx < DRIVE_HALFTRACKS_1541 {
+        let new_size = r.image.track_size[idx]
+        if r.gcr_current_track_size != 0u64 {
+            r.gcr_head_offset = ((r.gcr_head_offset.to_u64() * new_size) / r.gcr_current_track_size).to_u32()
+        } else {
+            r.gcr_head_offset = 0u32
+        }
+        r.gcr_current_track_size = new_size
+    } else {
+        r.gcr_current_track_size = 0u64
+        r.gcr_head_offset = 0u32
+    }
+}
+
+pub fn Rotation.move_head(mut r: Rotation, step: i32) {
+    let next = r.current_half_track.to_i32() + step
+    let clamped: u32 = if next < 2i32 { 2u32 } else { next.to_u32() }
+    r.set_half_track(clamped)
+}
+
+@inline
+pub fn Rotation.speed_zone_set(mut r: Rotation, zone: u64) {
+    r.speed_zone = zone & 3u64
+}
+
+@inline
+pub fn Rotation.begins(mut r: Rotation, clk: u64) {
+    r.rotation_last_clk = clk
+}
+
+/// Advance the rotating disk head to 1 MHz drive clock `clk` (`rotation_1541_simple`).
+@overflow(wrap)
+pub fn Rotation.rotate_disk(mut r: Rotation, clk: u64) {
+    if (r.byte_ready_active & BRA_MOTOR_ON) == 0u8 {
+        return
+    }
+    let delta = clk - r.rotation_last_clk
+    r.rotation_last_clk = clk
+    if delta == 0u64 {
+        return
+    }
+
+    let bps = ROT_SPEED_BPS[r.speed_zone]
+    let bits_moved: u64 = 0u64
+    let rem = delta
+    while rem > 0u64 {
+        let tdelta = if rem > 1000u64 { 1000u64 } else { rem }
+        rem -= tdelta
+        let acc = r.accum.to_u64() + bps.to_u64() * tdelta
+        bits_moved += acc / 1000000u64
+        r.accum = (acc % 1000000u64).to_u32()
+    }
+
+    if bits_moved == 0u64 {
+        return
+    }
+
+    let idx = if r.current_half_track >= 2u32 { (r.current_half_track - 2u32).to_u64() } else { 0u64 }
+    let track_loaded = r.image.loaded && idx < DRIVE_HALFTRACKS_1541 && r.gcr_current_track_size > 0u64
+    let t_off = if track_loaded { r.image.track_off[idx] } else { 0u64 }
+    let t_sz = r.gcr_current_track_size.to_u32()
+
+    if r.read_write_mode {
+        let off = r.gcr_head_offset
+        let last_read_data: u32 = r.last_read_data << 7u32
+        let bit_counter = r.bit_counter
+
+        let cur_byte: u32 = if !track_loaded {
+            0u32
+        } else {
+            let b_idx = (off >> 3u32).to_u64()
+            let raw_b = if b_idx < r.gcr_current_track_size { r.image.data[t_off + b_idx] } else { 0u8 }
+            raw_b.to_u32() << (off & 7u32)
+        }
+
+        let left = bits_moved
+        while left != 0u64 {
+            left -= 1u64
+            cur_byte = cur_byte << 1u32
+            off = off + 1u32
+            if (off & 7u32) == 0u32 {
+                if t_sz > 0u32 && (off >> 3u32) >= t_sz {
+                    off = 0u32
+                }
+                cur_byte = if !track_loaded {
+                    0u32
+                } else {
+                    r.image.data[t_off + (off >> 3u32).to_u64()].to_u32()
+                }
+            }
+
+            last_read_data = (last_read_data << 1u32) | (cur_byte & 0x80u32)
+            r.last_write_data = (r.last_write_data << 1u8) & 0xFFu8
+
+            // Sync check on bits 7..16 (ten consecutive 1 bits = SYNC)
+            if ((~last_read_data) & 0x1FF80u32) != 0u32 {
+                bit_counter += 1i32
+                if bit_counter == 8i32 {
+                    bit_counter = 0i32
+                    r.gcr_read = ((last_read_data >> 7u32) & 0xFFu32).to_u8()
+                    r.last_write_data = r.gcr_read
+                    if (r.byte_ready_active & BRA_BYTE_READY) != 0u8 {
+                        r.byte_ready_edge = 1u8
+                        r.byte_ready_level = 1u8
+                    }
+                }
+            } else {
+                bit_counter = 0i32
+            }
+        }
+
+        r.last_read_data = (last_read_data >> 7u32) & 0x3FFu32
+        r.bit_counter = bit_counter
+        r.gcr_head_offset = off
+        if r.gcr_read == 0u8 {
+            r.gcr_read = 0x11u8
+        }
+    } else {
+        // Write path: advance bit counter & write GCR bits in memory
+        let left = bits_moved
+        while left != 0u64 {
+            left -= 1u64
+            r.last_read_data = (r.last_read_data << 1u32) & 0x3FEu32
+            if (r.last_read_data & 0x0Fu32) == 0u32 {
+                r.last_read_data |= 1u32
+            }
+            if track_loaded && !r.read_only {
+                let off = r.gcr_head_offset
+                let b_idx = (off >> 3u32).to_u64()
+                let mask = 0x80u8 >> (off & 7u32).to_u8()
+                if (r.last_write_data & 0x80u8) != 0u8 {
+                    r.image.data[t_off + b_idx] |= mask
+                } else {
+                    r.image.data[t_off + b_idx] &= ~mask
+                }
+                let next_off = off + 1u32
+                r.gcr_head_offset = if (next_off >> 3u32) >= t_sz { 0u32 } else { next_off }
+            }
+            r.last_write_data = (r.last_write_data << 1u8) & 0xFFu8
+            r.bit_counter += 1i32
+            if r.bit_counter == 8i32 {
+                r.bit_counter = 0i32
+                r.last_write_data = r.gcr_write_value
+                if (r.byte_ready_active & BRA_BYTE_READY) != 0u8 {
+                    r.byte_ready_edge = 1u8
+                    r.byte_ready_level = 1u8
+                }
+            }
+        }
+    }
+}
+
+/// Active-low SYNC pin (0 = SYNC found, 0x80 = no sync) — VICE `rotation_sync_found`.
+@inline
+pub fn Rotation.sync_found(r: Rotation) -> u8 {
+    if !r.read_write_mode || r.attach_clk != 0u64 {
+        return 0x80u8
+    }
+    if r.last_read_data == 0x3FFu32 { 0x00u8 } else { 0x80u8 }
+}
+
+/// Advance rotation and latch `GCR_read` for VIA2 PRA read (`rotation_byte_read`).
+@overflow(wrap)
+pub fn Rotation.byte_read(mut r: Rotation, clk: u64) {
+    if r.attach_clk != 0u64 {
+        if (clk - r.attach_clk) < DRIVE_ATTACH_DELAY {
+            r.gcr_read = 0u8
+            return
+        }
+        r.attach_clk = 0u64
+    }
+    r.rotate_disk(clk)
+}
+
+/// Write-protect sensor (`0x10` = write-enabled / idle, `0x00` = write-protected / sensor blocked).
+@overflow(wrap)
+pub fn Rotation.writeprotect_sense(mut r: Rotation, clk: u64) -> u8 {
+    if r.detach_clk != 0u64 {
+        if (clk - r.detach_clk) < DRIVE_DETACH_DELAY {
+            return 0x00u8
+        }
+        r.detach_clk = 0u64
+    }
+    if r.attach_clk != 0u64 {
+        if (clk - r.attach_clk) < DRIVE_ATTACH_DELAY {
+            return 0x00u8
+        }
+        r.attach_clk = 0u64
+    }
+    if !r.image.loaded || !r.read_only { 0x10u8 } else { 0x00u8 }
+}

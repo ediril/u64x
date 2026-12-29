@@ -1737,6 +1737,9 @@ priv fn decode_and_execute<B: u64x.bus.CpuBus>(
         0x06u8 => op_asl(mut cpu, mut bus, mut int, mut scratch, p1, p2, 2u16, .Zero, .SZeroRmw)
         0x07u8 => op_slo(mut cpu, mut bus, mut int, mut scratch, p1, p2, 2u16, .Zero, .SZeroRmw)
         0x08u8 => {
+            if bus.poll_set_overflow(cpu.clk) {
+                local_set_overflow(mut cpu, true)
+            }
             let st = local_status(cpu) | P_BREAK
             push_byte(mut cpu, mut bus, st)
             clk_inc(mut cpu, mut bus, mut int)
@@ -1915,7 +1918,12 @@ priv fn decode_and_execute<B: u64x.bus.CpuBus>(
         0x4Eu8 => op_lsr(mut cpu, mut bus, mut int, mut scratch, p1, p2, 3u16, .Abs, .SAbsRmw)
         0x4Fu8 => op_sre(mut cpu, mut bus, mut int, mut scratch, p1, p2, 3u16, .Abs, .SAbsRmw)
 
-        0x50u8 => op_branch(mut cpu, mut bus, mut int, !local_overflow(cpu), p1)
+        0x50u8 => {
+            if bus.poll_set_overflow(cpu.clk) {
+                local_set_overflow(mut cpu, true)
+            }
+            op_branch(mut cpu, mut bus, mut int, !local_overflow(cpu), p1)
+        }
         0x51u8 => {
             let v = call_get(mut cpu, mut bus, mut int, mut scratch, .IndY, p1, p2)
             cpu.reg_a ^= v
@@ -1979,7 +1987,12 @@ priv fn decode_and_execute<B: u64x.bus.CpuBus>(
         0x6Eu8 => op_ror(mut cpu, mut bus, mut int, mut scratch, p1, p2, 3u16, .Abs, .SAbsRmw)
         0x6Fu8 => op_rra(mut cpu, mut bus, mut int, mut scratch, p1, p2, 3u16, .Abs, .SAbsRmw)
 
-        0x70u8 => op_branch(mut cpu, mut bus, mut int, local_overflow(cpu), p1)
+        0x70u8 => {
+            if bus.poll_set_overflow(cpu.clk) {
+                local_set_overflow(mut cpu, true)
+            }
+            op_branch(mut cpu, mut bus, mut int, local_overflow(cpu), p1)
+        }
         0x71u8 => {
             let v = call_get(mut cpu, mut bus, mut int, mut scratch, .IndY, p1, p2)
             op_adc(mut cpu, v, 2u16)
@@ -2100,6 +2113,7 @@ priv fn decode_and_execute<B: u64x.bus.CpuBus>(
         0xB6u8 => op_ld(mut cpu, mut bus, mut int, mut scratch, .X, p1, p2, 2u16, .ZeroY)
         0xB7u8 => op_lax(mut cpu, mut bus, mut int, mut scratch, p1, p2, 2u16, .ZeroY)
         0xB8u8 => {
+            let _ = bus.poll_set_overflow(cpu.clk)
             inc_pc(mut cpu, 1u16)
             local_set_overflow(mut cpu, false)
         }

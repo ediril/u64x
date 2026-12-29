@@ -587,8 +587,14 @@ pub fn VicII.reset(mut v: VicII) {
 
 @overflow(wrap)
 @inline
-priv fn vic_phi1_read(ram: [u8], char_rom: [u8], vbank: u16, addr: u16) -> u8 {
+priv fn vic_phi1_read(ram: [u8], char_rom: [u8], romh: [u8], romh_off: u64, ultimax_romh: bool, vbank: u16, addr: u16) -> u8 {
     let a = addr + vbank
+    if ultimax_romh {
+        if (a & 0x3000u16) == 0x3000u16 {
+            return romh[romh_off + 0x1000u64 + (a & 0x0FFFu16).to_u64()]
+        }
+        return ram[a.to_u64()]
+    }
     if (a & 0x7000u16) == 0x1000u16 && char_rom.len() == 4096u64 {
         char_rom[(a & 0x0FFFu16).to_u64()]
     } else {
@@ -796,14 +802,14 @@ priv fn VicII.g_fetch_addr(v: VicII, mode: u8) -> u16 {
 
 @overflow(wrap)
 @inline
-priv fn VicII.fetch_sprites_phi2(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vbank: u16) {
+priv fn VicII.fetch_sprites_phi2(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], romh: [u8], romh_off: u64, ultimax_romh: bool, vbank: u16) {
     if cycle_is_sprite_ptr_dma0(flags) {
         let i = cycle_get_sprite_num(flags)
         let sprdata: u32 = v.last_bus_phi2.to_u32()
         if (v.sprite_dma & (1u8 << i.to_u8())) != 0u8 {
             if v.prefetch_cycles == 0u8 {
                 let addr = (v.sprite[i].pointer.to_u16() << 6u16) + v.sprite[i].mc.to_u16()
-                sprdata = vic_phi1_read(ram, char_rom, vbank, addr).to_u32()
+                sprdata = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, addr).to_u32()
             }
             v.sprite[i].mc = (v.sprite[i].mc + 1u8) & 0x3Fu8
         }
@@ -815,7 +821,7 @@ priv fn VicII.fetch_sprites_phi2(mut v: VicII, flags: u32, ram: [u8], char_rom: 
         if (v.sprite_dma & (1u8 << i.to_u8())) != 0u8 {
             if v.prefetch_cycles == 0u8 {
                 let addr = (v.sprite[i].pointer.to_u16() << 6u16) + v.sprite[i].mc.to_u16()
-                sprdata = vic_phi1_read(ram, char_rom, vbank, addr).to_u32()
+                sprdata = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, addr).to_u32()
             }
             v.sprite[i].mc = (v.sprite[i].mc + 1u8) & 0x3Fu8
         }
@@ -825,7 +831,7 @@ priv fn VicII.fetch_sprites_phi2(mut v: VicII, flags: u32, ram: [u8], char_rom: 
 
 @overflow(wrap)
 @inline
-priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vbank: u16) {
+priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], romh: [u8], romh_off: u64, ultimax_romh: bool, vbank: u16) {
     if cycle_is_fetch_g(flags) {
         if !v.idle_state {
             let addr: u16 = if v.color_latency {
@@ -842,7 +848,7 @@ priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vb
             } else {
                 v.g_fetch_addr(v.reg11_delay)
             }
-            let data = vic_phi1_read(ram, char_rom, vbank, addr)
+            let data = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, addr)
             v.gbuf = data
             v.vmli += 1u16
             v.vc = (v.vc + 1u16) & 0x3FFu16
@@ -850,7 +856,7 @@ priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vb
         } else {
             let reg11 = if v.color_latency { v.regs[R_CTRL1] } else { v.reg11_delay }
             let addr: u16 = if (reg11 & 0x40u8) != 0u8 { 0x39FFu16 } else { 0x3FFFu16 }
-            let data = vic_phi1_read(ram, char_rom, vbank, addr)
+            let data = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, addr)
             v.gbuf = data
             v.last_read_phi1 = data
         }
@@ -859,7 +865,7 @@ priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vb
     if cycle_is_sprite_ptr_dma0(flags) {
         let s = cycle_get_sprite_num(flags)
         let addr = v.v_fetch_addr(0x03F8u16 + s.to_u16())
-        let ptr = vic_phi1_read(ram, char_rom, vbank, addr)
+        let ptr = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, addr)
         v.sprite[s].pointer = ptr
         v.last_read_phi1 = ptr
         return
@@ -868,11 +874,11 @@ priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vb
         let s = cycle_get_sprite_num(flags)
         let sprdata: u32 = if (v.sprite_dma & (1u8 << s.to_u8())) != 0u8 {
             let addr = (v.sprite[s].pointer.to_u16() << 6u16) + v.sprite[s].mc.to_u16()
-            let d = vic_phi1_read(ram, char_rom, vbank, addr).to_u32()
+            let d = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, addr).to_u32()
             v.sprite[s].mc = (v.sprite[s].mc + 1u8) & 0x3Fu8
             d
         } else {
-            vic_phi1_read(ram, char_rom, vbank, 0x3FFFu16).to_u32()
+            vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, 0x3FFFu16).to_u32()
         }
         v.sprite[s].data = (v.sprite[s].data & 0xFF00FFu32) | (sprdata << 8u32)
         v.last_read_phi1 = sprdata.to_u8()
@@ -881,20 +887,20 @@ priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vb
     if cycle_is_refresh(flags) {
         let addr = 0x3F00u16 + v.refresh_counter.to_u16()
         v.refresh_counter = v.refresh_counter - 1u8
-        v.last_read_phi1 = vic_phi1_read(ram, char_rom, vbank, addr)
+        v.last_read_phi1 = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, addr)
         return
     }
-    v.last_read_phi1 = vic_phi1_read(ram, char_rom, vbank, 0x3FFFu16)
+    v.last_read_phi1 = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, 0x3FFFu16)
 }
 
 @inline
-priv fn VicII.fetch_matrix(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) {
+priv fn VicII.fetch_matrix(mut v: VicII, ram: [u8], char_rom: [u8], romh: [u8], romh_off: u64, ultimax_romh: bool, color_ram: [u8], vbank: u16) {
     let vmli = v.vmli.to_u64()
     if v.prefetch_cycles != 0u8 {
         v.vbuf[vmli] = 0xFFu8
         v.cbuf[vmli] = vic_color_read(color_ram, v.vc)
     } else {
-        v.vbuf[vmli] = vic_phi1_read(ram, char_rom, vbank, v.v_fetch_addr(v.vc))
+        v.vbuf[vmli] = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, v.v_fetch_addr(v.vc))
         v.cbuf[vmli] = vic_color_read(color_ram, v.vc)
     }
 }
@@ -903,13 +909,22 @@ priv fn VicII.fetch_matrix(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [
 // Main per-cycle tick & BA cycle steal (vicii-cycle.c:374, 628)
 // =============================================================================
 
-/// Advance VIC-II by exactly one master cycle; returns true when BA is low.
+/// Advance VIC-II by one master cycle (with optional Ultimax cartridge ROMH overlay).
 @overflow(wrap)
-pub fn VicII.tick(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) -> bool {
+pub fn VicII.tick_with_romh(
+    mut v: VicII,
+    ram: [u8],
+    char_rom: [u8],
+    romh: [u8],
+    romh_off: u64,
+    ultimax_romh: bool,
+    color_ram: [u8],
+    vbank: u16,
+) -> bool {
     let ba_low = false
 
     // End of Phi2: sprite data fetches for previous cycle's flags
-    v.fetch_sprites_phi2(v.cycle_flags, ram, char_rom, vbank)
+    v.fetch_sprites_phi2(v.cycle_flags, ram, char_rom, romh, romh_off, ultimax_romh, vbank)
 
     // Advance raster cycle & load cycle_flags
     v.raster_cycle += 1u16
@@ -919,7 +934,7 @@ pub fn VicII.tick(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vban
     v.cycle_flags = v.cycle_table[v.raster_cycle.to_u64()]
 
     // Start of Phi1: fetch, hborder, pixel draw, collision edge IRQs
-    v.fetch_phi1(v.cycle_flags, ram, char_rom, vbank)
+    v.fetch_phi1(v.cycle_flags, ram, char_rom, romh, romh_off, ultimax_romh, vbank)
     v.check_hborder()
 
     let can_ss = v.sprite_sprite_collisions == 0u8
@@ -1025,7 +1040,7 @@ pub fn VicII.tick(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vban
 
     // Matrix c-access
     if v.bad_line && cycle_may_fetch_c(v.cycle_flags) {
-        v.fetch_matrix(ram, char_rom, color_ram, vbank)
+        v.fetch_matrix(ram, char_rom, romh, romh_off, ultimax_romh, color_ram, vbank)
     }
 
     v.last_bus_phi2 = 0xFFu8
@@ -1034,15 +1049,30 @@ pub fn VicII.tick(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vban
     ba_low
 }
 
-/// Steal CPU cycles while BA stays low (`vicii_steal_cycles`, vicii-cycle.c:628).
+/// Advance VIC-II by exactly one master cycle (stock non-Ultimax path).
 @inline
-pub fn VicII.steal_cycles(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) -> u64 {
+pub fn VicII.tick(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) -> bool {
+    v.tick_with_romh(ram, char_rom, char_rom, 0u64, false, color_ram, vbank)
+}
+
+/// Steal CPU cycles while BA stays low (with optional Ultimax cartridge ROMH overlay).
+@inline
+pub fn VicII.steal_cycles_with_romh(
+    mut v: VicII,
+    ram: [u8],
+    char_rom: [u8],
+    romh: [u8],
+    romh_off: u64,
+    ultimax_romh: bool,
+    color_ram: [u8],
+    vbank: u16,
+) -> u64 {
     if !v.ba_low_flag {
         return 0u64
     }
     let stolen: u64 = 0u64
     while true {
-        let ba = v.tick(ram, char_rom, color_ram, vbank)
+        let ba = v.tick_with_romh(ram, char_rom, romh, romh_off, ultimax_romh, color_ram, vbank)
         stolen += 1u64
         if !ba || stolen > 64u64 {
             break
@@ -1050,6 +1080,12 @@ pub fn VicII.steal_cycles(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u
     }
     v.ba_low_flag = false
     stolen
+}
+
+/// Steal CPU cycles while BA stays low (`vicii_steal_cycles`, vicii-cycle.c:628).
+@inline
+pub fn VicII.steal_cycles(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) -> u64 {
+    v.steal_cycles_with_romh(ram, char_rom, char_rom, 0u64, false, color_ram, vbank)
 }
 
 // =============================================================================

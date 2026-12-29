@@ -1,0 +1,521 @@
+// Commodore 64 .crt cartridge parser and mappers:
+//   Type 0  — Normal 8K / Normal 16K / Ultimax
+//   Type 5  — Ocean Type 1 (8K / 16K mirrored, up to 64 banks)
+//   Type 15 — C64 Game System / System 3 (64 x 8K banks via $DE00-$DE3F)
+//   Type 19 — Magic Desk (8K banked + bit-7 disable)
+//   Type 32 — EasyFlash (64 x 16K ROML+ROMH, $DE00/$DE02 mode, $DF00-$DFFF RAM)
+//   Type 85 — Magic Desk 16 (16K banked + bit-7 disable)
+//
+// Ported from TRX64 crates/trx64-core/src/cart.rs (GPL-3.0-or-later) and VICE
+// c64/cart/ (GPL-2.0-or-later).
+
+namespace u64x.cart
+
+pub const BANK_SIZE: u64 = 8192u64
+pub const CRT_HEADER_MIN: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum CartType {
+    None,
+    Normal8k,
+    Normal16k,
+    Ultimax,
+    Ocean,
+    C64gs,
+    MagicDesk,
+    MagicDesk16,
+    EasyFlash,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CrtError {
+    NotCrt,
+    TruncatedHeader { actual: u64 },
+    UnknownHardware { hw_type: u16 },
+    NoBanks,
+    BankOutOfRange { bank: u16, limit: u16 },
+}
+
+/// Active EXROM/GAME expansion-port line levels (`true` = high/released, `false` = low/asserted).
+@derive(Copy, Eq, Show)
+pub struct CartLines {
+    pub exrom: bool,
+    pub game: bool,
+}
+
+// VICE easyflash.c easyflash_memconfig[(jumper<<3)|(reg02 & 7)]:
+// 0 = 8K, 1 = 16K, 2 = Off/RAM, 3 = Ultimax
+const EASYFLASH_MEMCONFIG: [u8; 16] = [
+    3u8, 3u8, 1u8, 1u8, 2u8, 3u8, 0u8, 1u8,
+    2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8,
+]
+
+@inline
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+@inline
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn has_signature(data: [u8], off: u64, sig: [u8]) -> bool {
+    if off + sig.len() > data.len() {
+        return false
+    }
+    for i in 0..sig.len() {
+        if data[off + i] != sig[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bank_mask_for_max(highest: u16, cap: u16) -> u16 {
+    let mask: u16 = 1u16
+    while mask < highest {
+        mask = (mask << 1u16) | 1u16
+    }
+    mask & cap
+}
+
+/// Attached C64 cartridge image + live banking/control state.
+/// When `kind == .None`, no cartridge is attached (zero runtime cost on stock C64).
+pub struct Cartridge {
+    pub kind: CartType,
+    pub name: str,
+    pub num_banks: u64,
+    pub bank_mask: u16,
+    pub current_bank: u16,
+    pub reg_ctrl: u8,
+    pub init_exrom: bool,
+    pub init_game: bool,
+    pub ocean_is_8k: bool,
+    pub roml: Vec<u8>,       // num_banks * 8192 bytes (0xFF padded)
+    pub romh: Vec<u8>,       // num_banks * 8192 bytes (0xFF padded)
+    pub roml_has: Vec<u8>,   // 1 byte per bank (1 = populated)
+    pub romh_has: Vec<u8>,   // 1 byte per bank (1 = populated)
+    pub io_ram: [u8; 256],   // EasyFlash $DF00-$DFFF RAM
+}
+
+/// Empty (no cartridge attached) slot.
+pub fn Cartridge.empty() -> Cartridge {
+    Cartridge {
+        kind: .None,
+        name: "",
+        num_banks: 0u64,
+        bank_mask: 0u16,
+        current_bank: 0u16,
+        reg_ctrl: 0u8,
+        init_exrom: true,
+        init_game: true,
+        ocean_is_8k: false,
+        roml: Vec.new<u8>(),
+        romh: Vec.new<u8>(),
+        roml_has: Vec.new<u8>(),
+        romh_has: Vec.new<u8>(),
+        io_ram: [0u8; 256],
+    }
+}
+
+@inline
+pub fn Cartridge.is_attached(c: Cartridge) -> bool {
+    c.kind != .None
+}
+
+/// Parse a VICE `.crt` binary image into a ready-to-attach `Cartridge`.
+pub fn Cartridge.from_crt(data: [u8]) -> Cartridge fails { CrtError } {
+    let crt_sig: [u8; 16] = [
+        0x43u8, 0x36u8, 0x34u8, 0x20u8, 0x43u8, 0x41u8, 0x52u8, 0x54u8,
+        0x52u8, 0x49u8, 0x44u8, 0x47u8, 0x45u8, 0x20u8, 0x20u8, 0x20u8,
+    ] // "C64 CARTRIDGE   "
+    if data.len() < CRT_HEADER_MIN {
+        if data.len() >= 16u64 && has_signature(data, 0u64, crt_sig) {
+            fail CrtError.TruncatedHeader { actual: data.len() }
+        }
+        fail CrtError.NotCrt
+    }
+    if !has_signature(data, 0u64, crt_sig) {
+        fail CrtError.NotCrt
+    }
+
+    let hdr_len_raw = read_u32_be(data, 0x10u64).to_u64()
+    let hdr_len = if hdr_len_raw < CRT_HEADER_MIN { CRT_HEADER_MIN } else { hdr_len_raw }
+    let hw_type = read_u16_be(data, 0x16u64)
+    let hdr_exrom = data[0x18u64] != 0u8
+    let hdr_game = data[0x19u64] != 0u8
+
+    // Extract cartridge name ($20..$3F, NUL-terminated)
+    let name_bytes = Vec.new<u8>()
+    for i in 0..32u64 {
+        let b = data[0x20u64 + i]
+        if b == 0u8 {
+            break
+        }
+        name_bytes.push(b)
+    }
+    let name = std.text.from_utf8_lossy(name_bytes)
+
+    let chip_sig: [u8; 4] = [0x43u8, 0x48u8, 0x49u8, 0x50u8] // "CHIP"
+
+    // Pass 1: discover highest bank number and which windows appear
+    let has_roml = false
+    let has_romh_a000 = false
+    let has_romh_e000 = false
+    let highest_bank: u16 = 0u16
+    let chip_count: u64 = 0u64
+
+    let off = hdr_len
+    while off + 16u64 <= data.len() {
+        if !has_signature(data, off, chip_sig) {
+            break
+        }
+        let pkt_len = read_u32_be(data, off + 4u64).to_u64()
+        let bank = read_u16_be(data, off + 10u64)
+        let load_addr = read_u16_be(data, off + 12u64)
+        let size = read_u16_be(data, off + 14u64).to_u64()
+
+        if bank >= 256u16 {
+            fail CrtError.BankOutOfRange { bank, limit: 256u16 }
+        }
+        if bank > highest_bank {
+            highest_bank = bank
+        }
+        if load_addr == 0x8000u16 {
+            has_roml = true
+            if size > BANK_SIZE {
+                has_romh_a000 = true
+            }
+        } else if load_addr == 0xA000u16 {
+            has_romh_a000 = true
+        } else if load_addr == 0xE000u16 {
+            has_romh_e000 = true
+        }
+        chip_count += 1u64
+        let stride = if pkt_len > (16u64 + size) { pkt_len } else { 16u64 + size }
+        if stride == 0u64 {
+            break
+        }
+        off += stride
+    }
+
+    if chip_count == 0u64 {
+        fail CrtError.NoBanks
+    }
+
+    let kind: CartType = match hw_type {
+        0u16 => {
+            if has_romh_e000 || (hdr_exrom && !hdr_game) {
+                .Ultimax
+            } else if has_romh_a000 {
+                .Normal16k
+            } else if has_roml {
+                .Normal8k
+            } else {
+                fail CrtError.NoBanks
+            }
+        }
+        5u16 => .Ocean
+        15u16 => .C64gs
+        19u16 => .MagicDesk
+        32u16 => .EasyFlash
+        85u16 => .MagicDesk16
+        _ => fail CrtError.UnknownHardware { hw_type },
+    }
+
+    let num_banks: u64 = if kind == .EasyFlash {
+        let min_b = highest_bank.to_u64() + 1u64
+        if min_b < 64u64 { 64u64 } else { min_b }
+    } else {
+        highest_bank.to_u64() + 1u64
+    }
+
+    let roml = Vec.filled<u8>(num_banks * BANK_SIZE, 0xFFu8)
+    let romh = Vec.filled<u8>(num_banks * BANK_SIZE, 0xFFu8)
+    let roml_has = Vec.filled<u8>(num_banks, 0u8)
+    let romh_has = Vec.filled<u8>(num_banks, 0u8)
+
+    // Pass 2: populate ROML / ROMH bank buffers
+    let off2 = hdr_len
+    while off2 + 16u64 <= data.len() {
+        if !has_signature(data, off2, chip_sig) {
+            break
+        }
+        let pkt_len = read_u32_be(data, off2 + 4u64).to_u64()
+        let bank = read_u16_be(data, off2 + 10u64).to_u64()
+        let load_addr = read_u16_be(data, off2 + 12u64)
+        let size = read_u16_be(data, off2 + 14u64).to_u64()
+        let avail = if (off2 + 16u64 + size) <= data.len() { size } else { data.len() - (off2 + 16u64) }
+        let base = bank * BANK_SIZE
+
+        if load_addr == 0x8000u16 {
+            let n_lo = if avail > BANK_SIZE { BANK_SIZE } else { avail }
+            for i in 0..n_lo {
+                roml[base + i] = data[off2 + 16u64 + i]
+            }
+            roml_has[bank] = 1u8
+            if avail > BANK_SIZE {
+                let extra = avail - BANK_SIZE
+                let n_hi = if extra > BANK_SIZE { BANK_SIZE } else { extra }
+                for i in 0..n_hi {
+                    romh[base + i] = data[off2 + 16u64 + BANK_SIZE + i]
+                }
+                romh_has[bank] = 1u8
+            }
+        } else if load_addr == 0xA000u16 || load_addr == 0xE000u16 {
+            let n_hi = if avail > BANK_SIZE { BANK_SIZE } else { avail }
+            for i in 0..n_hi {
+                romh[base + i] = data[off2 + 16u64 + i]
+            }
+            romh_has[bank] = 1u8
+        }
+
+        let stride = if pkt_len > (16u64 + size) { pkt_len } else { 16u64 + size }
+        if stride == 0u64 {
+            break
+        }
+        off2 += stride
+    }
+
+    // Power-up EasyFlash IO2 RAM pattern: FF 00 00 FF FF 00 00 FF...
+    let io_ram: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 {
+        io_ram[i] = if (((i + 1u64) >> 1u64) & 1u64) != 0u64 { 0x00u8 } else { 0xFFu8 }
+    }
+
+    let bank_mask: u16 = match kind {
+        .Ocean => bank_mask_for_max(highest_bank, 0x3Fu16)
+        .C64gs => bank_mask_for_max(highest_bank, 0x3Fu16)
+        .MagicDesk => bank_mask_for_max(highest_bank, 0x7Fu16)
+        .MagicDesk16 => bank_mask_for_max(highest_bank, 0x7Fu16)
+        .EasyFlash => 0x3Fu16
+        _ => 0u16,
+    }
+
+    // Ocean 512 KB (64 banks * 8 KB) uses 8K config; smaller Ocean carts mirror ROML at $A000 (16K)
+    let ocean_is_8k = kind == .Ocean && (num_banks * BANK_SIZE == 0x80000u64)
+
+    let init_exrom: bool = match kind {
+        .Normal8k => false
+        .Normal16k => false
+        .Ultimax => true
+        .Ocean => false
+        .C64gs => false
+        .MagicDesk => false
+        .MagicDesk16 => false
+        .EasyFlash => true // reset reg_ctrl=0 -> Ultimax
+        .None => true
+    }
+    let init_game: bool = match kind {
+        .Normal8k => true
+        .Normal16k => false
+        .Ultimax => false
+        .Ocean => ocean_is_8k
+        .C64gs => true
+        .MagicDesk => true
+        .MagicDesk16 => false
+        .EasyFlash => false
+        .None => true
+    }
+
+    // For Type 0, honor explicit header EXROM/GAME if they match a valid mode
+    if kind == .Normal8k || kind == .Normal16k || kind == .Ultimax {
+        init_exrom = hdr_exrom
+        init_game = hdr_game
+    }
+
+    Cartridge {
+        kind,
+        name,
+        num_banks,
+        bank_mask,
+        current_bank: 0u16,
+        reg_ctrl: 0u8,
+        init_exrom,
+        init_game,
+        ocean_is_8k,
+        roml,
+        romh,
+        roml_has,
+        romh_has,
+        io_ram,
+    }
+}
+
+/// Read and parse a `.crt` file from the host filesystem.
+pub fn Cartridge.from_file(path: str) -> Cartridge needs { std.sys.Fs } fails { std.sys.IoError, CrtError } {
+    let data = std.sys.Fs.read(path)?
+    Cartridge.from_crt(data)?
+}
+
+/// Reset live cartridge registers to power-on/reset state (bank 0, default lines).
+pub fn Cartridge.reset(mut c: Cartridge) {
+    c.current_bank = 0u16
+    c.reg_ctrl = 0u8
+}
+
+/// Active EXROM / GAME line levels (`true` = high/released, `false` = low/asserted).
+@inline
+pub fn Cartridge.lines(c: Cartridge) -> CartLines {
+    match c.kind {
+        .None => CartLines { exrom: true, game: true }
+        .Normal8k | .Normal16k | .Ultimax => CartLines { exrom: c.init_exrom, game: c.init_game }
+        .Ocean => CartLines { exrom: false, game: c.ocean_is_8k }
+        .C64gs => CartLines { exrom: false, game: true }
+        .MagicDesk => {
+            if (c.reg_ctrl & 0x80u8) != 0u8 {
+                CartLines { exrom: true, game: true }
+            } else {
+                CartLines { exrom: false, game: true }
+            }
+        }
+        .MagicDesk16 => {
+            if (c.reg_ctrl & 0x80u8) != 0u8 {
+                CartLines { exrom: true, game: true }
+            } else {
+                CartLines { exrom: false, game: false }
+            }
+        }
+        .EasyFlash => {
+            let cmode = EASYFLASH_MEMCONFIG[(c.reg_ctrl & 0x07u8).to_u64()]
+            match cmode {
+                0u8 => CartLines { exrom: false, game: true }   // 8K
+                1u8 => CartLines { exrom: false, game: false }  // 16K
+                3u8 => CartLines { exrom: true, game: false }   // Ultimax
+                _ => CartLines { exrom: true, game: true }      // Off
+            }
+        }
+    }
+}
+
+/// True when the VIC-II should fetch `$3000-$3FFF` of every bank from `c.romh` (Ultimax mode).
+@inline
+pub fn Cartridge.has_ultimax_romh(c: Cartridge) -> bool {
+    let l = c.lines()
+    let ultimax = l.exrom && !l.game
+    if !ultimax {
+        return false
+    }
+    let b = c.current_bank.to_u64()
+    if b >= c.num_banks {
+        return false
+    }
+    c.kind == .EasyFlash || c.romh_has[b] != 0u8
+}
+
+/// Base byte offset into `c.romh` for the current bank (`current_bank * 8192`).
+@inline
+pub fn Cartridge.current_romh_offset(c: Cartridge) -> u64 {
+    c.current_bank.to_u64() * BANK_SIZE
+}
+
+/// Read ROML (`$8000-$9FFF`), returning `None` if unmapped in current bank.
+@inline
+pub fn Cartridge.read_roml(c: Cartridge, addr: u16) -> Option<u8> {
+    if c.kind == .None {
+        return .None
+    }
+    let b = c.current_bank.to_u64()
+    if b >= c.num_banks {
+        return .None
+    }
+    if c.kind != .EasyFlash && c.roml_has[b] == 0u8 {
+        return .None
+    }
+    let off = (addr - 0x8000u16).to_u64()
+    .Some(c.roml[b * BANK_SIZE + off])
+}
+
+/// Read ROMH (`$A000-$BFFF` in 16K mode, or `$E000-$FFFF` in Ultimax mode).
+@inline
+pub fn Cartridge.read_romh(c: Cartridge, addr: u16) -> Option<u8> {
+    if c.kind == .None {
+        return .None
+    }
+    let b = c.current_bank.to_u64()
+    if b >= c.num_banks {
+        return .None
+    }
+    let off = (addr & 0x1FFFu16).to_u64()
+    // Ocean 16K mirrors ROML bank at $A000-$BFFF
+    if c.kind == .Ocean {
+        if !c.ocean_is_8k && addr >= 0xA000u16 && addr < 0xC000u16 && c.roml_has[b] != 0u8 {
+            return .Some(c.roml[b * BANK_SIZE + off])
+        }
+        return .None
+    }
+    if c.kind != .EasyFlash && c.romh_has[b] == 0u8 {
+        return .None
+    }
+    .Some(c.romh[b * BANK_SIZE + off])
+}
+
+/// Handle a CPU read from `$DE00-$DFFF` (IO1 / IO2). Returns `None` for open bus.
+@inline
+pub fn Cartridge.io_read(mut c: Cartridge, addr: u16) -> Option<u8> {
+    match c.kind {
+        .C64gs => {
+            if addr < 0xDF00u16 {
+                // Reading IO1 resets C64GS bank register to 0
+                c.current_bank = 0u16
+            }
+            .None
+        }
+        .EasyFlash => {
+            if addr >= 0xDF00u16 {
+                .Some(c.io_ram[(addr & 0xFFu16).to_u64()])
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Handle a CPU write to `$DE00-$DFFF` (IO1 / IO2). Returns `true` if EXROM/GAME may have changed.
+@inline
+pub fn Cartridge.io_write(mut c: Cartridge, addr: u16, value: u8) -> bool {
+    match c.kind {
+        .Ocean => {
+            if addr < 0xDF00u16 {
+                c.reg_ctrl = value
+                c.current_bank = value.to_u16() & c.bank_mask & 0x3Fu16
+            }
+            false
+        }
+        .C64gs => {
+            if addr < 0xDF00u16 {
+                c.current_bank = (addr & 0x3Fu16) & c.bank_mask
+            }
+            false
+        }
+        .MagicDesk | .MagicDesk16 => {
+            if addr < 0xDF00u16 {
+                let m = c.bank_mask.to_u8()
+                c.reg_ctrl = value & (0x80u8 | m)
+                c.current_bank = (value & m).to_u16()
+                return true
+            }
+            false
+        }
+        .EasyFlash => {
+            if addr < 0xDF00u16 {
+                if (addr & 0x0002u16) != 0u16 {
+                    c.reg_ctrl = value & 0x87u8
+                    return true
+                } else {
+                    c.current_bank = (value & 0x3Fu8).to_u16()
+                    return false
+                }
+            } else {
+                c.io_ram[(addr & 0xFFu16).to_u64()] = value
+                return false
+            }
+        }
+        _ => false,
+    }
+}
