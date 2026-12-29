@@ -20,6 +20,7 @@ tmp-*.md
 *.dylib
 *.a
 *.wasm
+*.mp4
 *.prg
 *.crt
 *.d64
