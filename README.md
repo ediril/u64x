@@ -29,7 +29,7 @@ blood build --release -o u64x
 
 You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`.
 
-**Interactive controls:** Joystick starts on **Port 2** by default (`--joy 2|1|off`), mapped to **Arrow keys + Option (`LAlt`/`RAlt`) or Right Ctrl** (`Space` stays on the C64 keyboard). `Cmd+J` (or `F9`) toggles Joystick On/Off in one press (when Off, Arrow keys send C64 Cursor keys for keyboard-driven menus/BASIC), `Cmd+Shift+J` (or `Shift+F9`) swaps Port 2 ↔ Port 1, `Cmd+Backspace` (or `F10` / `PageUp`) triggers `RESTORE` (`/NMI`), `Cmd+R` (or `F11`) triggers hardware `/RESET`, `Cmd+T` (or `F12`) toggles warp speed, and `Cmd+Q` quits.
+**Interactive controls:** Available from the native macOS menu bar (`Machine`, `Input`, `Help`) or press **`Cmd+/`** for the on-screen C64 controls overlay. Joystick starts on **Port 2** (`--joy 2|1|off`), mapped to **Arrow keys + Option (`LAlt`/`RAlt`) or Right Ctrl** (`Space` stays on the C64 keyboard). `Cmd+J` / `F9` toggles Joystick On/Off (when Off, Arrow keys act as C64 cursor keys), `Cmd+Shift+J` / `Shift+F9` swaps Port 2 ↔ Port 1, `Cmd+2` / `Cmd+1` / `Cmd+0` select Port 2 / Port 1 / Keyboard directly, `Cmd+Backspace` / `F10` / `PageUp` triggers `RESTORE` (`/NMI`), `Cmd+R` / `F11` triggers hardware `/RESET`, `Cmd+T` / `F12` toggles warp speed, and `Cmd+Q` quits.
 
 ## Repository Layout
 

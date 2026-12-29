@@ -11,6 +11,7 @@ extern service SdlHost {
     fn poll_event() -> i32 = "u64x_sdl_poll_event"
     fn delay(ms: u32) -> () = "u64x_sdl_delay"
     fn set_title(title: std.ffi.CStr) -> () = "u64x_sdl_set_title"
+    fn sync_menu(joy_mode: i32, warp: i32, show_help: i32) -> () = "u64x_sdl_sync_menu"
     fn shutdown() -> () = "u64x_sdl_shutdown"
 }
 
@@ -65,9 +66,13 @@ const EV_QUIT: i32 = 1i32
 const EV_TOGGLE_JOY: i32 = 4i32
 const EV_RESET: i32 = 5i32
 const EV_TOGGLE_WARP: i32 = 6i32
-const EV_RESTORE_DOWN: i32 = 7i32
+const EV_RESTORE_PULSE: i32 = 7i32
 const EV_FOCUS_LOST: i32 = 8i32
 const EV_SWAP_JOY_PORT: i32 = 9i32
+const EV_SET_JOY_PORT2: i32 = 10i32
+const EV_SET_JOY_PORT1: i32 = 11i32
+const EV_SET_JOY_OFF: i32 = 12i32
+const EV_TOGGLE_HELP: i32 = 13i32
 
 // Joystick mode values: 0 = Off (keyboard arrows), 1 = Port 2 (default), 2 = Port 1
 pub const JOY_MODE_OFF: u8 = 0u8
@@ -138,13 +143,7 @@ priv fn handle_scancode(
     match sc {
         40i32 => apply_key(mut m.bus.keyboard, "RETURN", down)
         41i32 => apply_key(mut m.bus.keyboard, "RUN_STOP", down)
-        42i32 => {
-            apply_key(mut m.bus.keyboard, "DEL", down)
-            if !down {
-                // Release RESTORE when Cmd+Backspace finishes even if Cmd was released first
-                m.bus.keyboard.set_restore(false)
-            }
-        }
+        42i32 => apply_key(mut m.bus.keyboard, "DEL", down)
         43i32 => apply_key(mut m.bus.keyboard, "CTRL", down)
         44i32 => apply_key(mut m.bus.keyboard, "SPACE", down)
         45i32 => apply_key(mut m.bus.keyboard, "+", down)
@@ -189,25 +188,50 @@ priv fn release_all_inputs(mut m: u64x.C64Machine) {
 priv fn title_for(joy_mode: u8, warp: bool) -> std.ffi.CStr {
     if warp {
         if joy_mode == JOY_MODE_PORT2 {
-            c"u64x [WARP] [Joy: Port 2 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
+            c"u64x - Joy 2 (WARP)"
         } else if joy_mode == JOY_MODE_PORT1 {
-            c"u64x [WARP] [Joy: Port 1 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
+            c"u64x - Joy 1 (WARP)"
         } else {
-            c"u64x [WARP] [Joy: Off (Arrows=Crsr) | Cmd+J/F9 joy, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
+            c"u64x - Keys (WARP)"
         }
     } else {
         if joy_mode == JOY_MODE_PORT2 {
-            c"u64x [Joy: Port 2 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
+            c"u64x - Joy 2"
         } else if joy_mode == JOY_MODE_PORT1 {
-            c"u64x [Joy: Port 1 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
+            c"u64x - Joy 1"
         } else {
-            c"u64x [Joy: Off (Arrows=Crsr) | Cmd+J/F9 joy, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
+            c"u64x - Keys"
         }
     }
 }
 
-priv fn update_window_title(joy_mode: u8, warp: bool) needs { SdlHost } {
+priv fn joy_toast(joy_mode: u8) -> str {
+    if joy_mode == JOY_MODE_PORT2 {
+        "JOYSTICK: PORT 2 (ARROWS + OPT)"
+    } else if joy_mode == JOY_MODE_PORT1 {
+        "JOYSTICK: PORT 1 (ARROWS + OPT)"
+    } else {
+        "KEYBOARD MODE (ARROWS = CRSR)"
+    }
+}
+
+priv fn startup_toast(joy_mode: u8) -> str {
+    if joy_mode == JOY_MODE_PORT2 {
+        "JOY PORT 2  (CMD+/ CONTROLS)"
+    } else if joy_mode == JOY_MODE_PORT1 {
+        "JOY PORT 1  (CMD+/ CONTROLS)"
+    } else {
+        "KEYBOARD MODE  (CMD+/ CONTROLS)"
+    }
+}
+
+priv fn sync_ui_chrome(joy_mode: u8, warp: bool, show_help: bool) needs { SdlHost } {
     SdlHost.set_title(title_for(joy_mode, warp))
+    SdlHost.sync_menu(
+        joy_mode.to_i32(),
+        if warp { 1i32 } else { 0i32 },
+        if show_help { 1i32 } else { 0i32 },
+    )
 }
 
 /// Compute next active joystick mode after a 1-press toggle (remembers last active port).
@@ -250,6 +274,8 @@ pub fn run_interactive(
     let has_audio = SdlHost.audio_active() != 0i32
     // Target ~80 ms audio queue cushion (~4 PAL frames) so background jitter never starves CoreAudio
     let target_audio_bytes: u32 = ((sr.to_u64() * 2u64 * 80u64) / 1000u64).to_u32()
+    let osd = u64x.osd.OsdState.new(startup_toast(joy_mode))
+    sync_ui_chrome(joy_mode, warp, osd.show_help)
 
     let running = true
     let pending_run = auto_run_after_load
@@ -258,7 +284,7 @@ pub fn run_interactive(
     let next_frame_ns = std.perf.now_ns() + PAL_FRAME_NS
 
     while running {
-        // Drain all queued SDL events
+        // Drain all queued SDL and native macOS menu events
         while true {
             let ev = SdlHost.poll_event()
             if ev == 0i32 {
@@ -271,28 +297,61 @@ pub fn run_interactive(
             if ev == EV_TOGGLE_JOY {
                 joy_mode = toggle_joy_mode(joy_mode, last_joy_port)
                 release_all_inputs(mut m)
-                update_window_title(joy_mode, warp)
+                osd.show_toast(joy_toast(joy_mode))
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
                 continue
             }
             if ev == EV_SWAP_JOY_PORT {
                 last_joy_port = swap_joy_port(last_joy_port)
                 joy_mode = last_joy_port
                 release_all_inputs(mut m)
-                update_window_title(joy_mode, warp)
+                osd.show_toast(joy_toast(joy_mode))
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
+                continue
+            }
+            if ev == EV_SET_JOY_PORT2 {
+                last_joy_port = JOY_MODE_PORT2
+                joy_mode = JOY_MODE_PORT2
+                release_all_inputs(mut m)
+                osd.show_toast(joy_toast(joy_mode))
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
+                continue
+            }
+            if ev == EV_SET_JOY_PORT1 {
+                last_joy_port = JOY_MODE_PORT1
+                joy_mode = JOY_MODE_PORT1
+                release_all_inputs(mut m)
+                osd.show_toast(joy_toast(joy_mode))
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
+                continue
+            }
+            if ev == EV_SET_JOY_OFF {
+                joy_mode = JOY_MODE_OFF
+                release_all_inputs(mut m)
+                osd.show_toast(joy_toast(joy_mode))
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
                 continue
             }
             if ev == EV_RESET {
                 m.hardware_reset()
+                osd.show_toast("HARDWARE RESET")
                 continue
             }
             if ev == EV_TOGGLE_WARP {
                 warp = !warp
                 next_frame_ns = std.perf.now_ns() + PAL_FRAME_NS
-                update_window_title(joy_mode, warp)
+                osd.show_toast(if warp { "WARP: ON" } else { "WARP: OFF" })
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
                 continue
             }
-            if ev == EV_RESTORE_DOWN {
-                m.bus.keyboard.set_restore(true)
+            if ev == EV_RESTORE_PULSE {
+                m.bus.keyboard.trigger_restore_pulse()
+                osd.show_toast("RESTORE (NMI)")
+                continue
+            }
+            if ev == EV_TOGGLE_HELP {
+                osd.show_help = !osd.show_help
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
                 continue
             }
             if ev == EV_FOCUS_LOST {
@@ -306,14 +365,20 @@ pub fn run_interactive(
             if down && sc == SC_F9 {
                 joy_mode = toggle_joy_mode(joy_mode, last_joy_port)
                 release_all_inputs(mut m)
-                update_window_title(joy_mode, warp)
+                osd.show_toast(joy_toast(joy_mode))
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
             } else if down && sc == SC_F11 {
                 m.hardware_reset()
+                osd.show_toast("HARDWARE RESET")
             } else if down && sc == SC_F12 {
                 warp = !warp
                 next_frame_ns = std.perf.now_ns() + PAL_FRAME_NS
-                update_window_title(joy_mode, warp)
+                osd.show_toast(if warp { "WARP: ON" } else { "WARP: OFF" })
+                sync_ui_chrome(joy_mode, warp, osd.show_help)
             } else {
+                if down && (sc == SC_F10 || sc == SC_PAGEUP) {
+                    osd.show_toast("RESTORE (NMI)")
+                }
                 handle_scancode(mut m, sc, down, joy_mode)
             }
         }
@@ -331,6 +396,8 @@ pub fn run_interactive(
         }
 
         m.render_rgba(mut rgba)
+        u64x.osd.render(mut rgba, m.bus.char_rom, osd, joy_mode, warp)
+        osd.tick()
         SdlHost.present(rgba, pitch)
 
         pcm.clear()

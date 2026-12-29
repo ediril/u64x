@@ -231,6 +231,7 @@ pub struct KeyboardMatrix {
     events: Vec<TimedKeyEvent>,
     pub restore_down: bool,
     pub restore_seen: bool,
+    restore_pulse: bool,
 }
 
 pub fn KeyboardMatrix.new() -> KeyboardMatrix {
@@ -239,6 +240,7 @@ pub fn KeyboardMatrix.new() -> KeyboardMatrix {
         events: Vec.new<TimedKeyEvent>(),
         restore_down: false,
         restore_seen: false,
+        restore_pulse: false,
     }
 }
 
@@ -249,6 +251,7 @@ pub fn KeyboardMatrix.clear(mut kb: KeyboardMatrix) {
     kb.events.clear()
     kb.restore_down = false
     kb.restore_seen = false
+    kb.restore_pulse = false
 }
 
 pub fn KeyboardMatrix.release_keys(mut kb: KeyboardMatrix) {
@@ -296,13 +299,20 @@ pub fn KeyboardMatrix.set_restore(mut kb: KeyboardMatrix, down: bool) {
     kb.restore_down = down
 }
 
-/// True exactly once on a RESTORE up->down transition (VICE c64keyboard_restore_key).
+/// Queue a single edge-triggered RESTORE (/NMI) pulse (e.g. from a menu click or Cmd+Backspace).
+pub fn KeyboardMatrix.trigger_restore_pulse(mut kb: KeyboardMatrix) {
+    kb.restore_pulse = true
+}
+
+/// True exactly once on a RESTORE up->down transition or queued pulse (VICE c64keyboard_restore_key).
 @inline
 pub fn KeyboardMatrix.poll_restore_press_edge(mut kb: KeyboardMatrix) -> bool {
     let down = kb.restore_down
     let edge = down && !kb.restore_seen
     kb.restore_seen = down
-    edge
+    let pulsed = kb.restore_pulse
+    kb.restore_pulse = false
+    edge || pulsed
 }
 
 /// Queue ASCII text as timed matrix key presses starting at `now_cycle`.

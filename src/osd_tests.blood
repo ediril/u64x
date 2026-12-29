@@ -1,0 +1,50 @@
+namespace u64x.osd
+
+test "OSD renders toast pill and expires cleanly after TOAST_FRAMES ticks" {
+    let char_rom = Vec.filled<u8>(u64x.bus.CHARGEN_ROM_SIZE, 0u8)
+    // Solid 8x8 glyph for 'A' (screen code 1)
+    for row in 0..8u64 {
+        char_rom[8u64 + row] = 0xFFu8
+    }
+
+    let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    let osd = OsdState.new("A")
+    assert osd.toast_frames == TOAST_FRAMES
+
+    render(mut rgba, char_rom, osd, 1u8, false)
+    // Toast pill border at (10, FB_H - 28) = (10, 244) must be drawn in border color
+    let border_off = (244u64 * FB_W + 10u64) * 4u64
+    assert rgba[border_off] == BORDER_R
+    assert rgba[border_off + 1u64] == BORDER_G
+    assert rgba[border_off + 2u64] == BORDER_B
+    // Glyph 'A' pixel at (18, 249) must be crisp white text
+    let glyph_off = (249u64 * FB_W + 18u64) * 4u64
+    assert rgba[glyph_off] == TEXT_R
+
+    // Tick down to expiry -> rendering leaves a clean black framebuffer untouched
+    for _ in 0..TOAST_FRAMES {
+        osd.tick()
+    }
+    assert osd.toast_frames == 0u64
+    let rgba2 = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    render(mut rgba2, char_rom, osd, 1u8, false)
+    assert rgba2[border_off] == 0u8
+}
+
+test "OSD controls overlay composites centered panel with border and text" {
+    let char_rom = Vec.filled<u8>(u64x.bus.CHARGEN_ROM_SIZE, 0u8)
+    // Non-empty glyph for 'U' (screen code 21)
+    char_rom[21u64 * 8u64] = 0xFFu8
+
+    let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    let osd = OsdState.new("")
+    osd.show_help = true
+    render(mut rgba, char_rom, osd, 0u8, true)
+
+    // Centered 332x178 panel starts at x=(384-332)/2=26, y=(272-178)/2=47
+    let corner = (47u64 * FB_W + 26u64) * 4u64
+    assert rgba[corner] == BORDER_R
+    // Interior header 'U' starts at (26+10, 47+9) = (36, 56)
+    let hdr_px = (56u64 * FB_W + 36u64) * 4u64
+    assert rgba[hdr_px] == TEXT_R
+}

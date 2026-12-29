@@ -1,0 +1,225 @@
+// C64-font On-Screen Display (brief corner toast + toggleable Cmd+/ controls overlay).
+// Renders directly onto the 384x272 RGBA framebuffer using the loaded C64 CHARGEN ROM.
+
+namespace u64x.osd
+
+const FB_W: u64 = u64x.vic.PAL_CROP_W
+const FB_H: u64 = u64x.vic.PAL_CROP_H
+
+// Translucent dark navy panel + Colodore C64 light-blue accent palette
+const BG_R: u64 = 16u64
+const BG_G: u64 = 20u64
+const BG_B: u64 = 46u64
+const BG_ALPHA: u64 = 215u64 // ~84% opacity
+
+const BORDER_R: u8 = 124u8
+const BORDER_G: u8 = 112u8
+const BORDER_B: u8 = 218u8
+
+const TEXT_R: u8 = 242u8
+const TEXT_G: u8 = 244u8
+const TEXT_B: u8 = 252u8
+
+const KEY_R: u8 = 112u8
+const KEY_G: u8 = 214u8
+const KEY_B: u8 = 228u8
+
+const MUTED_R: u8 = 166u8
+const MUTED_G: u8 = 172u8
+const MUTED_B: u8 = 204u8
+
+pub const TOAST_FRAMES: u64 = 95u64 // ~1.9 s at 50 Hz PAL
+
+/// Persistent OSD state owned by the interactive frontend loop.
+pub struct OsdState {
+    pub show_help: bool,
+    pub toast_text: str,
+    pub toast_frames: u64,
+}
+
+pub fn OsdState.new(initial_toast: str) -> OsdState {
+    OsdState {
+        show_help: false,
+        toast_text: initial_toast.clone(),
+        toast_frames: if initial_toast.len() > 0u64 { TOAST_FRAMES } else { 0u64 },
+    }
+}
+
+pub fn OsdState.show_toast(mut osd: OsdState, msg: str) {
+    osd.toast_text = msg.clone()
+    osd.toast_frames = TOAST_FRAMES
+}
+
+pub fn OsdState.tick(mut osd: OsdState) {
+    if osd.toast_frames > 0u64 {
+        osd.toast_frames -= 1u64
+    }
+}
+
+/// Convert an ASCII byte to its C64 CHARGEN ROM uppercase screen code (0..63).
+priv fn ascii_to_screencode(b: u8) -> u64 {
+    if b == 64u8 {
+        0u64 // '@'
+    } else if b >= 65u8 && b <= 90u8 {
+        (b - 64u8).to_u64() // 'A'..'Z'
+    } else if b >= 97u8 && b <= 122u8 {
+        (b - 96u8).to_u64() // 'a'..'z' -> uppercase
+    } else if b == 91u8 {
+        27u64 // '['
+    } else if b == 93u8 {
+        29u64 // ']'
+    } else if b >= 32u8 && b <= 63u8 {
+        b.to_u64() // space, digits, standard punctuation
+    } else {
+        32u64 // space fallback
+    }
+}
+
+priv fn blend_pixel(mut rgba: [u8], x: u64, y: u64, r: u64, g: u64, b: u64, alpha: u64) {
+    if x >= FB_W || y >= FB_H {
+        return
+    }
+    let off = (y * FB_W + x) * 4u64
+    if off + 3u64 >= rgba.len() {
+        return
+    }
+    let inv = 255u64 - alpha
+    rgba[off] = ((r * alpha + rgba[off].to_u64() * inv) / 255u64).to_u8()
+    rgba[off + 1u64] = ((g * alpha + rgba[off + 1u64].to_u64() * inv) / 255u64).to_u8()
+    rgba[off + 2u64] = ((b * alpha + rgba[off + 2u64].to_u64() * inv) / 255u64).to_u8()
+    rgba[off + 3u64] = 255u8
+}
+
+priv fn set_pixel(mut rgba: [u8], x: u64, y: u64, r: u8, g: u8, b: u8) {
+    if x >= FB_W || y >= FB_H {
+        return
+    }
+    let off = (y * FB_W + x) * 4u64
+    if off + 3u64 >= rgba.len() {
+        return
+    }
+    rgba[off] = r
+    rgba[off + 1u64] = g
+    rgba[off + 2u64] = b
+    rgba[off + 3u64] = 255u8
+}
+
+priv fn draw_panel(mut rgba: [u8], x0: u64, y0: u64, w: u64, h: u64) {
+    for dy in 0..h {
+        let y = y0 + dy
+        let is_edge_y = dy == 0u64 || dy + 1u64 == h
+        for dx in 0..w {
+            let x = x0 + dx
+            if is_edge_y || dx == 0u64 || dx + 1u64 == w {
+                set_pixel(mut rgba, x, y, BORDER_R, BORDER_G, BORDER_B)
+            } else {
+                blend_pixel(mut rgba, x, y, BG_R, BG_G, BG_B, BG_ALPHA)
+            }
+        }
+    }
+}
+
+priv fn draw_hline(mut rgba: [u8], x0: u64, y: u64, w: u64) {
+    for dx in 0..w {
+        blend_pixel(mut rgba, x0 + dx, y, BORDER_R.to_u64(), BORDER_G.to_u64(), BORDER_B.to_u64(), 160u64)
+    }
+}
+
+priv fn draw_text(
+    mut rgba: [u8],
+    char_rom: [u8],
+    x0: u64,
+    y0: u64,
+    text: str,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let rom_ok = char_rom.len() >= 2048u64
+    let n = text.len()
+    for i in 0..n {
+        let sc = ascii_to_screencode(text.byte(i))
+        let cx = x0 + i * 8u64
+        if rom_ok {
+            let base = sc * 8u64
+            for row in 0..8u64 {
+                let bits = char_rom[base + row]
+                if bits == 0u8 {
+                    continue
+                }
+                for col in 0..8u64 {
+                    if (bits & (0x80u8 >> col.to_u8())) != 0u8 {
+                        set_pixel(mut rgba, cx + col, y0 + row, r, g, b)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_help_row(
+    mut rgba: [u8],
+    char_rom: [u8],
+    x0: u64,
+    y: u64,
+    keys: str,
+    desc: str,
+) {
+    draw_text(mut rgba, char_rom, x0, y, keys, KEY_R, KEY_G, KEY_B)
+    draw_text(mut rgba, char_rom, x0 + 128u64, y, desc, TEXT_R, TEXT_G, TEXT_B)
+}
+
+/// Composite active OSD elements (controls overlay and/or toast pill) onto `rgba`.
+pub fn render(
+    mut rgba: [u8],
+    char_rom: [u8],
+    osd: OsdState,
+    joy_mode: u8,
+    warp: bool,
+) {
+    if osd.show_help {
+        let pw: u64 = 332u64
+        let ph: u64 = 178u64
+        let px: u64 = (FB_W - pw) / 2u64
+        let py: u64 = (FB_H - ph) / 2u64
+        draw_panel(mut rgba, px, py, pw, ph)
+
+        draw_text(mut rgba, char_rom, px + 10u64, py + 9u64, "U64X CONTROLS", TEXT_R, TEXT_G, TEXT_B)
+        let badge = if warp {
+            if joy_mode == 1u8 { "JOY 2 / WARP" }
+            else if joy_mode == 2u8 { "JOY 1 / WARP" }
+            else { "KEYS / WARP" }
+        } else {
+            if joy_mode == 1u8 { "JOY 2" }
+            else if joy_mode == 2u8 { "JOY 1" }
+            else { "KEYS" }
+        }
+        let bx = px + pw - 10u64 - badge.len() * 8u64
+        draw_text(mut rgba, char_rom, bx, py + 9u64, badge, KEY_R, KEY_G, KEY_B)
+        draw_hline(mut rgba, px + 8u64, py + 22u64, pw - 16u64)
+
+        let lx = px + 10u64
+        draw_help_row(mut rgba, char_rom, lx, py + 30u64, "ARROWS + OPT", "JOYSTICK + FIRE")
+        draw_help_row(mut rgba, char_rom, lx, py + 43u64, "CMD+J / F9", "JOYSTICK ON/OFF")
+        draw_help_row(mut rgba, char_rom, lx, py + 56u64, "CMD+SHF+J", "SWAP PORT 2 / 1")
+        draw_help_row(mut rgba, char_rom, lx, py + 69u64, "CMD+2 / 1 / 0", "PORT 2 / 1 / KEYS")
+        draw_help_row(mut rgba, char_rom, lx, py + 82u64, "CMD+T / F12", "WARP SPEED")
+        draw_help_row(mut rgba, char_rom, lx, py + 95u64, "CMD+DEL / F10", "RESTORE (NMI)")
+        draw_help_row(mut rgba, char_rom, lx, py + 108u64, "CMD+R / F11", "HARDWARE RESET")
+        draw_help_row(mut rgba, char_rom, lx, py + 121u64, "CMD+/", "SHOW/HIDE HELP")
+        draw_help_row(mut rgba, char_rom, lx, py + 134u64, "CMD+Q", "QUIT")
+
+        draw_hline(mut rgba, px + 8u64, py + 150u64, pw - 16u64)
+        draw_text(mut rgba, char_rom, lx, py + 158u64, "JOY OFF: ARROWS = C64 CURSOR KEYS", MUTED_R, MUTED_G, MUTED_B)
+    }
+
+    if osd.toast_frames > 0u64 && osd.toast_text.len() > 0u64 {
+        let tw = osd.toast_text.len() * 8u64 + 16u64
+        let clamped_w = if tw > FB_W - 16u64 { FB_W - 16u64 } else { tw }
+        let th: u64 = 18u64
+        let tx: u64 = 10u64
+        let ty: u64 = FB_H - th - 10u64
+        draw_panel(mut rgba, tx, ty, clamped_w, th)
+        draw_text(mut rgba, char_rom, tx + 8u64, ty + 5u64, osd.toast_text, TEXT_R, TEXT_G, TEXT_B)
+    }
+}
