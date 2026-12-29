@@ -1,0 +1,51 @@
+namespace u64x.host
+
+test "joystick mode routes arrows and Option/RCtrl to active port without stealing SPACE" {
+    let m = u64x.C64Machine.new()
+
+    // Port 2 active: UP + Left Option (fire) pull CIA1 $DC00 bits 0 and 4 low ($EE)
+    handle_scancode(mut m, SC_UP, true, JOY_MODE_PORT2)
+    handle_scancode(mut m, SC_LALT, true, JOY_MODE_PORT2)
+    assert m.bus.read(0xDC00u16) == 0xEEu8
+    // Port 1 stays idle ($FF)
+    assert m.bus.read(0xDC01u16) == 0xFFu8
+    // SPACE still routes to C64 keyboard matrix (col 7, row 4) while joystick is active
+    handle_scancode(mut m, SC_SPACE, true, JOY_MODE_PORT2)
+    let mx = m.bus.keyboard.snapshot_at(0u64)
+    assert (mx.keyarr[7u64] & (1u8 << 4u8)) != 0u8
+    // Arrow UP did NOT trigger C64 L_SHIFT or CRSR_DN while joystick is active
+    assert mx.keyarr[0u64] == 0u8
+    assert mx.keyarr[1u64] == 0u8
+
+    // Release all inputs clears both joystick and live keyboard state
+    release_all_inputs(mut m)
+    assert m.bus.read(0xDC00u16) == 0xFFu8
+    assert m.bus.keyboard.snapshot_at(0u64).keyarr[7u64] == 0u8
+
+    // Port 1 active: DOWN + Right Option (fire) pull CIA1 $DC01 bits 1 and 4 low ($ED)
+    handle_scancode(mut m, SC_DOWN, true, JOY_MODE_PORT1)
+    handle_scancode(mut m, SC_RALT, true, JOY_MODE_PORT1)
+    assert m.bus.read(0xDC01u16) == 0xEDu8
+    assert m.bus.read(0xDC00u16) == 0xFFu8
+}
+
+test "joystick off routes arrows to C64 cursor keys (CRSR_DN and SHIFT+CRSR_DN)" {
+    let m = u64x.C64Machine.new()
+
+    // Down arrow -> CRSR_DN (col 0, row 7) unshifted
+    handle_scancode(mut m, SC_DOWN, true, JOY_MODE_OFF)
+    let mx_dn = m.bus.keyboard.snapshot_at(0u64)
+    assert (mx_dn.keyarr[0u64] & (1u8 << 7u8)) != 0u8
+    assert (mx_dn.keyarr[1u64] & (1u8 << 7u8)) == 0u8
+    assert m.bus.read(0xDC00u16) == 0xFFu8
+    handle_scancode(mut m, SC_DOWN, false, JOY_MODE_OFF)
+
+    // Up arrow -> L_SHIFT (col 1, row 7) + CRSR_DN (col 0, row 7)
+    handle_scancode(mut m, SC_UP, true, JOY_MODE_OFF)
+    let mx_up = m.bus.keyboard.snapshot_at(0u64)
+    assert (mx_up.keyarr[0u64] & (1u8 << 7u8)) != 0u8
+    assert (mx_up.keyarr[1u64] & (1u8 << 7u8)) != 0u8
+    handle_scancode(mut m, SC_UP, false, JOY_MODE_OFF)
+    assert m.bus.keyboard.snapshot_at(0u64).keyarr[0u64] == 0u8
+    assert m.bus.keyboard.snapshot_at(0u64).keyarr[1u64] == 0u8
+}

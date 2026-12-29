@@ -23,6 +23,7 @@ priv struct CliConfig {
     screenshot_path: str,
     audio_path: str,
     scale: i32,
+    joy_mode: u8,
     show_help: bool,
 }
 
@@ -48,6 +49,7 @@ priv fn default_config() -> CliConfig {
         screenshot_path: "",
         audio_path: "",
         scale: 2i32,
+        joy_mode: u64x.host.JOY_MODE_PORT2,
         show_help: false,
     }
 }
@@ -138,6 +140,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --frames <N>           Number of PAL frames to run (default: 180 headless, 0=unlimited)")
     std.sys.Stdio.eprintln("  --cycles <N>           Run exact cycle budget in headless mode instead of frames")
     std.sys.Stdio.eprintln("  --scale <1..6>         Interactive window scale factor (default: 2)")
+    std.sys.Stdio.eprintln("  --joy <2|1|off>        Initial keyboard joystick mode (default: 2)")
     std.sys.Stdio.eprintln("  --dump-screen          Print 40x25 screen RAM as ASCII when finished")
     std.sys.Stdio.eprintln("  --dump-regs            Print 6510 CPU registers and clock when finished")
     std.sys.Stdio.eprintln("  --screenshot <file>    Save final 384x272 frame as binary PPM")
@@ -254,6 +257,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                     std.sys.Stdio.eprintln("error: invalid --scale value: ${args[i + 1u64]}")
                     return 2u8
                 }
+            }
+            i += 2u64
+        } else if a == "--joy" && (i + 1u64) < n {
+            let jv = args[i + 1u64]
+            if jv == "2" {
+                cfg.joy_mode = u64x.host.JOY_MODE_PORT2
+            } else if jv == "1" {
+                cfg.joy_mode = u64x.host.JOY_MODE_PORT1
+            } else if jv == "off" || jv == "0" || jv == "none" {
+                cfg.joy_mode = u64x.host.JOY_MODE_OFF
+            } else {
+                std.sys.Stdio.eprintln("error: --joy must be 2, 1, or off (got '${jv}')")
+                return 2u8
             }
             i += 2u64
         } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
@@ -586,7 +602,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     // Interactive macOS SDL2 frontend
     let max_frames = if cfg.frames_set { cfg.frames } else { 0u64 }
     let rc = provide { u64x.host.SdlHost } {
-        u64x.host.run_interactive(mut m, cfg.scale, max_frames, d64_autorun)
+        u64x.host.run_interactive(mut m, cfg.scale, max_frames, d64_autorun, cfg.joy_mode)
     }
     if rc != 0i32 {
         std.sys.Stdio.eprintln("error: SDL2 initialization failed (code ${rc})")

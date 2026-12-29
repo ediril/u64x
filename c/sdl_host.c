@@ -115,7 +115,12 @@ uint32_t u64x_sdl_queued_audio_bytes(void) {
 
 // Compact event packing:
 //   0                 -> queue empty
-//   1                 -> QUIT
+//   1                 -> QUIT (window close or Cmd+Q)
+//   4                 -> CYCLE_JOY (Cmd+J)
+//   5                 -> RESET (Cmd+R)
+//   6                 -> TOGGLE_WARP (Cmd+T)
+//   7                 -> RESTORE_DOWN (Cmd+Backspace)
+//   8                 -> FOCUS_LOST (release all held keys & joystick)
 //   (2 << 16) | scan  -> KEYDOWN (non-repeat)
 //   (3 << 16) | scan  -> KEYUP
 int32_t u64x_sdl_poll_event(void) {
@@ -124,13 +129,22 @@ int32_t u64x_sdl_poll_event(void) {
         if (ev.type == SDL_QUIT) {
             return 1;
         }
+        if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            return 8;
+        }
         if (ev.type == SDL_KEYDOWN) {
             if (ev.key.repeat) {
                 continue;
             }
-            // Cmd+Q on macOS quits cleanly
-            if ((ev.key.keysym.mod & KMOD_GUI) && ev.key.keysym.scancode == SDL_SCANCODE_Q) {
-                return 1;
+            if (ev.key.keysym.mod & KMOD_GUI) {
+                switch (ev.key.keysym.scancode) {
+                    case SDL_SCANCODE_Q: return 1;
+                    case SDL_SCANCODE_J: return 4;
+                    case SDL_SCANCODE_R: return 5;
+                    case SDL_SCANCODE_T: return 6;
+                    case SDL_SCANCODE_BACKSPACE: return 7;
+                    default: continue; // Swallow other Cmd+ shortcuts (e.g. Cmd+H/M/Tab)
+                }
             }
             return (2 << 16) | ((int32_t)ev.key.keysym.scancode & 0xFFFF);
         }

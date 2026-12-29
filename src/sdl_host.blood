@@ -59,6 +59,19 @@ const SC_RCTRL: i32 = 228i32
 const SC_RSHIFT: i32 = 229i32
 const SC_RALT: i32 = 230i32
 
+// Compact command event codes from c/sdl_host.c
+const EV_QUIT: i32 = 1i32
+const EV_CYCLE_JOY: i32 = 4i32
+const EV_RESET: i32 = 5i32
+const EV_TOGGLE_WARP: i32 = 6i32
+const EV_RESTORE_DOWN: i32 = 7i32
+const EV_FOCUS_LOST: i32 = 8i32
+
+// Joystick mode values: 0 = Off (keyboard arrows), 1 = Port 2 (default), 2 = Port 1
+pub const JOY_MODE_OFF: u8 = 0u8
+pub const JOY_MODE_PORT2: u8 = 1u8
+pub const JOY_MODE_PORT1: u8 = 2u8
+
 // PAL frame period in nanoseconds (19,656 / 985,248 s = 19,950,307 ns)
 const PAL_FRAME_NS: u64 = 19950307u64
 
@@ -82,18 +95,19 @@ priv fn handle_scancode(
     down: bool,
     joy_mode: u8, // 0=keyboard arrows, 1=Port 2, 2=Port 1
 ) {
-    // Joystick mode intercepts arrow keys + RCtrl/RAlt as digital stick + fire
-    if joy_mode != 0u8 {
+    // Joystick mode intercepts Arrow keys + Option (LAlt/RAlt) / RCtrl as digital stick + fire.
+    // SPACE remains on the C64 keyboard (many games like Last Ninja use SPACE for actions).
+    if joy_mode != JOY_MODE_OFF {
         let is_joy = sc == SC_UP || sc == SC_DOWN || sc == SC_LEFT || sc == SC_RIGHT
-            || sc == SC_RCTRL || sc == SC_RALT
+            || sc == SC_LALT || sc == SC_RALT || sc == SC_RCTRL
         if is_joy {
-            let j = if joy_mode == 1u8 { m.bus.joy2 } else { m.bus.joy1 }
+            let j = if joy_mode == JOY_MODE_PORT2 { m.bus.joy2 } else { m.bus.joy1 }
             if sc == SC_UP { j.up = down }
             if sc == SC_DOWN { j.down = down }
             if sc == SC_LEFT { j.left = down }
             if sc == SC_RIGHT { j.right = down }
-            if sc == SC_RCTRL || sc == SC_RALT { j.fire = down }
-            if joy_mode == 1u8 {
+            if sc == SC_LALT || sc == SC_RALT || sc == SC_RCTRL { j.fire = down }
+            if joy_mode == JOY_MODE_PORT2 {
                 m.bus.joy2 = j
             } else {
                 m.bus.joy1 = j
@@ -122,7 +136,13 @@ priv fn handle_scancode(
     match sc {
         40i32 => apply_key(mut m.bus.keyboard, "RETURN", down)
         41i32 => apply_key(mut m.bus.keyboard, "RUN_STOP", down)
-        42i32 => apply_key(mut m.bus.keyboard, "DEL", down)
+        42i32 => {
+            apply_key(mut m.bus.keyboard, "DEL", down)
+            if !down {
+                // Release RESTORE when Cmd+Backspace finishes even if Cmd was released first
+                m.bus.keyboard.set_restore(false)
+            }
+        }
         43i32 => apply_key(mut m.bus.keyboard, "CTRL", down)
         44i32 => apply_key(mut m.bus.keyboard, "SPACE", down)
         45i32 => apply_key(mut m.bus.keyboard, "+", down)
@@ -158,24 +178,34 @@ priv fn handle_scancode(
     }
 }
 
-priv fn update_window_title(joy_mode: u8, warp: bool) needs { SdlHost } {
+priv fn release_all_inputs(mut m: u64x.C64Machine) {
+    m.bus.keyboard.release_keys()
+    m.bus.joy1 = u64x.input.JoystickState.idle()
+    m.bus.joy2 = u64x.input.JoystickState.idle()
+}
+
+priv fn title_for(joy_mode: u8, warp: bool) -> std.ffi.CStr {
     if warp {
-        if joy_mode == 1u8 {
-            SdlHost.set_title(c"u64x [WARP] [Joy: Port 2 | F9 toggle, F11 reset, F12 warp]")
-        } else if joy_mode == 2u8 {
-            SdlHost.set_title(c"u64x [WARP] [Joy: Port 1 | F9 toggle, F11 reset, F12 warp]")
+        if joy_mode == JOY_MODE_PORT2 {
+            c"u64x [WARP] [Joy: Port 2 (Arrows+Opt) | Cmd+J toggle]"
+        } else if joy_mode == JOY_MODE_PORT1 {
+            c"u64x [WARP] [Joy: Port 1 (Arrows+Opt) | Cmd+J toggle]"
         } else {
-            SdlHost.set_title(c"u64x [WARP] [F9 joy, F10 restore, F11 reset, F12 warp]")
+            c"u64x [WARP] [Joy: Off (Arrows=Crsr) | Cmd+J joy]"
         }
     } else {
-        if joy_mode == 1u8 {
-            SdlHost.set_title(c"u64x [Joy: Port 2 (Arrows+RCtrl) | F9 toggle, F11 reset, F12 warp]")
-        } else if joy_mode == 2u8 {
-            SdlHost.set_title(c"u64x [Joy: Port 1 (Arrows+RCtrl) | F9 toggle, F11 reset, F12 warp]")
+        if joy_mode == JOY_MODE_PORT2 {
+            c"u64x [Joy: Port 2 (Arrows+Opt) | Cmd+J toggle]"
+        } else if joy_mode == JOY_MODE_PORT1 {
+            c"u64x [Joy: Port 1 (Arrows+Opt) | Cmd+J toggle]"
         } else {
-            SdlHost.set_title(c"u64x [F9 joy, F10 restore, F11 reset, F12 warp]")
+            c"u64x [Joy: Off (Arrows=Crsr) | Cmd+J joy]"
         }
     }
+}
+
+priv fn update_window_title(joy_mode: u8, warp: bool) needs { SdlHost } {
+    SdlHost.set_title(title_for(joy_mode, warp))
 }
 
 /// Run the interactive SDL2 window + real-time 44.1 kHz audio loop.
@@ -185,11 +215,14 @@ pub fn run_interactive(
     scale: i32,
     max_frames: u64,
     auto_run_after_load: bool,
+    initial_joy_mode: u8,
 ) -> i32 needs { SdlHost } {
     let w = u64x.vic.PAL_CROP_W.to_i32()
     let h = u64x.vic.PAL_CROP_H.to_i32()
     let sr = m.bus.sid.sample_rate.to_i32()
-    let rc = SdlHost.init(c"u64x [F9 joy, F10 restore, F11 reset, F12 warp]", w, h, scale, sr)
+    let joy_mode: u8 = initial_joy_mode % 3u8
+    let warp = false
+    let rc = SdlHost.init(title_for(joy_mode, warp), w, h, scale, sr)
     if rc != 0i32 {
         return rc
     }
@@ -198,8 +231,6 @@ pub fn run_interactive(
     let pcm = Vec.with_capacity<i16>(u64x.sid.PCM_FRAME_CAP)
     let pitch = w * 4i32
 
-    let joy_mode: u8 = 0u8
-    let warp = false
     let running = true
     let pending_run = auto_run_after_load
     let ready_before = if pending_run { u64x.prg.count_ready_on_screen(m.bus.ram) } else { 0u64 }
@@ -213,9 +244,33 @@ pub fn run_interactive(
             if ev == 0i32 {
                 break
             }
-            if ev == 1i32 {
+            if ev == EV_QUIT {
                 running = false
                 break
+            }
+            if ev == EV_CYCLE_JOY {
+                joy_mode = (joy_mode + 1u8) % 3u8
+                release_all_inputs(mut m)
+                update_window_title(joy_mode, warp)
+                continue
+            }
+            if ev == EV_RESET {
+                m.hardware_reset()
+                continue
+            }
+            if ev == EV_TOGGLE_WARP {
+                warp = !warp
+                next_frame_ns = std.perf.now_ns() + PAL_FRAME_NS
+                update_window_title(joy_mode, warp)
+                continue
+            }
+            if ev == EV_RESTORE_DOWN {
+                m.bus.keyboard.set_restore(true)
+                continue
+            }
+            if ev == EV_FOCUS_LOST {
+                release_all_inputs(mut m)
+                continue
             }
             let kind = (ev >> 16i32) & 0xFFFFi32
             let sc = ev & 0xFFFFi32
@@ -223,8 +278,7 @@ pub fn run_interactive(
 
             if down && sc == SC_F9 {
                 joy_mode = (joy_mode + 1u8) % 3u8
-                m.bus.joy1 = u64x.input.JoystickState.idle()
-                m.bus.joy2 = u64x.input.JoystickState.idle()
+                release_all_inputs(mut m)
                 update_window_title(joy_mode, warp)
             } else if down && sc == SC_F11 {
                 m.hardware_reset()
