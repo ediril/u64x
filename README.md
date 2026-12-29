@@ -4,6 +4,8 @@
 
 A cycle-accurate Commodore 64 and C64 Ultimate emulator in [Blood](https://github.com/anomalyco/blood), ported incrementally from [`Jondalar/TRX64`](https://github.com/Jondalar/TRX64) (itself a source-faithful Rust port of [VICE](https://vice-emu.sourceforge.io/)).
 
+![u64x booting and running International Karate+ from a 1541 .d64 disk image](social/u64x-ik-plus-demo.gif)
+
 - **Current focus** — faithful Commodore 64 and C64 Ultimate emulation (cycle-accurate stock C64 core plus Ultimate hardware extensions: programmable 16-color palette, turbo up to 64 MHz, REU, Ultimate Audio, and UCI).
 - **Future (deferred)** — optional X-mode presentation enhancements with graceful fallback to stock C64 Ultimate hardware, shelved until C64 + Ultimate emulation works end to end.
 - **Repository and CLI** — `u64x`.
