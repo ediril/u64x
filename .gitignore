@@ -21,4 +21,6 @@ tmp-*.md
 *.a
 *.wasm
 *.prg
+*.crt
+*.d64
 /u64x
