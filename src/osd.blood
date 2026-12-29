@@ -245,8 +245,8 @@ pub fn render(
         draw_help_row(mut rgba, char_rom, lx, py + 69u64, "CMD+SHF+J", "SWAP PORT 2 / 1")
         draw_help_row(mut rgba, char_rom, lx, py + 82u64, "CMD+2 / 1 / 0", "PORT 2 / 1 / KEYS")
         draw_help_row(mut rgba, char_rom, lx, py + 95u64, "CMD+W / F12", "WARP SPEED")
-        draw_help_row(mut rgba, char_rom, lx, py + 108u64, "CMD+DEL / F10", "RESTORE (NMI)")
-        draw_help_row(mut rgba, char_rom, lx, py + 121u64, "CMD+R / F11", "HARDWARE RESET")
+        draw_help_row(mut rgba, char_rom, lx, py + 108u64, "CMD+-/+/SHF+M", "VOL DOWN/UP/MUTE")
+        draw_help_row(mut rgba, char_rom, lx, py + 121u64, "CMD+R / DEL", "RESET / RESTORE")
         draw_help_row(mut rgba, char_rom, lx, py + 134u64, "CMD+/  CMD+Q", "HELP  /  QUIT")
 
         draw_hline(mut rgba, px + 8u64, py + 150u64, pw - 16u64)

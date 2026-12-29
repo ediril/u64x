@@ -416,8 +416,8 @@ priv fn Sid6581.render_sample(mut s: Sid6581) -> i16 {
     if (mode_vol & 0x20u8) != 0u8 { flt_out += s.flt_bp }
     if (mode_vol & 0x40u8) != 0u8 { flt_out += hp }
 
-    // Combine dry + filtered voices, apply master volume (includes $D418 digi offset)
-    let raw = (sum_dry + flt_out) * vol * 3.5f32
+    // Combine dry + filtered voices, apply master volume with clean 3-voice headroom
+    let raw = (sum_dry + flt_out) * vol * 2.0f32
 
     // Simple 1-pole DC blocker (R = 0.995)
     let clean = raw - s.dc_prev_in + 0.995f32 * s.dc_prev_out

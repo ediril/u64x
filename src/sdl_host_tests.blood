@@ -67,3 +67,16 @@ test "joystick toggle switches on/off in one press and remembers active port" {
     assert toggle_joy_mode(JOY_MODE_OFF, port) == JOY_MODE_PORT1
     assert swap_joy_port(port) == JOY_MODE_PORT2
 }
+
+test "host volume scaling applies quadratic perceptual curve and mute cleanly" {
+    let pcm: [i16; 3] = [10000i16, -20000i16, 4000i16]
+    scale_pcm_volume(mut pcm, 50u32, false) // 50% -> 2500/10000 = 0.25x
+    assert pcm[0u64] == 2500i16
+    assert pcm[1u64] == -5000i16
+    assert pcm[2u64] == 1000i16
+
+    scale_pcm_volume(mut pcm, 50u32, true) // muted -> silence
+    assert pcm[0u64] == 0i16
+    assert pcm[1u64] == 0i16
+    assert pcm[2u64] == 0i16
+}

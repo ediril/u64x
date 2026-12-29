@@ -18,6 +18,7 @@ static id g_mi_joy1 = nil;
 static id g_mi_joy_off = nil;
 static id g_mi_warp = nil;
 static id g_mi_auto_warp = nil;
+static id g_mi_mute = nil;
 static id g_mi_help = nil;
 static uint8_t g_icon_rgba[256 * 256 * 4];
 
@@ -161,6 +162,11 @@ static void u64x_setup_macos_menu(void) {
     g_mi_auto_warp = u64x_make_menu_item("Auto-Warp on Disk Load", g_menu_target, act, "", 0ULL, 14);
     u64x_menu_add(mach_menu, g_mi_warp);
     u64x_menu_add(mach_menu, g_mi_auto_warp);
+    u64x_menu_add_sep(mach_menu);
+    g_mi_mute = u64x_make_menu_item("Mute Audio", g_menu_target, act, "m", CMD | SHIFT, 15);
+    u64x_menu_add(mach_menu, g_mi_mute);
+    u64x_menu_add(mach_menu, u64x_make_menu_item("Volume Up", g_menu_target, act, "=", CMD, 16));
+    u64x_menu_add(mach_menu, u64x_make_menu_item("Volume Down", g_menu_target, act, "-", CMD, 17));
     u64x_menu_add_sep(mach_menu);
     u64x_menu_add(mach_menu, u64x_make_menu_item("Restore (NMI)", g_menu_target, act, "\x08", CMD, 7));
     u64x_menu_add(mach_menu, u64x_make_menu_item("Hardware Reset", g_menu_target, act, "r", CMD, 5));
@@ -494,7 +500,7 @@ int32_t u64x_sdl_init(const char *title, int32_t width, int32_t height, int32_t 
     return 0;
 }
 
-void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32_t show_help) {
+void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32_t muted, int32_t show_help) {
 #if defined(__APPLE__)
     SEL set_state = sel_registerName("setState:");
     if (g_mi_joy2 != nil) {
@@ -512,6 +518,9 @@ void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32
     if (g_mi_auto_warp != nil) {
         ((void (*)(id, SEL, long))objc_msgSend)(g_mi_auto_warp, set_state, auto_warp != 0 ? 1L : 0L);
     }
+    if (g_mi_mute != nil) {
+        ((void (*)(id, SEL, long))objc_msgSend)(g_mi_mute, set_state, muted != 0 ? 1L : 0L);
+    }
     if (g_mi_help != nil) {
         ((void (*)(id, SEL, long))objc_msgSend)(g_mi_help, set_state, show_help != 0 ? 1L : 0L);
     }
@@ -519,6 +528,7 @@ void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32
     (void)joy_mode;
     (void)warp;
     (void)auto_warp;
+    (void)muted;
     (void)show_help;
 #endif
 }
@@ -634,6 +644,9 @@ int32_t u64x_sdl_poll_event(void) {
                     case SDL_SCANCODE_1: return 11;
                     case SDL_SCANCODE_0: return 12;
                     case SDL_SCANCODE_SLASH: return 13;
+                    case SDL_SCANCODE_M: return (ev.key.keysym.mod & KMOD_SHIFT) ? 15 : 0;
+                    case SDL_SCANCODE_EQUALS: return 16;
+                    case SDL_SCANCODE_MINUS: return 17;
                     default: continue;
                 }
 #endif
