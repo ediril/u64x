@@ -170,8 +170,8 @@ static void u64x_setup_macos_menu(void) {
     // Input menu
     id inp_item = u64x_make_menu_item("Input", nil, NULL, "", 0ULL, 0);
     id inp_menu = u64x_make_submenu("Input");
-    g_mi_joy2 = u64x_make_menu_item("Joystick: Port 2 (Arrows + Opt)", g_menu_target, act, "2", CMD, 10);
-    g_mi_joy1 = u64x_make_menu_item("Joystick: Port 1 (Arrows + Opt)", g_menu_target, act, "1", CMD, 11);
+    g_mi_joy2 = u64x_make_menu_item("Joystick: Port 2 (Arrows + Opt/Ctrl/RShift)", g_menu_target, act, "2", CMD, 10);
+    g_mi_joy1 = u64x_make_menu_item("Joystick: Port 1 (Arrows + Opt/Ctrl/RShift)", g_menu_target, act, "1", CMD, 11);
     g_mi_joy_off = u64x_make_menu_item("Keyboard Only (Arrows = Crsr)", g_menu_target, act, "0", CMD, 12);
     u64x_menu_add(inp_menu, g_mi_joy2);
     u64x_menu_add(inp_menu, g_mi_joy1);
@@ -651,6 +651,37 @@ int32_t u64x_sdl_poll_event(void) {
 #endif
     }
     return 0;
+}
+
+int32_t u64x_sdl_joy_mask(void) {
+    if (!g_window || !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS)) {
+        return 0;
+    }
+    int numkeys = 0;
+    const Uint8 *ks = SDL_GetKeyboardState(&numkeys);
+    SDL_Keymod mod = SDL_GetModState();
+    // Never fire joystick while a Cmd shortcut (e.g. Cmd+Shift+J) is being pressed
+    if (mod & KMOD_GUI) {
+        return 0;
+    }
+    int32_t mask = 0;
+    if (ks) {
+        if (SDL_SCANCODE_UP < numkeys && ks[SDL_SCANCODE_UP])       mask |= 0x01;
+        if (SDL_SCANCODE_DOWN < numkeys && ks[SDL_SCANCODE_DOWN])   mask |= 0x02;
+        if (SDL_SCANCODE_LEFT < numkeys && ks[SDL_SCANCODE_LEFT])   mask |= 0x04;
+        if (SDL_SCANCODE_RIGHT < numkeys && ks[SDL_SCANCODE_RIGHT]) mask |= 0x08;
+        if ((SDL_SCANCODE_LALT < numkeys && ks[SDL_SCANCODE_LALT]) ||
+            (SDL_SCANCODE_RALT < numkeys && ks[SDL_SCANCODE_RALT]) ||
+            (SDL_SCANCODE_LCTRL < numkeys && ks[SDL_SCANCODE_LCTRL]) ||
+            (SDL_SCANCODE_RCTRL < numkeys && ks[SDL_SCANCODE_RCTRL]) ||
+            (SDL_SCANCODE_RSHIFT < numkeys && ks[SDL_SCANCODE_RSHIFT])) {
+            mask |= 0x10;
+        }
+    }
+    if (mod & (KMOD_ALT | KMOD_CTRL | KMOD_RSHIFT)) {
+        mask |= 0x10;
+    }
+    return mask;
 }
 
 void u64x_sdl_delay(uint32_t ms) {

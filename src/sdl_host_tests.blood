@@ -22,10 +22,17 @@ test "joystick mode routes arrows and Option/RCtrl to active port without steali
     assert m.bus.read(0xDC00u16) == 0xFFu8
     assert m.bus.keyboard.snapshot_at(0u64).keyarr[7u64] == 0u8
 
-    // Port 1 active: DOWN + Right Option (fire) pull CIA1 $DC01 bits 1 and 4 low ($ED)
+    // Port 1 active: DOWN + Right Shift (fire) pull CIA1 $DC01 bits 1 and 4 low ($ED)
     handle_scancode(mut m, SC_DOWN, true, JOY_MODE_PORT1)
-    handle_scancode(mut m, SC_RALT, true, JOY_MODE_PORT1)
+    handle_scancode(mut m, SC_RSHIFT, true, JOY_MODE_PORT1)
     assert m.bus.read(0xDC01u16) == 0xEDu8
+    assert m.bus.read(0xDC00u16) == 0xFFu8
+
+    // Live polled joy_mask applies directions + fire cleanly to the active port
+    apply_joy_mask(mut m, JOY_MODE_PORT2, 0x19i32) // UP (0x01) + RIGHT (0x08) + FIRE (0x10)
+    assert m.bus.read(0xDC00u16) == 0xE6u8
+    assert m.bus.read(0xDC01u16) == 0xFFu8
+    apply_joy_mask(mut m, JOY_MODE_PORT2, 0i32)
     assert m.bus.read(0xDC00u16) == 0xFFu8
 }
 

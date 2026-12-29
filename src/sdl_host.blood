@@ -9,6 +9,7 @@ extern service SdlHost {
     fn audio_active() -> i32 = "u64x_sdl_audio_active"
     fn queued_audio_bytes() -> u32 = "u64x_sdl_queued_audio_bytes"
     fn poll_event() -> i32 = "u64x_sdl_poll_event"
+    fn joy_mask() -> i32 = "u64x_sdl_joy_mask"
     fn delay(ms: u32) -> () = "u64x_sdl_delay"
     fn set_title(title: std.ffi.CStr) -> () = "u64x_sdl_set_title"
     fn sync_menu(joy_mode: i32, warp: i32, auto_warp: i32, show_help: i32) -> () = "u64x_sdl_sync_menu"
@@ -96,6 +97,31 @@ priv fn apply_shifted_key(mut kb: u64x.input.KeyboardMatrix, name: str, down: bo
     apply_key(mut kb, name, down)
 }
 
+/// Convert packed host joystick bitmask (bits 0..4 = U/D/L/R/Fire) to `JoystickState`.
+priv fn joy_state_from_mask(mask: i32) -> u64x.input.JoystickState {
+    u64x.input.JoystickState {
+        up: (mask & 0x01i32) != 0i32,
+        down: (mask & 0x02i32) != 0i32,
+        left: (mask & 0x04i32) != 0i32,
+        right: (mask & 0x08i32) != 0i32,
+        fire: (mask & 0x10i32) != 0i32,
+    }
+}
+
+/// Apply live polled joystick bitmask to the active C64 port (leaving the other idle).
+priv fn apply_joy_mask(mut m: u64x.C64Machine, joy_mode: u8, mask: i32) {
+    if joy_mode == JOY_MODE_PORT2 {
+        m.bus.joy2 = joy_state_from_mask(mask)
+        m.bus.joy1 = u64x.input.JoystickState.idle()
+    } else if joy_mode == JOY_MODE_PORT1 {
+        m.bus.joy1 = joy_state_from_mask(mask)
+        m.bus.joy2 = u64x.input.JoystickState.idle()
+    } else {
+        m.bus.joy1 = u64x.input.JoystickState.idle()
+        m.bus.joy2 = u64x.input.JoystickState.idle()
+    }
+}
+
 /// Apply one SDL scancode event to C64 joystick (when active) or keyboard matrix.
 priv fn handle_scancode(
     mut m: u64x.C64Machine,
@@ -103,18 +129,20 @@ priv fn handle_scancode(
     down: bool,
     joy_mode: u8, // 0=keyboard arrows, 1=Port 2, 2=Port 1
 ) {
-    // Joystick mode intercepts Arrow keys + Option (LAlt/RAlt) / RCtrl as digital stick + fire.
-    // SPACE remains on the C64 keyboard (many games like Last Ninja use SPACE for actions).
+    // Joystick mode intercepts Arrow keys + Option / Ctrl / Right Shift as digital stick + fire.
+    // SPACE remains on the C64 keyboard (many games use SPACE for weapons/pause).
     if joy_mode != JOY_MODE_OFF {
         let is_joy = sc == SC_UP || sc == SC_DOWN || sc == SC_LEFT || sc == SC_RIGHT
-            || sc == SC_LALT || sc == SC_RALT || sc == SC_RCTRL
+            || sc == SC_LALT || sc == SC_RALT || sc == SC_LCTRL || sc == SC_RCTRL || sc == SC_RSHIFT
         if is_joy {
             let j = if joy_mode == JOY_MODE_PORT2 { m.bus.joy2 } else { m.bus.joy1 }
             if sc == SC_UP { j.up = down }
             if sc == SC_DOWN { j.down = down }
             if sc == SC_LEFT { j.left = down }
             if sc == SC_RIGHT { j.right = down }
-            if sc == SC_LALT || sc == SC_RALT || sc == SC_RCTRL { j.fire = down }
+            if sc == SC_LALT || sc == SC_RALT || sc == SC_LCTRL || sc == SC_RCTRL || sc == SC_RSHIFT {
+                j.fire = down
+            }
             if joy_mode == JOY_MODE_PORT2 {
                 m.bus.joy2 = j
             } else {
@@ -208,9 +236,9 @@ priv fn title_for(joy_mode: u8, warp: bool) -> std.ffi.CStr {
 
 priv fn joy_toast(joy_mode: u8) -> str {
     if joy_mode == JOY_MODE_PORT2 {
-        "JOYSTICK: PORT 2 (ARROWS + OPT)"
+        "JOYSTICK: PORT 2 (OPT/CTRL/RSHF)"
     } else if joy_mode == JOY_MODE_PORT1 {
-        "JOYSTICK: PORT 1 (ARROWS + OPT)"
+        "JOYSTICK: PORT 1 (OPT/CTRL/RSHF)"
     } else {
         "KEYBOARD MODE (ARROWS = CRSR)"
     }
@@ -401,6 +429,12 @@ pub fn run_interactive(
         }
         if !running {
             break
+        }
+
+        // Sync live physical joystick keys from SDL keyboard/modifier state every frame
+        // so macOS modifier keys (Option/Ctrl/RShift) never miss Cocoa flagsChanged events.
+        if joy_mode != JOY_MODE_OFF {
+            apply_joy_mask(mut m, joy_mode, SdlHost.joy_mask())
         }
 
         if m.run_frame() == .Jammed {

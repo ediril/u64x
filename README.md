@@ -29,7 +29,7 @@ blood build --release -o u64x
 
 You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`.
 
-**Interactive controls:** Available from the native macOS menu bar (`Machine`, `Input`, `Help`) or press **`Cmd+/`** for the on-screen C64 controls overlay. Joystick starts on **Port 2** (`--joy 2|1|off`), mapped to **Arrow keys + Option (`LAlt`/`RAlt`) or Right Ctrl** (`Space` stays on the C64 keyboard), and 1541 `.d64` disk loads auto-warp with a green bottom-right drive LED (`Machine → Auto-Warp on Disk Load`). `Cmd+J` / `F9` toggles Joystick On/Off (when Off, Arrow keys act as C64 cursor keys), `Cmd+Shift+J` / `Shift+F9` swaps Port 2 ↔ Port 1, `Cmd+2` / `Cmd+1` / `Cmd+0` select Port 2 / Port 1 / Keyboard directly, `Cmd+Backspace` / `F10` / `PageUp` triggers `RESTORE` (`/NMI`), `Cmd+R` / `F11` triggers hardware `/RESET`, `Cmd+W` / `F12` toggles warp speed, and `Cmd+Q` quits.
+**Interactive controls:** Available from the native macOS menu bar (`Machine`, `Input`, `Help`) or press **`Cmd+/`** for the on-screen C64 controls overlay. Joystick starts on **Port 2** (`--joy 2|1|off`), mapped to **Arrow keys + Option (`⌥`), Control (`⌃`), or Right Shift (`⇧`)** for Fire (`Space` stays on the C64 keyboard), and 1541 `.d64` disk loads auto-warp with a green bottom-right drive LED (`Machine → Auto-Warp on Disk Load`). `Cmd+J` / `F9` toggles Joystick On/Off (when Off, Arrow keys act as C64 cursor keys), `Cmd+Shift+J` / `Shift+F9` swaps Port 2 ↔ Port 1, `Cmd+2` / `Cmd+1` / `Cmd+0` select Port 2 / Port 1 / Keyboard directly, `Cmd+Backspace` / `F10` / `PageUp` triggers `RESTORE` (`/NMI`), `Cmd+R` / `F11` triggers hardware `/RESET`, `Cmd+W` / `F12` toggles warp speed, and `Cmd+Q` quits.
 
 ## Repository Layout
 
