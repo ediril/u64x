@@ -47,7 +47,7 @@ priv fn default_config() -> CliConfig {
         dump_regs: false,
         screenshot_path: "",
         audio_path: "",
-        scale: 3i32,
+        scale: 2i32,
         show_help: false,
     }
 }
@@ -137,7 +137,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --headless             Run without opening an SDL2 window or audio device")
     std.sys.Stdio.eprintln("  --frames <N>           Number of PAL frames to run (default: 180 headless, 0=unlimited)")
     std.sys.Stdio.eprintln("  --cycles <N>           Run exact cycle budget in headless mode instead of frames")
-    std.sys.Stdio.eprintln("  --scale <1..6>         Interactive window scale factor (default: 3)")
+    std.sys.Stdio.eprintln("  --scale <1..6>         Interactive window scale factor (default: 2)")
     std.sys.Stdio.eprintln("  --dump-screen          Print 40x25 screen RAM as ASCII when finished")
     std.sys.Stdio.eprintln("  --dump-regs            Print 6510 CPU registers and clock when finished")
     std.sys.Stdio.eprintln("  --screenshot <file>    Save final 384x272 frame as binary PPM")

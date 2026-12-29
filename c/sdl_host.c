@@ -16,8 +16,8 @@ int32_t u64x_sdl_init(const char *title, int32_t width, int32_t height, int32_t 
         return -1;
     }
 
-    int32_t win_w = width * (scale > 0 ? scale : 3);
-    int32_t win_h = height * (scale > 0 ? scale : 3);
+    int32_t win_w = width * (scale > 0 ? scale : 2);
+    int32_t win_h = height * (scale > 0 ? scale : 2);
 
     g_window = SDL_CreateWindow(
         title ? title : "u64x",
