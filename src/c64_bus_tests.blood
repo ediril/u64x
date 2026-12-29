@@ -21,7 +21,7 @@ test "pla banking across all 8 port configurations and ram-under-rom writes" {
     bus.ram[0xA000u64] = 0x11u8
     bus.ram[0xD000u64] = 0x22u8
     bus.ram[0xE000u64] = 0x33u8
-    bus.io[0x0000u64] = 0x99u8
+    bus.write(0xD000u16, 0x99u8) // VIC-II Sprite 0 X register in I/O window
 
     // Power-on defaults: port_dir=0, port_data=0 -> pull-ups read $17, BASIC+IO+KERNAL visible
     assert bus.read(0x0000u16) == 0x00u8

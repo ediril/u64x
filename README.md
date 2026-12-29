@@ -10,7 +10,7 @@ A cycle-accurate Commodore 64 Ultimate emulator in [Blood](https://github.com/an
 
 ## Status
 
-Milestone 1 complete: cycle-exact MOS 6510 CPU core (`u64x.cpu`), `CpuBus` trait and C64 PLA memory bus (`u64x.bus`), and host ROM loader (`u64x.rom`), verified against Klaus Dormann's 6502 functional test and `SingleStepTests/65x02`. Next up: dual 6526 CIAs and single-cycle VIC-II (`viciisc`) in Milestone 2 (`TODO.md`).
+Milestone 2 complete: cycle-exact MOS 6510 CPU (`u64x.cpu`), dual 6526/6526A CIAs (`u64x.cia`), single-cycle PAL VIC-II `viciisc` with Colodore `384×272` RGBA rendering (`u64x.vic`), wired `C64Bus` (`u64x.bus`), host ROM loader (`u64x.rom`), and top-level `C64Machine` (`u64x`). Verified against Klaus Dormann's 6502 functional test, `SingleStepTests/65x02`, and headless cold boot of unmodified local Commodore ROMs to `READY.` with active jiffy clock, blinking cursor, and rendered blue BASIC screen. Next up: SID audio, keyboard/joystick, PRG loader, and `u64x` CLI / macOS window frontend in Milestone 3 (`TODO.md`).
 
 ## Repository Layout
 

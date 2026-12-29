@@ -1,0 +1,413 @@
+// Per-cycle VIC-II pixel, sprite, border, and colour-pipeline renderer.
+//
+// Ported from TRX64 crates/trx64-core/src/vic_draw.rs (GPL-3.0-or-later),
+// itself a 1:1 port of VICE viciisc/vicii-draw-cycle.c (GPL-2.0-or-later).
+
+namespace u64x.vic
+
+// Colour resolution tokens (vicii-draw-cycle.c:30-46)
+const COL_NONE: u8 = 0x10u8
+const COL_VBUF_L: u8 = 0x11u8
+const COL_VBUF_H: u8 = 0x12u8
+const COL_CBUF: u8 = 0x13u8
+const COL_CBUF_MC: u8 = 0x14u8
+const COL_D02X_EXT: u8 = 0x15u8
+const COL_D020: u8 = 0x20u8
+const COL_D021: u8 = 0x21u8
+const COL_D022: u8 = 0x22u8
+const COL_D023: u8 = 0x23u8
+const COL_D025: u8 = 0x25u8
+const COL_D026: u8 = 0x26u8
+const COL_D027: u8 = 0x27u8
+
+// (vmode | px) -> colour token table (vicii-draw-cycle.c:133)
+const COLORS: [u8; 32] = [
+    COL_D021, COL_D021, COL_CBUF, COL_CBUF,     // ECM=0 BMM=0 MCM=0
+    COL_D021, COL_D022, COL_D023, COL_CBUF_MC,  // ECM=0 BMM=0 MCM=1
+    COL_VBUF_L, COL_VBUF_L, COL_VBUF_H, COL_VBUF_H, // ECM=0 BMM=1 MCM=0
+    COL_D021, COL_VBUF_H, COL_VBUF_L, COL_CBUF, // ECM=0 BMM=1 MCM=1
+    COL_D02X_EXT, COL_D02X_EXT, COL_CBUF, COL_CBUF, // ECM=1 BMM=0 MCM=0
+    COL_NONE, COL_NONE, COL_NONE, COL_NONE,     // invalid
+    COL_NONE, COL_NONE, COL_NONE, COL_NONE,     // invalid
+    COL_NONE, COL_NONE, COL_NONE, COL_NONE,     // invalid
+]
+
+// =============================================================================
+// Graphics pixel pipeline (vicii-draw-cycle.c:144-295)
+// =============================================================================
+
+@overflow(wrap)
+@inline
+priv fn draw_graphics(mut v: VicII, i: u64) {
+    if i.to_u8() == v.xscroll_pipe {
+        v.vbuf_reg = v.vbuf_pipe1_reg
+        v.cbuf_reg = v.cbuf_pipe1_reg
+        v.gbuf_reg = v.gbuf_pipe1_reg
+        v.gbuf_mc_flop = 1u8
+    }
+
+    if v.vmode16_pipe2 != 0u8 {
+        if (v.vmode11_pipe & 0x08u8) != 0u8 || (v.cbuf_reg & 0x08u8) != 0u8 {
+            if v.gbuf_mc_flop != 0u8 {
+                v.gbuf_pixel_reg = v.gbuf_reg >> 6u8
+            }
+        } else {
+            v.gbuf_pixel_reg = if (v.gbuf_reg & 0x80u8) != 0u8 { 3u8 } else { 0u8 }
+        }
+    } else {
+        if (v.vmode11_pipe & 0x08u8) != 0u8 || (v.cbuf_reg & 0x08u8) != 0u8 {
+            v.gbuf_pixel_reg = if (v.gbuf_reg & 0x80u8) != 0u8 { 2u8 } else { 0u8 }
+        } else {
+            v.gbuf_pixel_reg = if (v.gbuf_reg & 0x80u8) != 0u8 { 3u8 } else { 0u8 }
+        }
+    }
+    let px = v.gbuf_pixel_reg
+
+    v.gbuf_reg = v.gbuf_reg << 1u8
+    v.gbuf_mc_flop ^= 1u8
+
+    let vmode = v.vmode11_pipe | v.vmode16_pipe
+    let pixel_pri = px & 0x02u8
+    let raw_cc = COLORS[(vmode | px).to_u64()]
+    let cc: u8 = match raw_cc {
+        0x10u8 => 0u8
+        0x11u8 => v.vbuf_reg & 0x0Fu8
+        0x12u8 => v.vbuf_reg >> 4u8
+        0x13u8 => v.cbuf_reg
+        0x14u8 => v.cbuf_reg & 0x07u8
+        0x15u8 => COL_D021 + (v.vbuf_reg >> 6u8)
+        _ => raw_cc
+    }
+
+    v.render_buffer[i] = cc
+    v.pri_buffer[i] = pixel_pri
+}
+
+@overflow(wrap)
+@inline
+priv fn draw_graphics8(mut v: VicII, cycle_flags: u32) {
+    let vis_en = cycle_is_visible(cycle_flags)
+
+    draw_graphics(mut v, 0u64)
+    draw_graphics(mut v, 1u64)
+    draw_graphics(mut v, 2u64)
+    draw_graphics(mut v, 3u64)
+    // pixel 4
+    v.vmode16_pipe = (v.regs[0x16u64] & 0x10u8) >> 2u8
+    if v.color_latency {
+        v.vmode11_pipe |= (v.regs[0x11u64] & 0x60u8) >> 2u8
+    }
+    draw_graphics(mut v, 4u64)
+    draw_graphics(mut v, 5u64)
+    // pixel 6
+    if v.color_latency {
+        v.vmode11_pipe &= (v.regs[0x11u64] & 0x60u8) >> 2u8
+    }
+    draw_graphics(mut v, 6u64)
+    // pixel 7
+    if v.vmode16_pipe != 0u8 && v.vmode16_pipe2 == 0u8 {
+        v.gbuf_mc_flop = 0u8
+    }
+    v.vmode16_pipe2 = v.vmode16_pipe
+    draw_graphics(mut v, 7u64)
+
+    if !v.color_latency {
+        v.vmode11_pipe = (v.regs[0x11u64] & 0x60u8) >> 2u8
+    }
+
+    v.vbuf_pipe1_reg = v.vbuf_pipe0_reg
+    v.cbuf_pipe1_reg = v.cbuf_pipe0_reg
+    v.gbuf_pipe1_reg = v.gbuf_pipe0_reg
+
+    if vis_en && !v.vborder {
+        v.gbuf_pipe0_reg = v.gbuf
+        v.xscroll_pipe = v.regs[0x16u64] & 0x07u8
+    } else {
+        v.gbuf_pipe0_reg = 0u8
+    }
+
+    if vis_en && !v.vborder {
+        if !v.idle_state {
+            v.vbuf_pipe0_reg = v.vbuf[v.dmli]
+            v.cbuf_pipe0_reg = v.cbuf[v.dmli]
+            v.dmli += 1u64
+        } else {
+            v.vbuf_pipe0_reg = 0u8
+            v.cbuf_pipe0_reg = 0u8
+        }
+    } else {
+        v.dmli = 0u64
+    }
+}
+
+// =============================================================================
+// Sprite pixel pipeline & live collisions (vicii-draw-cycle.c:304-535)
+// =============================================================================
+
+@inline
+priv fn get_trigger_candidates(v: VicII, xpos: u16) -> u8 {
+    let bits: u8 = 0u8
+    let bucket = xpos & 0x1F8u16
+    for s in 0..8u64 {
+        if bucket == (v.sprite_x_pipe[s] & 0x1F8u16) {
+            bits |= 1u8 << s.to_u8()
+        }
+    }
+    bits
+}
+
+@inline
+priv fn trigger_sprites(mut v: VicII, xpos: u16, candidate_bits: u8) {
+    if candidate_bits == 0u8 || v.sprite_pending_bits == 0u8 {
+        return
+    }
+    for s in 0..8u64 {
+        let m: u8 = 1u8 << s.to_u8()
+        if (candidate_bits & m) != 0u8
+            && (v.sprite_pending_bits & m) != 0u8
+            && (v.sprite_active_bits & m) == 0u8
+            && (v.sprite_halt_bits & m) == 0u8
+            && xpos == v.sprite_x_pipe[s]
+        {
+            v.sbuf_expx_flops |= m
+            v.sbuf_mc_flops |= m
+            v.sprite_active_bits |= m
+        }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn draw_sprites(mut v: VicII, i: u64) {
+    if v.sprite_active_bits == 0u8 {
+        return
+    }
+
+    let active_sprite: i32 = -1i32
+    let collision_mask: u8 = 0u8
+    for rev in 0..8u64 {
+        let s: u64 = 7u64 - rev
+        let m: u8 = 1u8 << s.to_u8()
+        if (v.sprite_active_bits & m) == 0u8 {
+            continue
+        }
+        if v.sbuf_reg[s] != 0u32 || v.sbuf_pixel_reg[s] != 0u8 {
+            if (v.sprite_halt_bits & m) == 0u8 {
+                if (v.sbuf_expx_flops & m) != 0u8 {
+                    if (v.sprite_mc_bits & m) != 0u8 {
+                        if (v.sbuf_mc_flops & m) != 0u8 {
+                            v.sbuf_pixel_reg[s] = ((v.sbuf_reg[s] >> 22u32) & 0x03u32).to_u8()
+                        }
+                        v.sbuf_mc_flops ^= m
+                    } else {
+                        v.sbuf_pixel_reg[s] = (((v.sbuf_reg[s] >> 23u32) & 0x01u32) << 1u32).to_u8()
+                    }
+                    v.sbuf_reg[s] = v.sbuf_reg[s] << 1u32
+                }
+                if (v.sprite_expx_bits & m) != 0u8 {
+                    v.sbuf_expx_flops ^= m
+                } else {
+                    v.sbuf_expx_flops |= m
+                }
+            }
+            if v.sbuf_pixel_reg[s] != 0u8 {
+                active_sprite = s.to_i32()
+                collision_mask |= m
+            }
+        } else {
+            v.sprite_active_bits &= ~m
+        }
+    }
+
+    if collision_mask != 0u8 {
+        let pixel_pri = v.pri_buffer[i]
+        let asx = active_sprite.to_u64()
+        let spri = v.sprite_pri_bits & (1u8 << asx.to_u8())
+        if !(pixel_pri != 0u8 && spri != 0u8) {
+            let spx = v.sbuf_pixel_reg[asx]
+            if spx == 1u8 {
+                v.render_buffer[i] = COL_D025
+            } else if spx == 2u8 {
+                v.render_buffer[i] = COL_D027 + asx.to_u8()
+            } else if spx == 3u8 {
+                v.render_buffer[i] = COL_D026
+            }
+        }
+        if pixel_pri != 0u8 {
+            v.sprite_background_collisions |= collision_mask
+        }
+    }
+
+    if (collision_mask & (collision_mask - 1u8)) != 0u8 {
+        v.sprite_sprite_collisions |= collision_mask
+    }
+}
+
+@inline
+priv fn draw_sprites8(mut v: VicII, cycle_flags: u32) {
+    let xpos = cycle_get_xpos(cycle_flags)
+    let spr_en = cycle_is_check_spr_disp(cycle_flags)
+
+    let dma_cycle_0: u8 = if cycle_is_sprite_ptr_dma0(cycle_flags) {
+        1u8 << cycle_get_sprite_num(cycle_flags).to_u8()
+    } else {
+        0u8
+    }
+    let dma_cycle_2: u8 = if cycle_is_sprite_dma1_dma2(cycle_flags) {
+        1u8 << cycle_get_sprite_num(cycle_flags).to_u8()
+    } else {
+        0u8
+    }
+    let candidate_bits = get_trigger_candidates(v, xpos)
+
+    // pixel 0
+    trigger_sprites(mut v, xpos, candidate_bits)
+    draw_sprites(mut v, 0u64)
+    // pixel 1
+    trigger_sprites(mut v, xpos + 1u16, candidate_bits)
+    draw_sprites(mut v, 1u64)
+    // pixel 2
+    v.sprite_active_bits &= ~dma_cycle_2
+    trigger_sprites(mut v, xpos + 2u16, candidate_bits)
+    draw_sprites(mut v, 2u64)
+    // pixel 3
+    v.sprite_halt_bits |= dma_cycle_0
+    trigger_sprites(mut v, xpos + 3u16, candidate_bits)
+    draw_sprites(mut v, 3u64)
+    // pixel 4
+    if spr_en {
+        v.sprite_pending_bits = v.sprite_display_bits
+    }
+    if cycle_is_sprite_dma1_dma2(cycle_flags) {
+        let s = cycle_get_sprite_num(cycle_flags)
+        v.sbuf_reg[s] = v.sprite[s].data
+    }
+    trigger_sprites(mut v, xpos + 4u16, candidate_bits)
+    draw_sprites(mut v, 4u64)
+    // pixel 5
+    trigger_sprites(mut v, xpos + 5u16, candidate_bits)
+    draw_sprites(mut v, 5u64)
+    // pixel 6
+    if !v.color_latency {
+        let next_mc = v.regs[0x1Cu64]
+        let toggled = next_mc ^ v.sprite_mc_bits
+        v.sbuf_mc_flops ^= toggled & ~v.sbuf_expx_flops
+        v.sprite_mc_bits = next_mc
+    }
+    v.sprite_pri_bits = v.regs[0x1Bu64]
+    v.sprite_expx_bits = v.regs[0x1Du64]
+    trigger_sprites(mut v, xpos + 6u16, candidate_bits)
+    draw_sprites(mut v, 6u64)
+    // pixel 7
+    if v.color_latency {
+        let next_mc = v.regs[0x1Cu64]
+        let toggled = next_mc ^ v.sprite_mc_bits
+        v.sbuf_mc_flops &= ~toggled
+        v.sprite_mc_bits = next_mc
+    }
+    v.sprite_halt_bits &= ~dma_cycle_2
+    trigger_sprites(mut v, xpos + 7u16, candidate_bits)
+    draw_sprites(mut v, 7u64)
+
+    for s in 0..8u64 {
+        v.sprite_x_pipe[s] = v.sprite[s].x
+    }
+}
+
+// =============================================================================
+// Border & colour resolution pipeline (vicii-draw-cycle.c:541-695)
+// =============================================================================
+
+@inline
+priv fn draw_border8(mut v: VicII) {
+    let csel = (v.regs[0x16u64] & 0x08u8) != 0u8
+    if !(v.border_state != 0u8 || v.main_border) {
+        return
+    }
+    if v.border_state != 0u8 && v.main_border {
+        for k in 0..8u64 { v.render_buffer[k] = COL_D020 }
+        return
+    }
+
+    if csel {
+        if v.border_state != 0u8 {
+            for k in 0..8u64 { v.render_buffer[k] = COL_D020 }
+        }
+        v.border_state = if v.main_border { 1u8 } else { 0u8 }
+    } else {
+        if v.border_state != 0u8 {
+            for k in 0..7u64 { v.render_buffer[k] = COL_D020 }
+        }
+        v.border_state = if v.main_border { 1u8 } else { 0u8 }
+        if v.border_state != 0u8 {
+            v.render_buffer[7u64] = COL_D020
+        }
+    }
+}
+
+@inline
+priv fn draw_colors_6569(mut v: VicII, base: u64, i: u64) {
+    let lookup_index = (i + 1u64) & 7u64
+    let token = v.pixel_buffer[lookup_index].to_u64()
+    v.pixel_buffer[lookup_index] = v.cregs[token]
+    let pos = base + i
+    if pos < FB_LEN {
+        v.dbuf[pos] = v.pixel_buffer[i]
+    }
+    v.pixel_buffer[i] = v.render_buffer[i]
+}
+
+@inline
+priv fn draw_colors_8565(mut v: VicII, base: u64, i: u64) {
+    if i == 0u64 && v.pixel_buffer[0u64] == v.draw_last_color_reg {
+        v.pixel_buffer[0u64] = 0x0Fu8
+    } else {
+        let token = v.pixel_buffer[i].to_u64()
+        v.pixel_buffer[i] = v.cregs[token]
+    }
+    let pos = base + i
+    if pos < FB_LEN {
+        v.dbuf[pos] = v.pixel_buffer[i]
+    }
+    v.pixel_buffer[i] = v.render_buffer[i]
+}
+
+@inline
+priv fn draw_colors8(mut v: VicII) {
+    let offs = v.dbuf_offset
+    if offs > (FB_W - 8u64) {
+        return
+    }
+    let base = v.dbuf_line * FB_W + offs
+
+    if v.draw_last_color_reg != 0xFFu8 {
+        v.cregs[v.draw_last_color_reg.to_u64()] = v.draw_last_color_value
+    }
+
+    if v.color_latency {
+        for i in 0..8u64 { draw_colors_6569(mut v, base, i) }
+    } else {
+        for i in 0..8u64 { draw_colors_8565(mut v, base, i) }
+    }
+    v.dbuf_offset += 8u64
+
+    v.draw_last_color_reg = v.last_color_reg
+    v.draw_last_color_value = v.last_color_value
+    v.last_color_reg = 0xFFu8
+}
+
+/// Per-cycle draw entry (`vicii_draw_cycle`, vicii-draw-cycle.c:672).
+priv fn vicii_draw_cycle(mut v: VicII) {
+    if v.raster_cycle == 1u16 {
+        v.dbuf_offset = 0u64
+        v.dbuf_line = v.raster_line.to_u64()
+    }
+
+    let cycle_flags = v.cycle_flags_pipe
+    draw_graphics8(mut v, cycle_flags)
+    draw_sprites8(mut v, cycle_flags)
+    draw_border8(mut v)
+    draw_colors8(mut v)
+
+    v.cycle_flags_pipe = v.cycle_flags
+}

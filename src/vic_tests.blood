@@ -1,0 +1,207 @@
+namespace u64x.vic
+
+priv fn run_vic_cycles(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], cycles: u64) {
+    for _ in 0..cycles {
+        let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    }
+}
+
+test "vic pal timing wraps cleanly at 63 cycles per line and 312 lines per frame" {
+    let v = VicII.new()
+    let ram = Vec.filled<u8>(65536u64, 0u8)
+    let char_rom = Vec.filled<u8>(4096u64, 0u8)
+    let color_ram = Vec.filled<u8>(1024u64, 0u8)
+
+    assert v.frame == 0u64
+
+    // On real VIC-II (VICE viciisc), line 311 persists through cycle 0 of the
+    // new frame and rolls over to line 0 on cycle 1.
+    run_vic_cycles(mut v, ram, char_rom, color_ram, 19656u64)
+    assert v.frame == 0u64
+    assert v.raster_line == 311u16
+    assert v.raster_cycle == 0u16
+
+    // 1 tick later (cycle 1): frame publishes and raster resets to (0, 1)
+    let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    assert v.frame == 1u64
+    assert v.raster_line == 0u16
+    assert v.raster_cycle == 1u16
+
+    // Steady-state frame period is exactly 63 * 312 = 19,656 cycles
+    run_vic_cycles(mut v, ram, char_rom, color_ram, 19656u64)
+    assert v.frame == 2u64
+    assert v.raster_line == 0u16
+    assert v.raster_cycle == 1u16
+}
+
+test "vic badline detection and BA cycle stealing occur on DEN+YSCROLL match lines" {
+    let v = VicII.new()
+    let ram = Vec.filled<u8>(65536u64, 0u8)
+    let char_rom = Vec.filled<u8>(4096u64, 0u8)
+    let color_ram = Vec.filled<u8>(1024u64, 0u8)
+
+    // Standard screen: DEN=1 ($10), RSEL=1 ($08), YSCROLL=3 -> $1B
+    v.write_reg(R_CTRL1.to_u8(), 0x1Bu8)
+
+    let badline_steals: u64 = 0u64
+    let non_badline_steals: u64 = 0u64
+    let badline_count: u64 = 0u64
+
+    // Advance one full frame counting BA steals on line $33 (badline) vs line $34 (non-badline)
+    for _ in 0..19656u64 {
+        let ba = v.tick(ram, char_rom, color_ram, 0u16)
+        if v.raster_line == 0x33u16 && v.raster_cycle == 15u16 && v.bad_line {
+            badline_count += 1u64
+        }
+        if ba {
+            if v.raster_line == 0x33u16 {
+                badline_steals += 1u64
+            } else if v.raster_line == 0x34u16 {
+                non_badline_steals += 1u64
+            }
+        }
+    }
+
+    assert badline_count == 1u64
+    // On a badline without sprites, BA stays low for 43 cycles (cycles 12..54)
+    assert badline_steals == 43u64
+    assert non_badline_steals == 0u64
+
+    // Verify steal_cycles drains BA low cleanly when triggered on a badline
+    while !(v.raster_line == 0x3Bu16 && v.ba_low_flag) {
+        let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    }
+    let stolen = v.steal_cycles(ram, char_rom, color_ram, 0u16)
+    assert stolen >= 40u64 && stolen <= 44u64
+    assert !v.ba_low_flag
+}
+
+test "vic 9-bit raster IRQ fires on line above 255 and acknowledges via $D019" {
+    let v = VicII.new()
+    let ram = Vec.filled<u8>(65536u64, 0u8)
+    let char_rom = Vec.filled<u8>(4096u64, 0u8)
+    let color_ram = Vec.filled<u8>(1024u64, 0u8)
+
+    // Arm raster compare at line $110 (272): $D011 bit 7 = 1, $D012 = $10
+    v.write_reg(R_CTRL1.to_u8(), 0x9Bu8)
+    v.write_reg(R_RASTER.to_u8(), 0x10u8)
+    v.write_reg(R_IRQ_MASK.to_u8(), IRQ_RASTER)
+    v.write_reg(R_IRQ_STATUS.to_u8(), 0x0Fu8) // clear any stale latches
+    assert !v.irq_line
+
+    let hit_line: u16 = 0u16
+    for _ in 0..19656u64 {
+        let _ = v.tick(ram, char_rom, color_ram, 0u16)
+        if v.irq_line {
+            hit_line = v.raster_line
+            break
+        }
+    }
+
+    assert hit_line == 0x110u16
+    assert (v.read_reg(R_IRQ_STATUS.to_u8()) & (IRQ_SUMMARY | IRQ_RASTER)) == (IRQ_SUMMARY | IRQ_RASTER)
+    // Read back current raster line via $D011 bit 7 + $D012
+    assert (v.read_reg(R_CTRL1.to_u8()) & 0x80u8) == 0x80u8
+    assert v.read_reg(R_RASTER.to_u8()) == 0x10u8
+
+    // Acknowledge raster IRQ by writing 1 to bit 0 of $D019
+    v.write_reg(R_IRQ_STATUS.to_u8(), IRQ_RASTER)
+    assert !v.irq_line
+    assert (v.read_reg(R_IRQ_STATUS.to_u8()) & IRQ_RASTER) == 0u8
+}
+
+test "vic mid-frame border color split renders cleanly into 384x272 RGBA crop" {
+    let v = VicII.new()
+    let ram = Vec.filled<u8>(65536u64, 0u8)
+    let char_rom = Vec.filled<u8>(4096u64, 0u8)
+    let color_ram = Vec.filled<u8>(1024u64, 0u8)
+
+    // DEN=0 (all border) so border color fills the full visible 384x272 canvas
+    v.write_reg(R_CTRL1.to_u8(), 0x0Bu8)
+    v.write_reg(0x20u8, 0x0Eu8) // top half: light blue (14)
+
+    // Run until frame 1 completes, switching border to red (2) at raster line 150
+    let start_frame = v.frame
+    let switched = false
+    while v.frame == start_frame {
+        if !switched && v.raster_line == 150u16 && v.raster_cycle == 0u16 {
+            v.write_reg(0x20u8, 0x02u8)
+            switched = true
+        }
+        let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    }
+
+    let rgba = Vec.filled<u8>(PAL_RGBA_LEN, 0u8)
+    v.render_rgba(mut rgba)
+
+    // Crop row 20 (raster line 36 < 150) must be Colodore light blue (#6864FF)
+    let top_off = (20u64 * PAL_CROP_W + 10u64) * 4u64
+    assert rgba[top_off] == 0x68u8
+    assert rgba[top_off + 1u64] == 0x64u8
+    assert rgba[top_off + 2u64] == 0xFFu8
+    assert rgba[top_off + 3u64] == 0xFFu8
+
+    // Crop row 200 (raster line 216 > 150) must be Colodore red (#96282E)
+    let bot_off = (200u64 * PAL_CROP_W + 10u64) * 4u64
+    assert rgba[bot_off] == 0x96u8
+    assert rgba[bot_off + 1u64] == 0x28u8
+    assert rgba[bot_off + 2u64] == 0x2Eu8
+    assert rgba[bot_off + 3u64] == 0xFFu8
+}
+
+test "vic sprite-sprite and sprite-background collisions latch, fire IRQ, and clear on read" {
+    let v = VicII.new()
+    let ram = Vec.filled<u8>(65536u64, 0u8)
+    let char_rom = Vec.filled<u8>(4096u64, 0u8)
+    let color_ram = Vec.filled<u8>(1024u64, 0u8)
+
+    // Standard text mode at $0400, chargen at $1000 ($D018 = $14)
+    v.write_reg(R_CTRL1.to_u8(), 0x1Bu8)
+    v.write_reg(R_CTRL2.to_u8(), 0x08u8)
+    v.write_reg(R_MEM_PTR.to_u8(), 0x14u8)
+    v.write_reg(0x21u8, 0x06u8)
+
+    // Fill screen char 0 with solid foreground glyph (0xFF in chargen)
+    for row in 0..8u64 {
+        char_rom[row] = 0xFFu8
+    }
+    for i in 0..1000u64 {
+        ram[0x0400u64 + i] = 0x00u8
+        color_ram[i] = 0x01u8
+    }
+
+    // Sprite 0 and Sprite 1 point to block $80 ($2000), filled with solid $FF
+    ram[0x07F8u64] = 0x80u8
+    ram[0x07F9u64] = 0x80u8
+    for i in 0..63u64 {
+        ram[0x2000u64 + i] = 0xFFu8
+    }
+
+    // Place Sprite 0 and Sprite 1 overlapping at X=100, Y=100
+    v.write_reg(0x00u8, 100u8)
+    v.write_reg(0x01u8, 100u8)
+    v.write_reg(0x02u8, 108u8)
+    v.write_reg(0x03u8, 100u8)
+    v.write_reg(R_SP_ENABLE.to_u8(), 0x03u8)
+    v.write_reg(R_IRQ_MASK.to_u8(), IRQ_SSCOLL | IRQ_SBCOLL)
+    v.write_reg(R_IRQ_STATUS.to_u8(), 0x0Fu8)
+
+    // Run one full frame so sprites draw over foreground background and each other
+    run_vic_cycles(mut v, ram, char_rom, color_ram, 19656u64)
+
+    // Both sprite-sprite ($D01E) and sprite-background ($D01F) must report bits 0 & 1
+    let ss = v.read_reg_mut(0x1Eu8)
+    assert (ss & 0x03u8) == 0x03u8
+    // Clear takes effect on the next tick (VICE vicii-cycle.c)
+    let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    assert v.read_reg(0x1Eu8) == 0u8
+
+    let sb = v.read_reg_mut(0x1Fu8)
+    assert (sb & 0x03u8) == 0x03u8
+    let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    assert v.read_reg(0x1Fu8) == 0u8
+
+    // Both collision IRQs must have latched in $D019 and asserted irq_line
+    assert v.irq_line
+    assert (v.read_reg(R_IRQ_STATUS.to_u8()) & (IRQ_SSCOLL | IRQ_SBCOLL)) == (IRQ_SSCOLL | IRQ_SBCOLL)
+}

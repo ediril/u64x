@@ -1,4 +1,6 @@
-// Commodore 64 PLA memory map and $0000/$0001 CPU I/O port bus.
+// Commodore 64 PLA memory map, $0000/$0001 CPU I/O port, and wired I/O bus
+// (VIC-II at $D000-$D3FF, SID shadow at $D400-$D7FF, Color RAM at $D800-$DBFF,
+// CIA 1 at $DC00-$DCFF, CIA 2 at $DD00-$DDFF, open bus at $DE00-$DFFF).
 //
 // Ported from TRX64 crates/trx64-core/src/full.rs (GPL-3.0-or-later),
 // matching VICE c64meminit.c PLA banking equations (GPL-2.0-or-later).
@@ -9,7 +11,7 @@ pub const RAM_SIZE: u64 = 65536u64
 pub const BASIC_ROM_SIZE: u64 = 8192u64
 pub const KERNAL_ROM_SIZE: u64 = 8192u64
 pub const CHARGEN_ROM_SIZE: u64 = 4096u64
-pub const IO_WINDOW_SIZE: u64 = 4096u64
+pub const COLOR_RAM_SIZE: u64 = 1024u64
 pub const PLA_CONFIG_COUNT: u64 = 32u64
 
 /// $8000-$9FFF mapping.
@@ -124,18 +126,19 @@ pub struct RomSizeError {
     pub actual: u64,
 }
 
-/// Stock C64 memory bus with 64 KB RAM, BASIC/KERNAL/CHARGEN ROM slots,
-/// $D000-$DFFF I/O window backing store, and $0000/$0001 CPU port PLA banking.
-///
-/// In Milestone 1 (before VIC-II, CIAs, and SID are attached), the $D000-$DFFF
-/// I/O window reads and writes its 4 KB backing array deterministically, and
-/// `vic_cycle`/`process_alarms`/`check_ba` are clean no-ops ready for Milestone 2.
+/// Assembled stock C64 memory and I/O bus owning 64 KB RAM, BASIC/KERNAL/CHARGEN
+/// ROM slots, 1 KB Color RAM, VIC-II (`viciisc`), dual 6526 CIAs, and a 32-byte
+/// SID register shadow (replaced by full SID audio in Milestone 3).
 pub struct C64Bus {
     pub ram: Vec<u8>,
     pub basic_rom: Vec<u8>,
     pub kernal_rom: Vec<u8>,
     pub char_rom: Vec<u8>,
-    pub io: Vec<u8>,
+    pub color_ram: Vec<u8>,
+    pub sid_regs: [u8; 32],
+    pub vic: u64x.vic.VicII,
+    pub cia1: u64x.cia.CiaCore,
+    pub cia2: u64x.cia.CiaCore,
     pub port_dir: u8,
     pub port_data: u8,
     pub exrom: bool,
@@ -145,18 +148,28 @@ pub struct C64Bus {
     pub clk: u64,
 }
 
-/// Construct a stock no-cart C64 bus (`EXROM=1, GAME=1`, CPU port reset to input
-/// mode so motherboard pull-ups map BASIC + I/O + KERNAL at power-on).
+/// Construct a PAL stock no-cart C64 bus with reset VIC-II and dual 6526 CIAs.
 pub fn C64Bus.new() -> C64Bus {
     let table = build_memconfig_table()
-    // Power-on: port_dir=0, port_data=0 -> (!0 | 0) & 7 = 7, EXROM=1, GAME=1 -> idx 0x1F.
     let initial_cfg = table[0x1Fu64]
+    let cia1 = u64x.cia.CiaCore.new(u64x.cia.CIA_MODEL_6526, u64x.vic.PAL_CLOCK_HZ, u64x.vic.PAL_POWER_HZ)
+    let cia2 = u64x.cia.CiaCore.new(u64x.cia.CIA_MODEL_6526, u64x.vic.PAL_CLOCK_HZ, u64x.vic.PAL_POWER_HZ)
+    let p1 = u64x.cia.Cia1Ports {}
+    let p2 = u64x.cia.Cia2Ports.idle()
+    u64x.cia.reset(mut cia1, mut p1)
+    u64x.cia.reset(mut cia2, mut p2)
+    cia1.irq_events.clear()
+    cia2.irq_events.clear()
     C64Bus {
         ram: Vec.filled<u8>(RAM_SIZE, 0u8),
         basic_rom: Vec.filled<u8>(BASIC_ROM_SIZE, 0u8),
         kernal_rom: Vec.filled<u8>(KERNAL_ROM_SIZE, 0u8),
         char_rom: Vec.filled<u8>(CHARGEN_ROM_SIZE, 0u8),
-        io: Vec.filled<u8>(IO_WINDOW_SIZE, 0u8),
+        color_ram: Vec.filled<u8>(COLOR_RAM_SIZE, 0u8),
+        sid_regs: [0u8; 32],
+        vic: u64x.vic.VicII.new(),
+        cia1,
+        cia2,
         port_dir: 0u8,
         port_data: 0u8,
         exrom: true,
@@ -175,6 +188,13 @@ pub fn C64Bus.pla_config_changed(mut b: C64Bus) {
     let game_bit: u64 = if b.game { 0x10u64 } else { 0u64 }
     let idx = (port | exrom_bit | game_bit) & 0x1Fu64
     b.config = b.memconfig_table[idx]
+}
+
+/// Active 16 KB VIC-II bank base (`0x0000` / `0x4000` / `0x8000` / `0xC000`) from CIA2 PA0-1.
+@inline
+pub fn C64Bus.vic_bank_base(b: C64Bus) -> u16 {
+    let bank: u16 = ((~b.cia2.pa_out()) & 0x03u8).to_u16()
+    bank * 0x4000u16
 }
 
 /// Compute the byte read from `$0001` (VICE / TRX64 stock no-datasette pull-ups).
@@ -234,17 +254,91 @@ pub fn C64Bus.reset_port(mut b: C64Bus) {
     b.pla_config_changed()
 }
 
-/// Read one byte through the live C64 PLA memory map.
+/// Reset CPU port, VIC-II, both CIAs, and SID register shadow.
+pub fn C64Bus.reset_chips(mut b: C64Bus) {
+    b.reset_port()
+    b.clk = 0u64
+    b.vic.reset()
+    b.cia1.clk = 0u64
+    b.cia2.clk = 0u64
+    let p1 = u64x.cia.Cia1Ports {}
+    let p2 = u64x.cia.Cia2Ports.idle()
+    u64x.cia.reset(mut b.cia1, mut p1)
+    u64x.cia.reset(mut b.cia2, mut p2)
+    b.cia1.irq_events.clear()
+    b.cia2.irq_events.clear()
+    for i in 0..32u64 {
+        b.sid_regs[i] = 0u8
+    }
+}
+
+/// Dispatch any due CIA 1 / CIA 2 alarms at or before `clk`.
+@inline
+pub fn C64Bus.process_cia_alarms(mut b: C64Bus, clk: u64) {
+    if clk >= b.cia1.next_alarm_clk() {
+        let p1 = u64x.cia.Cia1Ports {}
+        u64x.cia.process_alarms(mut b.cia1, mut p1, clk)
+    }
+    if clk >= b.cia2.next_alarm_clk() {
+        let p2 = u64x.cia.Cia2Ports.idle()
+        u64x.cia.process_alarms(mut b.cia2, mut p2, clk)
+    }
+}
+
 @overflow(wrap)
 @inline
-pub fn C64Bus.read(b: C64Bus, addr: u16) -> u8 {
+priv fn C64Bus.io_read(mut b: C64Bus, addr: u16) -> u8 {
+    if addr < 0xD400u16 {
+        b.vic.read_reg_mut((addr & 0x3Fu16).to_u8())
+    } else if addr < 0xD800u16 {
+        b.sid_regs[(addr & 0x1Fu16).to_u64()]
+    } else if addr < 0xDC00u16 {
+        (b.color_ram[(addr - 0xD800u16).to_u64()] & 0x0Fu8) | 0xF0u8
+    } else if addr < 0xDD00u16 {
+        b.cia1.clk = b.clk
+        let p1 = u64x.cia.Cia1Ports {}
+        u64x.cia.read(mut b.cia1, mut p1, addr)
+    } else if addr < 0xDE00u16 {
+        b.cia2.clk = b.clk
+        let p2 = u64x.cia.Cia2Ports.idle()
+        u64x.cia.read(mut b.cia2, mut p2, addr)
+    } else {
+        // $DE00-$DFFF empty expansion port: VIC-II last Phi1 bus value (open bus)
+        b.vic.last_read_phi1
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn C64Bus.io_write(mut b: C64Bus, addr: u16, value: u8) {
+    if addr < 0xD400u16 {
+        b.vic.write_reg((addr & 0x3Fu16).to_u8(), value)
+    } else if addr < 0xD800u16 {
+        b.sid_regs[(addr & 0x1Fu16).to_u64()] = value
+    } else if addr < 0xDC00u16 {
+        b.color_ram[(addr - 0xD800u16).to_u64()] = value & 0x0Fu8
+    } else if addr < 0xDD00u16 {
+        b.cia1.clk = b.clk
+        let p1 = u64x.cia.Cia1Ports {}
+        u64x.cia.store(mut b.cia1, mut p1, addr, value)
+    } else if addr < 0xDE00u16 {
+        b.cia2.clk = b.clk
+        let p2 = u64x.cia.Cia2Ports.idle()
+        u64x.cia.store(mut b.cia2, mut p2, addr, value)
+    }
+}
+
+/// Read one byte through the live C64 PLA memory and I/O map.
+@overflow(wrap)
+@inline
+pub fn C64Bus.read(mut b: C64Bus, addr: u16) -> u8 {
     if addr == 0x0000u16 {
         b.port_dir
     } else if addr == 0x0001u16 {
         b.cpu_port_data_read()
     } else if addr < 0xA000u16 {
         if b.config.ultimax && addr >= 0x1000u16 {
-            0xFFu8
+            b.vic.last_read_phi1
         } else {
             b.ram[addr.to_u64()]
         }
@@ -252,19 +346,19 @@ pub fn C64Bus.read(b: C64Bus, addr: u16) -> u8 {
         if b.config.basic {
             b.basic_rom[(addr - 0xA000u16).to_u64()]
         } else if b.config.ultimax {
-            0xFFu8
+            b.vic.last_read_phi1
         } else {
             b.ram[addr.to_u64()]
         }
     } else if addr < 0xD000u16 {
         if b.config.ultimax {
-            0xFFu8
+            b.vic.last_read_phi1
         } else {
             b.ram[addr.to_u64()]
         }
     } else if addr < 0xE000u16 {
         if b.config.io {
-            b.io[(addr - 0xD000u16).to_u64()]
+            b.io_read(addr)
         } else if b.config.char_rom {
             b.char_rom[(addr - 0xD000u16).to_u64()]
         } else {
@@ -274,14 +368,14 @@ pub fn C64Bus.read(b: C64Bus, addr: u16) -> u8 {
         if b.config.kernal {
             b.kernal_rom[(addr - 0xE000u16).to_u64()]
         } else if b.config.ultimax {
-            0xFFu8
+            b.vic.last_read_phi1
         } else {
             b.ram[addr.to_u64()]
         }
     }
 }
 
-/// Write one byte through the live C64 PLA memory map.
+/// Write one byte through the live C64 PLA memory and I/O map.
 /// Writes to ROM regions always land in the underlying RAM.
 @overflow(wrap)
 @inline
@@ -296,7 +390,7 @@ pub fn C64Bus.write(mut b: C64Bus, addr: u16, value: u8) {
         b.pla_config_changed()
     } else if addr >= 0xD000u16 && addr < 0xE000u16 {
         if b.config.io {
-            b.io[(addr - 0xD000u16).to_u64()] = value
+            b.io_write(addr, value)
         } else {
             b.ram[addr.to_u64()] = value
         }
@@ -329,20 +423,43 @@ impl CpuBus for C64Bus {
         b.write(addr, value)
     }
 
-    fn check_ba(mut _b: Self, mut _last_opcode_info: u32, _check_ba_low: bool) -> u64 {
-        0u64
+    fn check_ba(mut b: Self, mut _last_opcode_info: u32, _check_ba_low: bool) -> u64 {
+        let vbank = b.vic_bank_base()
+        let stolen = b.vic.steal_cycles(b.ram, b.char_rom, b.color_ram, vbank)
+        if stolen != 0u64 {
+            b.clk += stolen
+            b.cia1.clk = b.clk
+            b.cia2.clk = b.clk
+            b.process_cia_alarms(b.clk)
+        }
+        stolen
     }
 
     fn vic_cycle(mut b: Self, clk: u64) -> () {
+        let vbank = b.vic_bank_base()
+        let _ = b.vic.tick(b.ram, b.char_rom, b.color_ram, vbank)
         b.clk = clk
+        b.cia1.clk = clk
+        b.cia2.clk = clk
     }
 
-    fn process_alarms(mut _b: Self, _clk: u64) -> () {}
+    fn process_alarms(mut b: Self, clk: u64) -> () {
+        b.process_cia_alarms(clk)
+    }
 
-    fn drain_cia_int(mut _b: Self, mut _int: u64x.cpu.IntStatus) -> () {}
+    fn drain_cia_int(mut b: Self, mut int: u64x.cpu.IntStatus) -> () {
+        for ev in b.cia1.irq_events {
+            int.set_irq(u64x.cpu.INT_SRC_CIA1, ev.asserted, ev.clk)
+        }
+        b.cia1.irq_events.clear()
+        for ev in b.cia2.irq_events {
+            int.set_nmi(u64x.cpu.INT_SRC_CIA2, ev.asserted, ev.clk)
+        }
+        b.cia2.irq_events.clear()
+    }
 
-    fn vic_irq_line(_b: Self) -> bool {
-        false
+    fn vic_irq_line(b: Self) -> bool {
+        b.vic.irq_line
     }
 
     fn restore_nmi_press(_b: Self, _clk: u64) -> bool {
@@ -350,7 +467,7 @@ impl CpuBus for C64Bus {
     }
 
     fn cpu_reset(mut b: Self) -> () {
-        b.reset_port()
+        b.reset_chips()
     }
 
     fn on_interrupt(mut _b: Self, _vector: u16, _clk: u64) -> () {}

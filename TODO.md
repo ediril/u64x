@@ -2,13 +2,9 @@
 
 Ordered work queue and milestone roadmap. The first unchecked item is next.
 
-**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, and Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus (see `CHANGELOG.md`).
+**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, and Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`) booting unmodified C64 ROMs to `READY.` (see `CHANGELOG.md`).
 
 ## Active Milestones
-
-- [ ] **Milestone 2 — Dual 6526 CIAs & single-cycle VIC-II (`viciisc`) → bootable C64 BASIC**
-  - Port `TRX64`'s `ciacore.rs` / `c64cia.rs` and `vic.rs` / `vic_draw.rs` / `render.rs` to boot unmodified local C64 ROMs to the `READY.` BASIC prompt with cycle-accurate bad lines, sprites, scrolling, and raster IRQs.
-  - **Checks:** Deterministic headless boot test reaching `READY.` in screen memory; frame-by-frame / line-by-line parity checks against `TRX64` and VICE `x64sc` on raster/sprite test programs.
 
 - [ ] **Milestone 3 — SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS frontend**
   - Port SID audio (`sid.rs` / evaluate reSID integration), keyboard matrix, joystick ports, and PRG loading.

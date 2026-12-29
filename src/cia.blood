@@ -1,0 +1,1633 @@
+// Cycle-exact MOS 6526 / 6526A CIA core and C64 CIA 1 / CIA 2 port adapters.
+//
+// Ported from TRX64 crates/trx64-core/src/ciacore.rs and c64cia.rs (GPL-3.0-or-later),
+// themselves 1:1 ports of VICE core/ciacore.c, core/ciatimer.h, c64/c64cia1.c,
+// and c64/c64cia2.c (GPL-2.0-or-later).
+
+namespace u64x.cia
+
+// Register offsets (cia.h)
+pub const CIA_PRA: u64 = 0u64
+pub const CIA_PRB: u64 = 1u64
+pub const CIA_DDRA: u64 = 2u64
+pub const CIA_DDRB: u64 = 3u64
+pub const CIA_TAL: u64 = 4u64
+pub const CIA_TAH: u64 = 5u64
+pub const CIA_TBL: u64 = 6u64
+pub const CIA_TBH: u64 = 7u64
+pub const CIA_TOD_TEN: u64 = 8u64
+pub const CIA_TOD_SEC: u64 = 9u64
+pub const CIA_TOD_MIN: u64 = 10u64
+pub const CIA_TOD_HR: u64 = 11u64
+pub const CIA_SDR: u64 = 12u64
+pub const CIA_ICR: u64 = 13u64
+pub const CIA_CRA: u64 = 14u64
+pub const CIA_CRB: u64 = 15u64
+
+// Control register bits
+pub const CIA_CR_START: u8 = 0x01u8
+pub const CIA_CR_PBON: u8 = 0x02u8
+pub const CIA_CR_OUTMODE_TOGGLE: u8 = 0x04u8
+pub const CIA_CR_RUNMODE: u8 = 0x08u8
+pub const CIA_CR_RUNMODE_ONE_SHOT: u8 = 0x08u8
+const CIA_CR_RUNMODE_CONTINUOUS: u8 = 0x00u8
+pub const CIA_CR_FORCE_LOAD: u8 = 0x10u8
+const CIA_CRA_INMODE: u8 = 0x20u8
+const CIA_CRA_INMODE_PHI2: u8 = 0x00u8
+pub const CIA_CRA_SPMODE: u8 = 0x40u8
+pub const CIA_CRA_SPMODE_OUT: u8 = 0x40u8
+const CIA_CRA_SPMODE_IN: u8 = 0x00u8
+pub const CIA_CRA_TODIN_50HZ: u8 = 0x80u8
+const CIA_CRB_INMODE: u8 = 0x60u8
+const CIA_CRB_INMODE_PHI2: u8 = 0x00u8
+const CIA_CRB_INMODE_TA: u8 = 0x40u8
+pub const CIA_CRB_ALARM: u8 = 0x80u8
+const CIA_CRB_ALARM_ALARM: u8 = 0x80u8
+const CIA_CRB_ALARM_TOD: u8 = 0x00u8
+
+// Interrupt mask/flag bits
+pub const CIA_IM_SET: u32 = 0x80u32
+pub const CIA_IM_TA: u32 = 1u32
+pub const CIA_IM_TB: u32 = 2u32
+pub const CIA_IM_TOD: u32 = 4u32
+pub const CIA_IM_SDR: u32 = 8u32
+pub const CIA_IM_FLG: u32 = 16u32
+const CIA_IM_TBB: u32 = 0x100u32
+
+// CIA models (cia.h)
+pub const CIA_MODEL_6526: u32 = 0u32
+pub const CIA_MODEL_6526A: u32 = 1u32
+
+// sdr_delay bits (ciacore.c:59-99)
+const CIA_SDR_TOGGLE_CNT2: u32 = 0x0001u32
+const CIA_SDR_TOGGLE_CNT1: u32 = 0x0002u32
+const CIA_SDR_TOGGLE_CNT0: u32 = 0x0004u32
+const CIA_SDR_TOGGLE_CNT_1: u32 = 0x0008u32
+const CIA_SDR_NOGGLE_CNT2: u32 = 0x0010u32
+const CIA_SDR_NOGGLE_CNT1: u32 = 0x0020u32
+const CIA_SDR_NOGGLE_CNT0: u32 = 0x0040u32
+const CIA_SDR_NOGGLE_CNT_1: u32 = 0x0080u32
+const CIA_SDR_SET_SDR_IRQ3: u32 = 0x0100u32
+const CIA_SDR_SET_SDR_IRQ2: u32 = 0x0200u32
+const CIA_SDR_SET_SDR_IRQ1: u32 = 0x0400u32
+const CIA_SDR_SET_SDR_IRQ0: u32 = 0x0800u32
+const CIA_SDR_CNT0: u32 = 0x1000u32
+const CIA_SDR_CNT1: u32 = 0x2000u32
+const CIA_SDR_CNT2: u32 = 0x4000u32
+const CIA_SDR_CNT3: u32 = 0x8000u32
+const CIA_SDR_SET3: u32 = 0x0001_0000u32
+const CIA_SDR_SET2: u32 = 0x0002_0000u32
+const CIA_SDR_SET1: u32 = 0x0004_0000u32
+const CIA_SDR_SET0: u32 = 0x0008_0000u32
+const CIA_SDR_LEFTMOST: u32 = 0x0010_0000u32
+
+const CIA_SDR_CLEAR: u32 = CIA_SDR_NOGGLE_CNT2 | CIA_SDR_SET_SDR_IRQ3 | CIA_SDR_CNT0 | CIA_SDR_SET3 | CIA_SDR_LEFTMOST
+const CIA_SDR_ACTIVE: u32 = CIA_SDR_TOGGLE_CNT2
+    | CIA_SDR_TOGGLE_CNT1
+    | CIA_SDR_TOGGLE_CNT0
+    | CIA_SDR_TOGGLE_CNT_1
+    | CIA_SDR_NOGGLE_CNT2
+    | CIA_SDR_NOGGLE_CNT1
+    | CIA_SDR_NOGGLE_CNT0
+    | CIA_SDR_NOGGLE_CNT_1
+    | CIA_SDR_SET_SDR_IRQ3
+    | CIA_SDR_SET_SDR_IRQ2
+    | CIA_SDR_SET_SDR_IRQ1
+    | CIA_SDR_SET_SDR_IRQ0
+    | CIA_SDR_SET3
+    | CIA_SDR_SET2
+    | CIA_SDR_SET1
+    | CIA_SDR_SET0
+const ALL_SDR_CNT: u32 = CIA_SDR_CNT0 | CIA_SDR_CNT1 | CIA_SDR_CNT2 | CIA_SDR_CNT3
+const ALL_SDR_TOGGLE_CNT: u32 = CIA_SDR_TOGGLE_CNT2 | CIA_SDR_TOGGLE_CNT1 | CIA_SDR_TOGGLE_CNT0 | CIA_SDR_TOGGLE_CNT_1
+const ALL_SDR_NOGGLE_CNT: u32 = CIA_SDR_NOGGLE_CNT2 | CIA_SDR_NOGGLE_CNT1 | CIA_SDR_NOGGLE_CNT0 | CIA_SDR_NOGGLE_CNT_1
+
+// ifr_delay bits (ciacore.c:101-153)
+const CIA_IRQ_ACK1: u32 = 0x0001u32
+const CIA_IRQ_ACK0: u32 = 0x0002u32
+const CIA_IRQ_ACK_1: u32 = 0x0004u32
+const CIA_IRQ_ACK_2: u32 = 0x0008u32
+const CIA_IRQ_D7SET1: u32 = 0x0010u32
+const CIA_IRQ_D7SET0: u32 = 0x0020u32
+const CIA_IRQ_D7SET_1: u32 = 0x0040u32
+const CIA_IRQ_RAISE1: u32 = 0x0100u32
+const CIA_IRQ_RAISE0: u32 = 0x0200u32
+const CIA_IRQ_RAISE_1: u32 = 0x0400u32
+const CIA_IRQ_READ0: u32 = 0x1000u32
+const CIA_IRQ_READ1: u32 = 0x2000u32
+const CIA_IRQ_READ2: u32 = 0x4000u32
+const CIA_IRQ_CLEAR: u32 = CIA_IRQ_ACK_2 | CIA_IRQ_D7SET_1 | CIA_IRQ_RAISE_1 | CIA_IRQ_READ2
+
+const CIA_IFR_CURRENT: u32 = 0x01u32
+const CIA_IFR_NEXT: u32 = 0x02u32
+const CIA_IFR_CUR_NXT: u32 = 0x03u32
+
+const CIA_MAX_IDLE_CYCLES: u64 = 5000u64
+pub const CLOCK_NEVER: u64 = 18446744073709551615u64
+
+// =============================================================================
+// ciatimer.h / ciatimer.c — single CIA timer state machine
+// =============================================================================
+
+const CIAT_CR_MASK: u16 = 0x0039u16
+const CIAT_CR_START: u16 = 0x0001u16
+const CIAT_CR_ONESHOT: u16 = 0x0008u16
+const CIAT_CR_FLOAD: u16 = 0x0010u16
+const CIAT_PHI2IN: u16 = 0x0020u16
+const CIAT_STEP: u16 = 0x0004u16
+const CIAT_COUNT2: u16 = 0x0002u16
+const CIAT_COUNT3: u16 = 0x0040u16
+const CIAT_COUNT: u16 = 0x0800u16
+const CIAT_LOAD1: u16 = 0x0080u16
+const CIAT_ONESHOT0: u16 = 0x0100u16
+const CIAT_ONESHOT: u16 = 0x1000u16
+const CIAT_LOAD: u16 = 0x0200u16
+const CIAT_OUT: u16 = 0x0400u16
+
+// Equivalent to VICE's `ciat_table[i]`, computed directly in registers.
+@inline
+priv fn ciat_next_state(i: u16) -> u16 {
+    let tmp = i & (CIAT_CR_START | CIAT_CR_ONESHOT | CIAT_PHI2IN)
+    if (i & CIAT_CR_START) != 0u16 && (i & CIAT_PHI2IN) != 0u16 {
+        tmp |= CIAT_COUNT2
+    }
+    if (i & CIAT_COUNT2) != 0u16 || ((i & CIAT_STEP) != 0u16 && (i & CIAT_CR_START) != 0u16) {
+        tmp |= CIAT_COUNT3
+    }
+    if (i & CIAT_COUNT3) != 0u16 {
+        tmp |= CIAT_COUNT
+    }
+    if (i & CIAT_CR_FLOAD) != 0u16 {
+        tmp |= CIAT_LOAD1
+    }
+    if (i & CIAT_LOAD1) != 0u16 {
+        tmp |= CIAT_LOAD
+    }
+    if (i & CIAT_CR_ONESHOT) != 0u16 {
+        tmp |= CIAT_ONESHOT0
+    }
+    if (i & CIAT_ONESHOT0) != 0u16 {
+        tmp |= CIAT_ONESHOT
+    }
+    tmp
+}
+
+@derive(Copy, Eq)
+pub struct Ciat {
+    pub state: u16,
+    pub latch: u16,
+    pub cnt: u16,
+    pub clk: u64,
+}
+
+pub fn Ciat.new() -> Ciat {
+    Ciat { state: 0u16, latch: 0xFFFFu16, cnt: 0xFFFFu16, clk: 0u64 }
+}
+
+pub fn Ciat.reset(mut t: Ciat, cclk: u64) {
+    t.clk = cclk
+    t.cnt = 0xFFFFu16
+    t.latch = 0xFFFFu16
+    t.state = 0u16
+}
+
+@inline
+priv fn oneshot_settled(t: u16) -> bool {
+    let all_on = (t & CIAT_CR_ONESHOT) != 0u16 && (t & CIAT_ONESHOT0) != 0u16 && (t & CIAT_ONESHOT) != 0u16
+    let all_off = (t & CIAT_CR_ONESHOT) == 0u16 && (t & CIAT_ONESHOT0) == 0u16 && (t & CIAT_ONESHOT) == 0u16
+    all_on || all_off
+}
+
+@inline
+priv fn warp_counting(t: u16) -> bool {
+    let mask = CIAT_CR_START
+        | CIAT_CR_FLOAD
+        | CIAT_LOAD1
+        | CIAT_PHI2IN
+        | CIAT_COUNT2
+        | CIAT_COUNT3
+        | CIAT_COUNT
+        | CIAT_LOAD
+    let want = CIAT_CR_START | CIAT_PHI2IN | CIAT_COUNT2 | CIAT_COUNT3 | CIAT_COUNT
+    (t & mask) == want && oneshot_settled(t)
+}
+
+@overflow(wrap)
+pub fn Ciat.update(mut self_t: Ciat, cclk: u64) -> u32 {
+    let n: u32 = 0u32
+    let t: u16 = self_t.state
+    while self_t.clk < cclk {
+        if warp_counting(t) {
+            if self_t.clk + self_t.cnt.to_u64() > cclk {
+                self_t.cnt = self_t.cnt - (cclk - self_t.clk).to_u16()
+                self_t.clk = cclk
+            } else if (t & (CIAT_CR_ONESHOT | CIAT_ONESHOT0)) != 0u16 {
+                self_t.clk += self_t.cnt.to_u64()
+                self_t.cnt = 0u16
+            } else {
+                self_t.clk += self_t.cnt.to_u64()
+                self_t.cnt = 0u16
+                if (cclk - self_t.clk).to_u16().to_u32() >= self_t.latch.to_u32() + 1u32 {
+                    let period = self_t.latch.to_u64() + 1u64
+                    let m = (cclk - self_t.clk) / period
+                    n = n + m.to_u32()
+                    self_t.clk += m * period
+                }
+            }
+        } else if (t & (CIAT_COUNT2 | CIAT_COUNT3 | CIAT_COUNT)) == 0u16
+            && ((t & CIAT_CR_START) == 0u16 || (t & (CIAT_PHI2IN | CIAT_STEP)) == 0u16)
+            && (t & (CIAT_CR_FLOAD | CIAT_LOAD1 | CIAT_LOAD)) == 0u16
+            && oneshot_settled(t)
+        {
+            self_t.clk = cclk
+        } else if t == (CIAT_COUNT | CIAT_OUT | CIAT_LOAD | CIAT_PHI2IN | CIAT_COUNT2 | CIAT_CR_START)
+            && self_t.cnt == 1u16
+            && self_t.latch == 1u16
+        {
+            let m = (cclk - self_t.clk) & ~1u64
+            if m != 0u64 {
+                self_t.clk += m
+                n = n + (m >> 1u64).to_u32()
+            } else {
+                t = ciat_next_state(t)
+                self_t.clk += 1u64
+            }
+        } else {
+            if self_t.cnt != 0u16 && (t & CIAT_COUNT3) != 0u16 {
+                self_t.cnt -= 1u16
+            }
+            t = ciat_next_state(t)
+            self_t.clk += 1u64
+        }
+        if self_t.cnt == 0u16 && (t & CIAT_COUNT3) != 0u16 {
+            t |= CIAT_LOAD | CIAT_OUT
+            n = n + 1u32
+        }
+        if (t & CIAT_LOAD) != 0u16 {
+            self_t.cnt = self_t.latch
+            t &= ~CIAT_COUNT3
+        }
+        if (t & CIAT_OUT) != 0u16 && (t & (CIAT_ONESHOT | CIAT_ONESHOT0)) != 0u16 {
+            t &= ~(CIAT_CR_START | CIAT_COUNT2)
+        }
+    }
+    self_t.state = t
+    n
+}
+
+@overflow(wrap)
+pub fn Ciat.predict_alarm(self_t: Ciat) -> u64 {
+    let aclk = self_t.clk
+    let cnt = self_t.cnt
+    let t = self_t.state
+    while true {
+        if warp_counting(t) {
+            return aclk + cnt.to_u64()
+        } else if (t & (CIAT_COUNT2 | CIAT_COUNT3 | CIAT_COUNT)) == 0u16
+            && ((t & CIAT_CR_START) == 0u16 || (t & (CIAT_PHI2IN | CIAT_STEP)) == 0u16)
+            && oneshot_settled(t)
+        {
+            return CLOCK_NEVER
+        } else {
+            if cnt != 0u16 && (t & CIAT_COUNT3) != 0u16 {
+                cnt -= 1u16
+            }
+            t = ciat_next_state(t)
+            aclk += 1u64
+        }
+        if cnt == 0u16 && (t & CIAT_COUNT3) != 0u16 {
+            return aclk
+        }
+        if (t & CIAT_LOAD) != 0u16 {
+            cnt = self_t.latch
+            t &= ~CIAT_COUNT3
+        }
+        if (t & CIAT_OUT) != 0u16 && (t & (CIAT_ONESHOT | CIAT_ONESHOT0)) != 0u16 {
+            t &= ~(CIAT_CR_START | CIAT_COUNT2)
+        }
+    }
+    CLOCK_NEVER
+}
+
+@inline
+pub fn Ciat.read_timer(t: Ciat) -> u16 {
+    t.cnt
+}
+
+@inline
+pub fn Ciat.is_underflow_clk(t: Ciat) -> bool {
+    (t.state & CIAT_OUT) != 0u16
+}
+
+@inline
+pub fn Ciat.is_running(t: Ciat) -> bool {
+    (t.state & CIAT_CR_START) != 0u16
+}
+
+// =============================================================================
+// 5-slot CIA alarm scheduler (VICE alarm_context_t semantics)
+// =============================================================================
+
+@derive(Copy, Eq)
+priv enum CiaAlarm {
+    Idle,
+    Ta,
+    Tb,
+    Tod,
+    Sdr,
+}
+
+@inline
+priv fn alarm_idx(a: CiaAlarm) -> u64 {
+    match a {
+        .Idle => 0u64
+        .Ta => 1u64
+        .Tb => 2u64
+        .Tod => 3u64
+        .Sdr => 4u64
+    }
+}
+
+@derive(Copy, Eq)
+priv struct AlarmEntry {
+    kind: CiaAlarm,
+    clk: u64,
+}
+
+priv struct AlarmCtx {
+    pending: [AlarmEntry; 5],
+    num: u64,
+    pending_idx: [i32; 5],
+    next_clk: u64,
+    next_idx: i32,
+}
+
+priv fn AlarmCtx.new() -> AlarmCtx {
+    let empty = AlarmEntry { kind: .Idle, clk: 0u64 }
+    AlarmCtx {
+        pending: [empty; 5],
+        num: 0u64,
+        pending_idx: [-1i32; 5],
+        next_clk: CLOCK_NEVER,
+        next_idx: -1i32,
+    }
+}
+
+priv fn AlarmCtx.update_next_pending(mut ctx: AlarmCtx) {
+    let nclk = CLOCK_NEVER
+    let nidx = ctx.next_idx
+    for i in 0..ctx.num {
+        if ctx.pending[i].clk <= nclk {
+            nclk = ctx.pending[i].clk
+            nidx = i.to_i32()
+        }
+    }
+    ctx.next_clk = nclk
+    ctx.next_idx = nidx
+}
+
+priv fn AlarmCtx.set(mut ctx: AlarmCtx, a: CiaAlarm, clk: u64) {
+    let ai = alarm_idx(a)
+    let idx = ctx.pending_idx[ai]
+    if idx < 0i32 {
+        let n = ctx.num
+        ctx.pending[n] = AlarmEntry { kind: a, clk }
+        ctx.num += 1u64
+        if clk < ctx.next_clk {
+            ctx.next_clk = clk
+            ctx.next_idx = n.to_i32()
+        }
+        ctx.pending_idx[ai] = n.to_i32()
+    } else {
+        let iu = idx.to_u64()
+        ctx.pending[iu] = AlarmEntry { kind: a, clk }
+        if ctx.next_clk > clk || idx == ctx.next_idx {
+            ctx.update_next_pending()
+        }
+    }
+}
+
+priv fn AlarmCtx.unset(mut ctx: AlarmCtx, a: CiaAlarm) {
+    let ai = alarm_idx(a)
+    let idx = ctx.pending_idx[ai]
+    if idx < 0i32 {
+        return
+    }
+    let iu = idx.to_u64()
+    if ctx.num > 1u64 {
+        ctx.num -= 1u64
+        let last = ctx.num
+        if last != iu {
+            let moved = ctx.pending[last]
+            ctx.pending[iu] = moved
+            ctx.pending_idx[alarm_idx(moved.kind)] = idx
+        }
+        if ctx.next_idx == idx {
+            ctx.update_next_pending()
+        } else if ctx.next_idx == last.to_i32() {
+            ctx.next_idx = idx
+        }
+    } else {
+        ctx.num = 0u64
+        ctx.next_clk = CLOCK_NEVER
+        ctx.next_idx = -1i32
+    }
+    ctx.pending_idx[ai] = -1i32
+}
+
+priv fn AlarmCtx.clk_of(ctx: AlarmCtx, a: CiaAlarm) -> u64 {
+    let idx = ctx.pending_idx[alarm_idx(a)]
+    if idx >= 0i32 {
+        ctx.pending[idx.to_u64()].clk
+    } else {
+        0u64
+    }
+}
+
+// =============================================================================
+// Board-side backend trait & C64 CIA 1 / CIA 2 adapters
+// =============================================================================
+
+@derive(Copy)
+pub struct CiaPins {
+    pub c_cia: [u8; 16],
+    pub old_pa: u8,
+    pub old_pb: u8,
+}
+
+@derive(Copy, Eq)
+pub struct IrqEvent {
+    pub asserted: bool,
+    pub clk: u64,
+}
+
+/// Board-side port hooks (`cia_context_t` callbacks in VICE).
+pub trait CiaBackend {
+    fn store_pa(mut b: Self, clk: u64, byte: u8, pins: CiaPins) -> ();
+    fn store_pb(mut b: Self, clk: u64, byte: u8, pins: CiaPins) -> ();
+    fn read_pa(mut b: Self, pins: CiaPins) -> u8;
+    fn read_pb(mut b: Self, pins: CiaPins) -> u8;
+    fn pulse_pc(mut b: Self, rclk: u64, pins: CiaPins) -> ();
+    fn read_icr(mut b: Self) -> ();
+    fn read_sdr(mut b: Self, sdr: u8) -> u8;
+    fn store_sdr(mut b: Self, byte: u8) -> ();
+    fn set_sp(mut b: Self, rclk: u64, bit: bool) -> ();
+    fn set_cnt(mut b: Self, rclk: u64, bit: bool) -> ();
+    fn do_reset(mut b: Self) -> ();
+}
+
+/// Standalone port backend (ports read back their own outputs) for tests & peeks.
+@derive(Copy)
+pub struct NoPorts {}
+
+impl CiaBackend for NoPorts {
+    fn store_pa(mut _b: Self, _clk: u64, _byte: u8, _pins: CiaPins) -> () {}
+    fn store_pb(mut _b: Self, _clk: u64, _byte: u8, _pins: CiaPins) -> () {}
+    fn read_pa(mut _b: Self, p: CiaPins) -> u8 { p.c_cia[CIA_PRA] | ~p.c_cia[CIA_DDRA] }
+    fn read_pb(mut _b: Self, p: CiaPins) -> u8 { p.c_cia[CIA_PRB] | ~p.c_cia[CIA_DDRB] }
+    fn pulse_pc(mut _b: Self, _rclk: u64, _pins: CiaPins) -> () {}
+    fn read_icr(mut _b: Self) -> () {}
+    fn read_sdr(mut _b: Self, sdr: u8) -> u8 { sdr }
+    fn store_sdr(mut _b: Self, _byte: u8) -> () {}
+    fn set_sp(mut _b: Self, _rclk: u64, _bit: bool) -> () {}
+    fn set_cnt(mut _b: Self, _rclk: u64, _bit: bool) -> () {}
+    fn do_reset(mut _b: Self) -> () {}
+}
+
+/// C64 CIA 1 board adapter (Milestone 2: idle keyboard & joysticks = $FF;
+/// Milestone 3 plugs keyboard matrix + joystick state here).
+@derive(Copy)
+pub struct Cia1Ports {}
+
+impl CiaBackend for Cia1Ports {
+    fn store_pa(mut _b: Self, _clk: u64, _byte: u8, _pins: CiaPins) -> () {}
+    fn store_pb(mut _b: Self, _clk: u64, _byte: u8, _pins: CiaPins) -> () {}
+    fn read_pa(mut _b: Self, p: CiaPins) -> u8 { p.c_cia[CIA_PRA] | ~p.c_cia[CIA_DDRA] }
+    fn read_pb(mut _b: Self, p: CiaPins) -> u8 { p.c_cia[CIA_PRB] | ~p.c_cia[CIA_DDRB] }
+    fn pulse_pc(mut _b: Self, _rclk: u64, _pins: CiaPins) -> () {}
+    fn read_icr(mut _b: Self) -> () {}
+    fn read_sdr(mut _b: Self, sdr: u8) -> u8 { sdr }
+    fn store_sdr(mut _b: Self, _byte: u8) -> () {}
+    fn set_sp(mut _b: Self, _rclk: u64, _bit: bool) -> () {}
+    fn set_cnt(mut _b: Self, _rclk: u64, _bit: bool) -> () {}
+    fn do_reset(mut _b: Self) -> () {}
+}
+
+/// C64 CIA 2 board adapter (c64cia2.c): PA bits 0-1 select the VIC-II 16 KB bank;
+/// bits 6-7 carry IEC CLK/DATA inputs ($C0 = idle / no drive attached).
+@derive(Copy)
+pub struct Cia2Ports {
+    pub iec_pins: u8,
+    pub pa_changed: bool,
+    pub pa_new: u8,
+}
+
+pub fn Cia2Ports.idle() -> Cia2Ports {
+    Cia2Ports { iec_pins: 0xC0u8, pa_changed: false, pa_new: 0xFFu8 }
+}
+
+impl CiaBackend for Cia2Ports {
+    fn store_pa(mut b: Self, _clk: u64, byte: u8, pins: CiaPins) -> () {
+        if pins.old_pa != byte {
+            b.pa_changed = true
+            b.pa_new = byte
+        }
+    }
+    fn store_pb(mut _b: Self, _clk: u64, _byte: u8, _pins: CiaPins) -> () {}
+    fn read_pa(mut b: Self, pins: CiaPins) -> u8 {
+        let value = ((pins.c_cia[CIA_PRA] | ~pins.c_cia[CIA_DDRA]) & 0x3Fu8) | b.iec_pins
+        value
+    }
+    fn read_pb(mut _b: Self, pins: CiaPins) -> u8 {
+        (0xFFu8 & ~pins.c_cia[CIA_DDRB]) | (pins.c_cia[CIA_PRB] & pins.c_cia[CIA_DDRB])
+    }
+    fn pulse_pc(mut _b: Self, _rclk: u64, _pins: CiaPins) -> () {}
+    fn read_icr(mut _b: Self) -> () {}
+    fn read_sdr(mut _b: Self, sdr: u8) -> u8 { sdr }
+    fn store_sdr(mut _b: Self, _byte: u8) -> () {}
+    fn set_sp(mut _b: Self, _rclk: u64, _bit: bool) -> () {}
+    fn set_cnt(mut _b: Self, _rclk: u64, _bit: bool) -> () {}
+    fn do_reset(mut _b: Self) -> () {}
+}
+
+// =============================================================================
+// CiaCore (VICE cia_context_t)
+// =============================================================================
+
+pub struct CiaCore {
+    pub c_cia: [u8; 16],
+    pub irqflags: u32,
+    pub ack_irqflags: u32,
+    pub new_irqflags: u32,
+    pub irq_enabled: bool,
+    pub rdi: u64,
+    pub ifr_clock: u64,
+    pub ifr_delay: u32,
+    pub tat: u32,
+    pub tbt: u32,
+    pub sr_bits: u32,
+    pub sdr_force_finish: bool,
+    pub sdr_valid: bool,
+    pub shifter: u16,
+    pub sdr_delay: u32,
+    pub old_pa: u8,
+    pub old_pb: u8,
+    pub ta: Ciat,
+    pub tb: Ciat,
+    pub ta_alarmclk: u64,
+    pub tb_alarmclk: u64,
+    pub last_read: u8,
+    pub read_clk: u64,
+    pub read_offset: u64,
+    pub write_offset: u64,
+    pub model: u32,
+    pub sp_in_state: bool,
+    pub cnt_in_state: bool,
+    pub cnt_out_state: bool,
+    pub enabled: bool,
+    // BCD TOD clock state
+    pub todalarm: [u8; 4],
+    pub todlatch: [u8; 4],
+    pub todlatched: bool,
+    pub todstopped: bool,
+    pub todclk: u64,
+    pub todticks: u64,
+    pub todtickcounter: u8,
+    pub power_freq: u32,
+    pub ticks_per_sec: u32,
+    pub power_tickcounter: u32,
+    pub power_ticks: u64,
+    priv alarms: AlarmCtx,
+    pub clk: u64,
+    pub irq_events: Vec<IrqEvent>,
+}
+
+/// Construct a C64 CIA configured for x64sc (`write_offset = 0`). Call `reset` before use.
+pub fn CiaCore.new(model: u32, ticks_per_sec: u32, power_freq: u32) -> CiaCore {
+    let c = CiaCore {
+        c_cia: [0u8; 16],
+        irqflags: 0u32,
+        ack_irqflags: 0u32,
+        new_irqflags: 0u32,
+        irq_enabled: false,
+        rdi: 0u64,
+        ifr_clock: 0u64,
+        ifr_delay: 0u32,
+        tat: 0u32,
+        tbt: 0u32,
+        sr_bits: 0u32,
+        sdr_force_finish: false,
+        sdr_valid: false,
+        shifter: 0u16,
+        sdr_delay: 0u32,
+        old_pa: 0u8,
+        old_pb: 0u8,
+        ta: Ciat.new(),
+        tb: Ciat.new(),
+        ta_alarmclk: CLOCK_NEVER,
+        tb_alarmclk: CLOCK_NEVER,
+        last_read: 0u8,
+        read_clk: 0u64,
+        read_offset: 0u64,
+        write_offset: 0u64,
+        model,
+        sp_in_state: true,
+        cnt_in_state: true,
+        cnt_out_state: false,
+        enabled: false,
+        todalarm: [0u8; 4],
+        todlatch: [0u8; 4],
+        todlatched: false,
+        todstopped: false,
+        todclk: 0u64,
+        todticks: 0u64,
+        todtickcounter: 0u8,
+        power_freq: 0u32,
+        ticks_per_sec: 0u32,
+        power_tickcounter: 0u32,
+        power_ticks: 0u64,
+        alarms: AlarmCtx.new(),
+        clk: 0u64,
+        irq_events: Vec.with_capacity<IrqEvent>(16u64),
+    }
+    c.set_timing(ticks_per_sec, power_freq)
+    c
+}
+
+pub fn CiaCore.set_timing(mut c: CiaCore, ticks_per_sec: u32, power_freq: u32) {
+    c.power_freq = power_freq
+    c.ticks_per_sec = ticks_per_sec
+    c.todticks = if power_freq != 0u32 { (ticks_per_sec / power_freq).to_u64() } else { 0u64 }
+    c.power_tickcounter = 0u32
+    c.power_ticks = 0u64
+}
+
+@inline
+pub fn CiaCore.next_alarm_clk(c: CiaCore) -> u64 {
+    c.alarms.next_clk
+}
+
+@inline
+pub fn CiaCore.pa_out(c: CiaCore) -> u8 {
+    c.old_pa
+}
+
+@inline
+pub fn CiaCore.pb_out(c: CiaCore) -> u8 {
+    c.old_pb
+}
+
+@inline
+priv fn CiaCore.pins(c: CiaCore) -> CiaPins {
+    CiaPins { c_cia: c.c_cia, old_pa: c.old_pa, old_pb: c.old_pb }
+}
+
+@inline
+priv fn CiaCore.my_set_int(mut c: CiaCore, value: bool, rclk: u64) {
+    c.irq_events.push(IrqEvent { asserted: value, clk: rclk })
+    c.irq_enabled = value
+}
+
+priv fn CiaCore.ciat_set_alarm_ta(mut c: CiaCore) {
+    let t = c.ta.predict_alarm()
+    c.ta_alarmclk = t
+    if t != CLOCK_NEVER {
+        c.alarms.set(.Ta, t)
+    } else {
+        c.alarms.unset(.Ta)
+    }
+}
+
+priv fn CiaCore.ciat_set_alarm_tb(mut c: CiaCore) {
+    let t = c.tb.predict_alarm()
+    c.tb_alarmclk = t
+    if t != CLOCK_NEVER {
+        c.alarms.set(.Tb, t)
+    } else {
+        c.alarms.unset(.Tb)
+    }
+}
+
+priv fn CiaCore.ciat_ack_alarm_ta(mut c: CiaCore) {
+    c.alarms.unset(.Ta)
+    c.ta_alarmclk = CLOCK_NEVER
+}
+
+priv fn CiaCore.ciat_ack_alarm_tb(mut c: CiaCore) {
+    c.alarms.unset(.Tb)
+    c.tb_alarmclk = CLOCK_NEVER
+}
+
+priv fn CiaCore.ciat_reset_ta(mut c: CiaCore, cclk: u64) {
+    c.ta.reset(cclk)
+    c.ta_alarmclk = CLOCK_NEVER
+    c.alarms.unset(.Ta)
+}
+
+priv fn CiaCore.ciat_reset_tb(mut c: CiaCore, cclk: u64) {
+    c.tb.reset(cclk)
+    c.tb_alarmclk = CLOCK_NEVER
+    c.alarms.unset(.Tb)
+}
+
+priv fn CiaCore.ciat_set_latchlo(mut c: CiaCore, is_a: bool, byte: u8) {
+    if is_a {
+        c.ta.latch = (c.ta.latch & 0xFF00u16) | byte.to_u16()
+        if (c.ta.state & CIAT_LOAD) != 0u16 {
+            c.ta.cnt = (c.ta.cnt & 0xFF00u16) | byte.to_u16()
+        }
+        c.ciat_set_alarm_ta()
+    } else {
+        c.tb.latch = (c.tb.latch & 0xFF00u16) | byte.to_u16()
+        if (c.tb.state & CIAT_LOAD) != 0u16 {
+            c.tb.cnt = (c.tb.cnt & 0xFF00u16) | byte.to_u16()
+        }
+        c.ciat_set_alarm_tb()
+    }
+}
+
+priv fn CiaCore.ciat_set_latchhi(mut c: CiaCore, is_a: bool, byte: u8) {
+    if is_a {
+        c.ta.latch = (c.ta.latch & 0x00FFu16) | (byte.to_u16() << 8u16)
+        if (c.ta.state & CIAT_LOAD) != 0u16 || (c.ta.state & CIAT_CR_START) == 0u16 {
+            c.ta.cnt = c.ta.latch
+        }
+        c.ciat_set_alarm_ta()
+    } else {
+        c.tb.latch = (c.tb.latch & 0x00FFu16) | (byte.to_u16() << 8u16)
+        if (c.tb.state & CIAT_LOAD) != 0u16 || (c.tb.state & CIAT_CR_START) == 0u16 {
+            c.tb.cnt = c.tb.latch
+        }
+        c.ciat_set_alarm_tb()
+    }
+}
+
+priv fn CiaCore.ciat_set_ctrl(mut c: CiaCore, is_a: bool, byte: u8) {
+    let bits: u16 = (byte.to_u16() & CIAT_CR_MASK) ^ CIAT_PHI2IN
+    if is_a {
+        c.ta.state = (c.ta.state & ~CIAT_CR_MASK) | bits
+        c.ciat_set_alarm_ta()
+    } else {
+        c.tb.state = (c.tb.state & ~CIAT_CR_MASK) | bits
+        c.ciat_set_alarm_tb()
+    }
+}
+
+priv fn CiaCore.check_ciatodalarm(mut c: CiaCore, rclk: u64) {
+    let hit = c.todalarm[0u64] == c.c_cia[CIA_TOD_TEN]
+        && c.todalarm[1u64] == c.c_cia[CIA_TOD_SEC]
+        && c.todalarm[2u64] == c.c_cia[CIA_TOD_MIN]
+        && c.todalarm[3u64] == c.c_cia[CIA_TOD_HR]
+    if hit {
+        c.cia_set_irq_flag(rclk, CIA_IM_TOD)
+    }
+}
+
+@overflow(wrap)
+priv fn CiaCore.cia_do_update_ta(mut c: CiaCore, rclk: u64) {
+    let n = c.ta.update(rclk)
+    if n != 0u32 {
+        c.cia_set_irq_flag(rclk, CIA_IM_TA)
+        c.tat = (c.tat + n) & 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn CiaCore.cia_do_update_tb(mut c: CiaCore, rclk: u64) {
+    let n = c.tb.update(rclk)
+    if n != 0u32 {
+        c.cia_set_irq_flag(rclk, CIA_IM_TB)
+        if c.model == CIA_MODEL_6526 && c.rdi == (rclk - 1u64) {
+            c.irqflags |= CIA_IM_TBB
+        } else {
+            c.irqflags &= ~CIA_IM_TBB
+        }
+        c.tbt = (c.tbt + n) & 1u32
+    }
+}
+
+priv fn CiaCore.cia_do_step_tb(mut c: CiaCore) {
+    if (c.tb.state & CIAT_CR_START) != 0u16 {
+        c.tb.state |= CIAT_STEP
+        c.ciat_set_alarm_tb()
+    }
+}
+
+priv fn cia_update_ta<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) {
+    let last_tmp: u64 = 0u64
+    let tmp = c.ta_alarmclk
+    while tmp <= rclk {
+        ciacore_intta(mut c, mut b, tmp)
+        last_tmp = tmp
+        tmp = c.ta_alarmclk
+    }
+    if last_tmp != rclk {
+        c.cia_do_update_ta(rclk)
+    }
+}
+
+priv fn cia_update_tb<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) {
+    if (c.c_cia[CIA_CRB] & (CIA_CRB_INMODE_TA | CIA_CR_START)) == (CIA_CRB_INMODE_TA | CIA_CR_START) {
+        cia_update_ta(mut c, mut b, rclk)
+    }
+    let last_tmp: u64 = 0u64
+    let tmp = c.tb_alarmclk
+    while tmp <= rclk {
+        c.ciacore_inttb(tmp)
+        last_tmp = tmp
+        tmp = c.tb_alarmclk
+    }
+    if last_tmp != rclk {
+        c.cia_do_update_tb(rclk)
+    }
+}
+
+@overflow(wrap)
+priv fn CiaCore.cia_run_ifr_cycle(mut c: CiaCore) {
+    let delay = c.ifr_delay
+    let rclk = c.ifr_clock
+
+    if c.model != CIA_MODEL_6526 {
+        if (delay & CIA_IRQ_ACK0) != 0u32 {
+            c.irqflags &= ~c.ack_irqflags
+            c.ack_irqflags = 0u32
+        }
+    } else if (delay & CIA_IRQ_ACK0) != 0u32 {
+        c.irqflags &= ~c.ack_irqflags
+        c.irqflags &= ~CIA_IM_SET
+        c.ack_irqflags = 0u32
+    }
+
+    if (c.new_irqflags & c.c_cia[CIA_ICR].to_u32() & 0x1Fu32) != 0u32 {
+        if c.model != CIA_MODEL_6526 {
+            if (c.rdi + 1u64) == rclk {
+                delay |= CIA_IRQ_RAISE1 | CIA_IRQ_D7SET1
+            } else {
+                delay |= CIA_IRQ_RAISE0 | CIA_IRQ_D7SET0
+            }
+        } else {
+            delay |= CIA_IRQ_RAISE1 | CIA_IRQ_D7SET1
+        }
+    }
+
+    if (delay & CIA_IRQ_D7SET0) != 0u32 {
+        c.irqflags |= CIA_IM_SET
+    }
+    if (delay & CIA_IRQ_RAISE0) != 0u32 {
+        c.my_set_int(true, rclk)
+    }
+
+    c.new_irqflags = 0u32
+
+    delay = (delay << 1u32) & ~CIA_IRQ_CLEAR
+    c.ifr_delay = delay
+    c.ifr_clock = c.ifr_clock + 1u64
+}
+
+priv fn CiaCore.cia_ifr_current(mut c: CiaCore, rclk: u64, what: u32) {
+    if c.ta_alarmclk != rclk && c.tb_alarmclk != rclk {
+        if (what & CIA_IFR_CURRENT) != 0u32 {
+            c.cia_run_ifr_cycle()
+        }
+        if (what & CIA_IFR_NEXT) != 0u32 {
+            let delay = c.ifr_delay
+            if (delay & CIA_IRQ_RAISE0) != 0u32 {
+                c.my_set_int(true, rclk + 1u64)
+            } else if (delay & CIA_IRQ_RAISE1) != 0u32 {
+                c.alarms.set(.Idle, rclk + 1u64)
+            }
+        }
+    }
+}
+
+priv fn CiaCore.cia_ifr_catchup(mut c: CiaCore, rclk: u64) {
+    if c.ifr_clock < rclk {
+        while (c.ifr_delay != 0u32 || c.new_irqflags != 0u32 || c.ack_irqflags != 0u32) && c.ifr_clock < rclk {
+            c.cia_run_ifr_cycle()
+        }
+        c.ifr_clock = rclk
+    }
+}
+
+priv fn CiaCore.cia_set_irq_flag(mut c: CiaCore, rclk: u64, bits: u32) {
+    c.cia_ifr_catchup(rclk)
+    c.irqflags |= bits
+    c.new_irqflags |= bits
+    c.ack_irqflags &= ~bits
+}
+
+priv fn CiaCore.schedule_sdr_alarm(mut c: CiaCore, rclk: u64, feed: u32) {
+    c.sdr_delay |= feed
+    c.alarms.set(.Sdr, rclk)
+}
+
+priv fn CiaCore.strange_extra_sdr_flags(mut c: CiaCore, rclk: u64, byte: u8) {
+    if (c.sr_bits > 1u32 && c.sr_bits < 15u32) || (c.sr_bits == 15u32 && (c.sdr_delay & CIA_SDR_CNT2) == 0u32) {
+        c.schedule_sdr_alarm(rclk, CIA_SDR_SET_SDR_IRQ2)
+    }
+    if (byte & CIA_CRA_SPMODE_OUT) == CIA_CRA_SPMODE_IN {
+        let sdr_delay = c.sdr_delay
+        let cnt_wanted = CIA_SDR_CNT1 | CIA_SDR_CNT2
+        let force_finish = (sdr_delay & cnt_wanted) != cnt_wanted
+        if !force_finish
+            && c.sr_bits != 2u32
+            && (sdr_delay & CIA_SDR_TOGGLE_CNT2) == 0u32
+            && (sdr_delay & CIA_SDR_TOGGLE_CNT1) == 0u32
+            && (sdr_delay & CIA_SDR_TOGGLE_CNT0) != 0u32
+        {
+            force_finish = true
+        }
+        c.sdr_force_finish = force_finish
+    } else {
+        if !c.cnt_out_state && c.sr_bits != 0u32 {
+            c.shifter = c.shifter << 1u16
+        }
+        if c.sdr_force_finish {
+            c.schedule_sdr_alarm(rclk, CIA_SDR_SET_SDR_IRQ2)
+            c.sdr_force_finish = false
+        }
+    }
+}
+
+priv fn fold_pb67<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64, init_byte: u8) -> u8 {
+    let byte = init_byte
+    if (c.c_cia[CIA_CRA] & CIA_CR_PBON) != 0u8 {
+        cia_update_ta(mut c, mut b, rclk)
+        byte &= 0xBFu8
+        let out = if (c.c_cia[CIA_CRA] & CIA_CR_OUTMODE_TOGGLE) != 0u8 {
+            c.tat != 0u32
+        } else {
+            c.ta.is_underflow_clk()
+        }
+        if out {
+            byte |= 0x40u8
+        }
+    }
+    if (c.c_cia[CIA_CRB] & CIA_CR_PBON) != 0u8 {
+        cia_update_tb(mut c, mut b, rclk)
+        byte &= 0x7Fu8
+        let out = if (c.c_cia[CIA_CRB] & CIA_CR_OUTMODE_TOGGLE) != 0u8 {
+            c.tbt != 0u32
+        } else {
+            c.tb.is_underflow_clk()
+        }
+        if out {
+            byte |= 0x80u8
+        }
+    }
+    c.cia_ifr_catchup(rclk)
+    c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+    byte
+}
+
+priv fn update_pb67<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) -> bool {
+    let byte = c.c_cia[CIA_PRB] | ~c.c_cia[CIA_DDRB]
+    let current_called = false
+    if ((c.c_cia[CIA_CRA] | c.c_cia[CIA_CRB]) & CIA_CR_PBON) != 0u8 {
+        byte = fold_pb67(mut c, mut b, rclk, byte)
+        current_called = true
+    }
+    if byte != c.old_pb {
+        let pins = c.pins()
+        b.store_pb(c.clk, byte, pins)
+        c.old_pb = byte
+    }
+    current_called
+}
+
+// =============================================================================
+// Alarm callbacks & dispatch
+// =============================================================================
+
+priv fn ciacore_intta<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) {
+    c.cia_do_update_ta(rclk)
+    c.ciat_ack_alarm_ta()
+
+    if (c.c_cia[CIA_CRA] & (CIA_CRA_INMODE | CIA_CR_RUNMODE | CIA_CR_START))
+        == (CIA_CRA_INMODE_PHI2 | CIA_CR_RUNMODE_CONTINUOUS | CIA_CR_START)
+        && (((c.c_cia[CIA_ICR].to_u32() & CIA_IM_TA) != 0u32 && (c.irqflags & CIA_IM_SET) == 0u32)
+            || (c.c_cia[CIA_CRA] & (CIA_CRA_SPMODE | CIA_CRA_INMODE)) != 0u8
+            || (c.c_cia[CIA_CRB] & CIA_CRB_INMODE_TA) != 0u8)
+    {
+        c.ciat_set_alarm_ta()
+    }
+
+    if (c.c_cia[CIA_CRA] & CIA_CRA_SPMODE_OUT) != 0u8 && (c.sr_bits != 0u32 || c.sdr_valid) {
+        let ev = if (c.sdr_delay & (CIA_SDR_TOGGLE_CNT0 | CIA_SDR_NOGGLE_CNT0)) != 0u32 {
+            CIA_SDR_NOGGLE_CNT1
+        } else {
+            CIA_SDR_TOGGLE_CNT1
+        }
+        c.schedule_sdr_alarm(rclk, ev)
+    }
+
+    if (c.c_cia[CIA_CRB] & (CIA_CRB_INMODE_TA | CIA_CR_START)) == (CIA_CRB_INMODE_TA | CIA_CR_START) {
+        cia_update_tb(mut c, mut b, rclk)
+        c.cia_do_step_tb()
+    }
+}
+
+priv fn ciacore_intta_entry<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) {
+    ciacore_intta(mut c, mut b, rclk)
+    c.cia_ifr_catchup(rclk)
+    c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+}
+
+priv fn CiaCore.ciacore_inttb(mut c: CiaCore, rclk: u64) {
+    c.cia_do_update_tb(rclk)
+    c.ciat_ack_alarm_tb()
+    if (c.c_cia[CIA_CRB] & (CIA_CRB_INMODE | CIA_CR_RUNMODE | CIA_CR_START))
+        == (CIA_CRB_INMODE_PHI2 | CIA_CR_RUNMODE_CONTINUOUS | CIA_CR_START)
+        && (c.c_cia[CIA_ICR].to_u32() & CIA_IM_TB) != 0u32
+    {
+        c.ciat_set_alarm_tb()
+    }
+}
+
+priv fn CiaCore.ciacore_inttb_entry(mut c: CiaCore, rclk: u64) {
+    c.ciacore_inttb(rclk)
+    c.cia_ifr_catchup(rclk)
+    c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+}
+
+@overflow(wrap)
+priv fn ciacore_intsdr<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) {
+    let feed: u32 = 0u32
+    if c.alarms.clk_of(.Ta) == rclk {
+        ciacore_intta(mut c, mut b, rclk)
+    }
+
+    if (c.sdr_delay & CIA_SDR_SET0) != 0u32 {
+        if c.sr_bits == 0u32 {
+            c.sr_bits = 16u32
+            c.shifter = c.c_cia[CIA_SDR].to_u16() << 1u16
+        } else if c.sr_bits == 1u32 {
+            c.shifter |= c.c_cia[CIA_SDR].to_u16()
+            c.sr_bits = 17u32
+        } else {
+            c.sdr_valid = true
+        }
+    }
+
+    if (c.sdr_delay & CIA_SDR_TOGGLE_CNT0) != 0u32 {
+        let odd = if c.sr_bits != 0u32 {
+            c.sr_bits -= 1u32
+            (c.sr_bits & 1u32) != 0u32
+        } else {
+            false
+        }
+        if odd {
+            let bit = ((c.shifter >> 8u16) & 1u16) != 0u16
+            b.set_sp(rclk, bit)
+            c.cnt_out_state = false
+            b.set_cnt(rclk, false)
+
+            if c.sr_bits == 1u32 {
+                b.store_sdr(((c.shifter >> 8u16) & 0xFFu16).to_u8())
+                feed |= CIA_SDR_SET_SDR_IRQ2
+                if c.sdr_valid {
+                    c.shifter |= c.c_cia[CIA_SDR].to_u16()
+                    c.sdr_valid = false
+                    c.sr_bits = 17u32
+                }
+            }
+        } else {
+            c.shifter = c.shifter << 1u16
+            c.cnt_out_state = true
+            b.set_cnt(rclk, true)
+        }
+    }
+
+    if (c.sdr_delay & CIA_SDR_SET_SDR_IRQ0) != 0u32 {
+        c.cia_set_irq_flag(rclk, CIA_IM_SDR)
+    }
+
+    c.sdr_delay |= feed
+    c.sdr_delay = (c.sdr_delay << 1u32) & ~CIA_SDR_CLEAR
+
+    if c.cnt_out_state {
+        c.sdr_delay |= CIA_SDR_CNT0
+    }
+
+    let active = (c.sdr_delay & CIA_SDR_ACTIVE) != 0u32
+    if !active {
+        let all_cnt = c.sdr_delay & ALL_SDR_CNT
+        if all_cnt != 0u32 && all_cnt != ALL_SDR_CNT {
+            active = true
+        }
+    }
+    if active {
+        c.alarms.set(.Sdr, rclk + 1u64)
+    } else {
+        c.alarms.unset(.Sdr)
+    }
+}
+
+priv fn ciacore_intsdr_entry<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) {
+    ciacore_intsdr(mut c, mut b, rclk)
+    c.cia_ifr_catchup(rclk)
+    if c.ifr_clock == rclk {
+        c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+    }
+}
+
+@overflow(wrap)
+priv fn CiaCore.ciacore_inttod(mut c: CiaCore, rclk: u64) {
+    let clk = c.clk
+    if c.power_freq == 0u32 {
+        c.todclk = clk + 100000u64
+        c.alarms.set(.Tod, c.todclk)
+        return
+    }
+
+    c.todticks = (c.ticks_per_sec / c.power_freq).to_u64()
+    let tclk = (c.power_tickcounter.to_u64() * c.ticks_per_sec.to_u64()) / c.power_freq.to_u64()
+    if c.power_ticks < tclk {
+        c.todticks += 1u64
+    } else if c.power_ticks > tclk {
+        c.todticks -= 1u64
+    }
+    c.power_tickcounter += 1u32
+    if c.power_tickcounter >= c.power_freq {
+        c.todticks = c.ticks_per_sec.to_u64() - c.power_ticks
+        c.power_tickcounter = 0u32
+        c.power_ticks = 0u64
+    } else {
+        c.power_ticks += c.todticks
+    }
+
+    c.todclk = clk + c.todticks
+    c.alarms.set(.Tod, c.todclk)
+
+    let update = false
+    if !c.todstopped {
+        let target: u8 = if (c.c_cia[CIA_CRA] & CIA_CRA_TODIN_50HZ) != 0u8 { 4u8 } else { 5u8 }
+        update = c.todtickcounter == target
+        if update {
+            c.todtickcounter = 0u8
+        } else {
+            c.todtickcounter += 1u8
+            if c.todtickcounter > 5u8 {
+                c.todtickcounter = 0u8
+            }
+        }
+    }
+
+    if update {
+        let ts = c.c_cia[CIA_TOD_TEN] & 0x0Fu8
+        let sl = c.c_cia[CIA_TOD_SEC] & 0x0Fu8
+        let sh = (c.c_cia[CIA_TOD_SEC] >> 4u8) & 0x07u8
+        let ml = c.c_cia[CIA_TOD_MIN] & 0x0Fu8
+        let mh = (c.c_cia[CIA_TOD_MIN] >> 4u8) & 0x07u8
+        let hl = c.c_cia[CIA_TOD_HR] & 0x0Fu8
+        let hh = (c.c_cia[CIA_TOD_HR] >> 4u8) & 0x01u8
+        let pm = c.c_cia[CIA_TOD_HR] & 0x80u8
+
+        ts = (ts + 1u8) & 0x0Fu8
+        if ts == 10u8 {
+            ts = 0u8
+            sl = (sl + 1u8) & 0x0Fu8
+            if sl == 10u8 {
+                sl = 0u8
+                sh = (sh + 1u8) & 0x07u8
+                if sh == 6u8 {
+                    sh = 0u8
+                    ml = (ml + 1u8) & 0x0Fu8
+                    if ml == 10u8 {
+                        ml = 0u8
+                        mh = (mh + 1u8) & 0x07u8
+                        if mh == 6u8 {
+                            mh = 0u8
+                            if (hh == 1u8 && hl == 2u8) || (hh == 0u8 && hl == 9u8) {
+                                hl = hh
+                                hh ^= 1u8
+                            } else {
+                                hl = (hl + 1u8) & 0x0Fu8
+                                if hh == 1u8 && hl == 2u8 {
+                                    pm ^= 0x80u8
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        c.c_cia[CIA_TOD_TEN] = ts
+        c.c_cia[CIA_TOD_SEC] = sl | (sh << 4u8)
+        c.c_cia[CIA_TOD_MIN] = ml | (mh << 4u8)
+        c.c_cia[CIA_TOD_HR] = hl | (hh << 4u8) | pm
+
+        c.check_ciatodalarm(rclk)
+    }
+}
+
+priv fn CiaCore.ciacore_inttod_entry(mut c: CiaCore, rclk: u64) {
+    c.ciacore_inttod(rclk)
+    c.cia_ifr_catchup(rclk)
+    if c.ifr_clock == rclk {
+        c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+    }
+}
+
+priv fn ciacore_idle<B: CiaBackend>(mut c: CiaCore, mut b: B, rclk: u64) {
+    cia_update_ta(mut c, mut b, rclk)
+    cia_update_tb(mut c, mut b, rclk)
+    c.alarms.set(.Idle, rclk + CIA_MAX_IDLE_CYCLES)
+    c.cia_ifr_catchup(rclk)
+    if c.ifr_clock == rclk {
+        c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+    }
+}
+
+priv fn dispatch_next<B: CiaBackend>(mut c: CiaCore, mut b: B) {
+    let idx = c.alarms.next_idx
+    if idx < 0i32 {
+        return
+    }
+    let entry = c.alarms.pending[idx.to_u64()]
+    match entry.kind {
+        .Ta => ciacore_intta_entry(mut c, mut b, entry.clk)
+        .Tb => c.ciacore_inttb_entry(entry.clk)
+        .Sdr => ciacore_intsdr_entry(mut c, mut b, entry.clk)
+        .Tod => c.ciacore_inttod_entry(entry.clk)
+        .Idle => ciacore_idle(mut c, mut b, entry.clk)
+    }
+}
+
+priv fn run_pending_alarms<B: CiaBackend>(mut c: CiaCore, mut b: B, clk: u64) {
+    while clk > c.alarms.next_clk {
+        dispatch_next(mut c, mut b)
+    }
+}
+
+// =============================================================================
+// Public CIA entry points (reset, process_alarms, store, read, set_flag)
+// =============================================================================
+
+/// Reset CIA to power-on state (`ciacore_reset`, ciacore.c:626-677).
+pub fn reset<B: CiaBackend>(mut c: CiaCore, mut b: B) {
+    let clk = c.clk
+    for i in 0..16u64 {
+        c.c_cia[i] = 0u8
+    }
+    c.rdi = 0u64
+    c.sr_bits = 0u32
+    c.read_clk = 0u64
+
+    c.ciat_reset_ta(clk)
+    c.ciat_reset_tb(clk)
+
+    c.sdr_valid = false
+    c.sdr_force_finish = false
+    c.sdr_delay = CIA_SDR_CNT0 | CIA_SDR_CNT1 | CIA_SDR_CNT2 | CIA_SDR_CNT3
+
+    c.sp_in_state = true
+    c.cnt_in_state = true
+    c.cnt_out_state = true
+
+    for i in 0..4u64 {
+        c.todalarm[i] = 0u8
+    }
+    c.todlatched = false
+    c.todstopped = true
+    c.c_cia[CIA_TOD_HR] = 1u8
+    for i in 0..4u64 {
+        c.todlatch[i] = c.c_cia[CIA_TOD_TEN + i]
+    }
+    c.todclk = clk + c.todticks
+    c.alarms.set(.Tod, c.todclk)
+    c.todtickcounter = 0u8
+
+    c.irqflags = 0u32
+    c.ack_irqflags = 0u32
+    c.new_irqflags = 0u32
+    c.irq_enabled = false
+
+    c.ifr_clock = 0u64
+    c.ifr_delay = 0u32
+
+    c.my_set_int(false, clk)
+
+    c.old_pa = 0xFFu8
+    c.old_pb = 0xFFu8
+
+    b.do_reset()
+    c.enabled = true
+
+    c.alarms.set(.Idle, clk + CIA_MAX_IDLE_CYCLES)
+    c.alarms.unset(.Ta)
+    c.alarms.unset(.Tb)
+    c.alarms.unset(.Sdr)
+}
+
+/// Dispatch every CIA alarm due at or before `clk`.
+@inline
+pub fn process_alarms<B: CiaBackend>(mut c: CiaCore, mut b: B, clk: u64) {
+    if clk >= c.alarms.next_clk {
+        c.clk = clk
+        while clk >= c.alarms.next_clk {
+            dispatch_next(mut c, mut b)
+        }
+    }
+}
+
+priv fn CiaCore.store_tod_bcd(mut c: CiaCore, rclk: u64, addr: u64, raw_byte: u8) {
+    let byte = raw_byte
+    if addr == CIA_TOD_HR {
+        byte &= 0x9Fu8
+        if (byte & 0x1Fu8) == 0x12u8 && (c.c_cia[CIA_CRB] & CIA_CRB_ALARM) == CIA_CRB_ALARM_TOD {
+            byte ^= 0x80u8
+        }
+    } else if addr == CIA_TOD_MIN || addr == CIA_TOD_SEC {
+        byte &= 0x7Fu8
+    } else if addr == CIA_TOD_TEN {
+        byte &= 0x0Fu8
+    }
+    let changed = false
+    if (c.c_cia[CIA_CRB] & CIA_CRB_ALARM_ALARM) != 0u8 {
+        let idx = addr - CIA_TOD_TEN
+        changed = c.todalarm[idx] != byte
+        c.todalarm[idx] = byte
+    } else {
+        if addr == CIA_TOD_TEN && c.todstopped {
+            c.todtickcounter = 0u8
+            c.todstopped = false
+        }
+        if addr == CIA_TOD_HR {
+            c.todstopped = true
+        }
+        changed = c.c_cia[addr] != byte
+        if changed {
+            c.c_cia[addr] = byte
+        }
+    }
+    if changed {
+        c.check_ciatodalarm(rclk)
+        c.cia_ifr_catchup(rclk)
+        c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+    }
+}
+
+/// Write a CIA register (`ciacore_store`, ciacore.c:779-1111).
+@overflow(wrap)
+pub fn store<B: CiaBackend>(mut c: CiaCore, mut b: B, addr_raw: u16, byte: u8) {
+    let addr = (addr_raw & 0x0Fu16).to_u64()
+    let rclk = c.clk - c.write_offset
+
+    run_pending_alarms(mut c, mut b, rclk)
+
+    match addr {
+        0u64 | 2u64 => {
+            c.c_cia[addr] = byte
+            let pa = c.c_cia[CIA_PRA] | ~c.c_cia[CIA_DDRA]
+            if pa != c.old_pa {
+                let pins = c.pins()
+                b.store_pa(c.clk, pa, pins)
+                c.old_pa = pa
+            }
+        }
+        1u64 | 3u64 => {
+            c.c_cia[addr] = byte
+            let _ = update_pb67(mut c, mut b, rclk)
+            if addr == CIA_PRB {
+                let pins = c.pins()
+                b.pulse_pc(rclk, pins)
+            }
+        }
+        4u64 => {
+            cia_update_ta(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            c.ciat_set_latchlo(true, byte)
+        }
+        6u64 => {
+            cia_update_tb(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            c.ciat_set_latchlo(false, byte)
+        }
+        5u64 => {
+            cia_update_ta(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            c.ciat_set_latchhi(true, byte)
+        }
+        7u64 => {
+            cia_update_tb(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            c.ciat_set_latchhi(false, byte)
+        }
+        8u64 | 9u64 | 10u64 | 11u64 => {
+            c.store_tod_bcd(rclk, addr, byte)
+        }
+        12u64 => {
+            if (c.c_cia[CIA_CRA] & CIA_CRA_SPMODE) == CIA_CRA_SPMODE_OUT {
+                c.schedule_sdr_alarm(rclk, CIA_SDR_SET1)
+            }
+            c.c_cia[addr] = byte
+        }
+        13u64 => {
+            cia_update_ta(mut c, mut b, rclk)
+            cia_update_tb(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CURRENT)
+
+            if (byte.to_u32() & CIA_IM_SET) != 0u32 {
+                c.c_cia[CIA_ICR] |= byte & 0x7Fu8
+            } else {
+                c.c_cia[CIA_ICR] &= ~(byte & 0x7Fu8)
+            }
+
+            if (c.irqflags & c.c_cia[CIA_ICR].to_u32() & 0x7Fu32) != 0u32 {
+                if !c.irq_enabled {
+                    if c.model != CIA_MODEL_6526 {
+                        if (c.ifr_delay & CIA_IRQ_READ1) == 0u32 {
+                            c.ifr_delay |= CIA_IRQ_RAISE0 | CIA_IRQ_D7SET0
+                        }
+                    } else {
+                        c.ifr_delay |= CIA_IRQ_RAISE1 | CIA_IRQ_D7SET1
+                    }
+                }
+            } else if c.model == CIA_MODEL_6526 && (c.ifr_delay & CIA_IRQ_ACK_1) != 0u32 {
+                c.ifr_delay &= ~(CIA_IRQ_RAISE0 | CIA_IRQ_D7SET0)
+            }
+
+            if (c.c_cia[CIA_ICR].to_u32() & CIA_IM_TA) != 0u32 {
+                c.ciat_set_alarm_ta()
+            }
+            if (c.c_cia[CIA_ICR].to_u32() & CIA_IM_TB) != 0u32 {
+                c.ciat_set_alarm_tb()
+            }
+
+            c.cia_ifr_current(rclk, CIA_IFR_NEXT)
+        }
+        14u64 => {
+            cia_update_ta(mut c, mut b, rclk)
+            if (byte & CIA_CR_START) != 0u8 && (c.c_cia[CIA_CRA] & CIA_CR_START) == 0u8 {
+                c.tat = 1u32
+            }
+            if ((byte ^ c.c_cia[CIA_CRA]) & CIA_CRA_SPMODE) != 0u8 {
+                c.strange_extra_sdr_flags(rclk, byte)
+                c.sr_bits = 0u32
+                c.sdr_valid = false
+                c.sdr_delay &= ~(ALL_SDR_TOGGLE_CNT | ALL_SDR_NOGGLE_CNT)
+                if !c.cnt_out_state {
+                    c.cnt_out_state = true
+                    b.set_cnt(rclk, true)
+                }
+            }
+            c.ciat_set_ctrl(true, byte)
+            c.c_cia[addr] = byte & 0xEFu8
+            if !update_pb67(mut c, mut b, rclk) {
+                c.cia_ifr_catchup(rclk)
+                c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            }
+        }
+        15u64 => {
+            if (byte & CIA_CR_START) != 0u8 && (c.c_cia[CIA_CRB] & CIA_CR_START) == 0u8 {
+                c.tbt = 1u32
+            }
+            cia_update_ta(mut c, mut b, rclk)
+            cia_update_tb(mut c, mut b, rclk)
+            if (byte & CIA_CRB_INMODE_TA) != 0u8 {
+                c.ciat_set_alarm_ta()
+                c.ciat_set_ctrl(false, byte | 0x20u8)
+            } else {
+                c.ciat_set_ctrl(false, byte)
+            }
+            c.c_cia[addr] = byte & 0xEFu8
+            if !update_pb67(mut c, mut b, rclk) {
+                c.cia_ifr_catchup(rclk)
+                c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            }
+        }
+        _ => {
+            c.c_cia[addr] = byte
+        }
+    }
+}
+
+/// Read a CIA register (`ciacore_read`, ciacore.c:1132-1347).
+@overflow(wrap)
+pub fn read<B: CiaBackend>(mut c: CiaCore, mut b: B, addr_raw: u16) -> u8 {
+    let addr = (addr_raw & 0x0Fu16).to_u64()
+    c.read_clk = c.clk
+    c.read_offset = 0u64
+    let rclk = c.clk
+
+    run_pending_alarms(mut c, mut b, rclk)
+
+    let out: u8 = match addr {
+        0u64 => {
+            let pins = c.pins()
+            b.read_pa(pins)
+        }
+        1u64 => {
+            let pins = c.pins()
+            let byte = b.read_pb(pins)
+            b.pulse_pc(rclk, pins)
+            if ((c.c_cia[CIA_CRA] | c.c_cia[CIA_CRB]) & CIA_CR_PBON) != 0u8 {
+                byte = fold_pb67(mut c, mut b, rclk, byte)
+            }
+            byte
+        }
+        4u64 | 5u64 => {
+            cia_update_ta(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            let t = c.ta.read_timer()
+            if addr == CIA_TAL { (t & 0xFFu16).to_u8() } else { (t >> 8u16).to_u8() }
+        }
+        6u64 | 7u64 => {
+            cia_update_tb(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            let t = c.tb.read_timer()
+            if addr == CIA_TBL { (t & 0xFFu16).to_u8() } else { (t >> 8u16).to_u8() }
+        }
+        8u64 | 9u64 | 10u64 | 11u64 => {
+            if !c.todlatched {
+                for i in 0..4u64 {
+                    c.todlatch[i] = c.c_cia[CIA_TOD_TEN + i]
+                }
+            }
+            if addr == CIA_TOD_TEN {
+                c.todlatched = false
+            }
+            if addr == CIA_TOD_HR {
+                c.todlatched = true
+            }
+            c.todlatch[addr - CIA_TOD_TEN]
+        }
+        12u64 => {
+            c.c_cia[CIA_SDR] = b.read_sdr(c.c_cia[CIA_SDR])
+            c.c_cia[CIA_SDR]
+        }
+        13u64 => {
+            cia_update_ta(mut c, mut b, rclk)
+            cia_update_tb(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CURRENT)
+
+            c.rdi = rclk
+            b.read_icr()
+            c.ciat_set_alarm_ta()
+            c.ciat_set_alarm_tb()
+
+            if (c.irqflags & CIA_IM_TBB) != 0u32 {
+                c.irqflags &= ~(CIA_IM_TBB | CIA_IM_TB)
+            }
+
+            let result: u32 = if c.model != CIA_MODEL_6526 {
+                if (c.ifr_delay & CIA_IRQ_RAISE0) != 0u32 && (c.irqflags & 0x1Fu32) != 0u32 {
+                    c.irqflags |= CIA_IM_SET
+                }
+                if (c.irqflags & 0x9Fu32) != 0u32 {
+                    c.ack_irqflags |= (c.irqflags & 0x9Fu32) | 0x80u32
+                }
+                c.ifr_delay |= CIA_IRQ_ACK1
+                c.ifr_delay &= ~(CIA_IRQ_RAISE0 | CIA_IRQ_D7SET0)
+                c.irqflags
+            } else {
+                c.ifr_delay |= CIA_IRQ_ACK1
+                c.ifr_delay &= ~CIA_IRQ_RAISE0
+                let r = c.irqflags
+                c.irqflags &= CIA_IM_SET
+                c.new_irqflags = 0u32
+                r
+            }
+
+            c.ifr_delay |= CIA_IRQ_READ0
+            c.my_set_int(false, rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_NEXT)
+            result.to_u8()
+        }
+        14u64 => {
+            cia_update_ta(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            (c.c_cia[CIA_CRA] & ~CIA_CR_START) | (if c.ta.is_running() { 1u8 } else { 0u8 })
+        }
+        15u64 => {
+            cia_update_tb(mut c, mut b, rclk)
+            c.cia_ifr_catchup(rclk)
+            c.cia_ifr_current(rclk, CIA_IFR_CUR_NXT)
+            (c.c_cia[CIA_CRB] & ~CIA_CR_START) | (if c.tb.is_running() { 1u8 } else { 0u8 })
+        }
+        _ => c.c_cia[addr],
+    }
+    c.last_read = out
+    out
+}
+
+/// Signal a falling edge on the CIA's `/FLAG` pin at `c.clk`.
+pub fn CiaCore.set_flag(mut c: CiaCore) {
+    let rclk = c.clk
+    c.cia_set_irq_flag(rclk, CIA_IM_FLG)
+    let idleclk = c.alarms.clk_of(.Idle)
+    if idleclk > rclk + 1u64 {
+        c.alarms.set(.Idle, rclk + 1u64)
+    }
+}

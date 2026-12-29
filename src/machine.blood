@@ -1,0 +1,63 @@
+// Top-level Commodore 64 machine owning the cycle-exact 6510 CPU, C64Bus
+// (RAM, ROMs, PLA banking, VIC-II, dual 6526 CIAs), and interrupt controller.
+
+namespace u64x
+
+pub struct C64Machine {
+    pub cpu: u64x.cpu.Cpu6510,
+    pub bus: u64x.bus.C64Bus,
+    pub int: u64x.cpu.IntStatus,
+}
+
+/// Create a fresh PAL C64 machine (load ROMs into `m.bus`, then call `m.cold_reset()`).
+pub fn C64Machine.new() -> C64Machine {
+    C64Machine {
+        cpu: u64x.cpu.Cpu6510.new(),
+        bus: u64x.bus.C64Bus.new(),
+        int: u64x.cpu.IntStatus.new(),
+    }
+}
+
+/// Cold-reset hardware state and start execution at the KERNAL reset vector (`$FFFC/$FFFD`).
+pub fn C64Machine.cold_reset(mut m: C64Machine) {
+    m.bus.reset_chips()
+    m.int.reset()
+    let lo = m.bus.read(0xFFFCu16).to_u16()
+    let hi = m.bus.read(0xFFFDu16).to_u16()
+    m.cpu.reset_to(lo | (hi << 8u16))
+}
+
+/// Execute one 6510 instruction (plus any pending interrupt/alarm prologue).
+@inline
+pub fn C64Machine.step(mut m: C64Machine) -> u64x.cpu.JamStatus {
+    u64x.cpu.execute(mut m.cpu, mut m.bus, mut m.int)
+}
+
+/// Advance the machine by at least `cycles` master clock cycles (stops early on JAM).
+pub fn C64Machine.run_cycles(mut m: C64Machine, cycles: u64) -> u64x.cpu.JamStatus {
+    let target = m.cpu.clk + cycles
+    while m.cpu.clk < target {
+        let st = u64x.cpu.execute(mut m.cpu, mut m.bus, mut m.int)
+        if st == .Jammed {
+            return .Jammed
+        }
+    }
+    .Ok
+}
+
+/// Advance the machine until the VIC-II completes and publishes the next frame.
+pub fn C64Machine.run_frame(mut m: C64Machine) -> u64x.cpu.JamStatus {
+    let start_frame = m.bus.vic.frame
+    while m.bus.vic.frame == start_frame {
+        let st = u64x.cpu.execute(mut m.cpu, mut m.bus, mut m.int)
+        if st == .Jammed {
+            return .Jammed
+        }
+    }
+    .Ok
+}
+
+/// Render the latest completed PAL frame (384x272 RGBA8888) into `out`.
+pub fn C64Machine.render_rgba(m: C64Machine, mut out: [u8]) {
+    m.bus.vic.render_rgba(mut out)
+}

@@ -1,0 +1,1217 @@
+// Cycle-exact VIC-II (viciisc) timing, fetch, BA steal, and register engine.
+//
+// Ported from TRX64 crates/trx64-core/src/vic.rs (GPL-3.0-or-later),
+// itself a 1:1 port of VICE viciisc/vicii-cycle.c, vicii-chip-model.c,
+// vicii-fetch.c, vicii-mem.c, and vicii-irq.c (GPL-2.0-or-later).
+
+namespace u64x.vic
+
+// Geometry & PAL defaults
+pub const FB_W: u64 = 520u64
+pub const FB_H: u64 = 312u64
+pub const FB_LEN: u64 = 162240u64 // 520 * 312
+pub const MAX_CYCLES_PER_LINE: u64 = 65u64
+pub const NUM_SPRITES: u64 = 8u64
+
+pub const PAL_CYCLES_PER_LINE: u16 = 63u16
+pub const PAL_LINES_PER_FRAME: u16 = 312u16
+pub const PAL_CLOCK_HZ: u32 = 985248u32
+pub const PAL_POWER_HZ: u32 = 50u32
+
+// PAL visible canvas crop inside the 520x312 draw buffer (VICE / TRX64)
+pub const PAL_CROP_X0: u64 = 104u64
+pub const PAL_CROP_Y0: u64 = 16u64
+pub const PAL_CROP_W: u64 = 384u64
+pub const PAL_CROP_H: u64 = 272u64
+pub const PAL_RGBA_LEN: u64 = 417792u64 // 384 * 272 * 4
+
+pub const FIRST_DMA_LINE: u16 = 0x30u16
+pub const LAST_DMA_LINE: u16 = 0xF7u16
+
+// VIC register offsets ($D000-$D03F)
+pub const R_CTRL1: u64 = 0x11u64
+pub const R_RASTER: u64 = 0x12u64
+pub const R_SP_ENABLE: u64 = 0x15u64
+pub const R_CTRL2: u64 = 0x16u64
+pub const R_SP_Y_EXP: u64 = 0x17u64
+pub const R_MEM_PTR: u64 = 0x18u64
+pub const R_IRQ_STATUS: u64 = 0x19u64
+pub const R_IRQ_MASK: u64 = 0x1Au64
+
+// IRQ status / mask bits ($D019 / $D01A)
+pub const IRQ_RASTER: u8 = 0x01u8
+pub const IRQ_SBCOLL: u8 = 0x02u8
+pub const IRQ_SSCOLL: u8 = 0x04u8
+pub const IRQ_LIGHTPEN: u8 = 0x08u8
+pub const IRQ_SUMMARY: u8 = 0x80u8
+
+// Compiled cycle-table bit layout (vicii-chip-model.h:33-218)
+const CHECK_BRD_L: u32 = 0x8000_0000u32
+const CHECK_BRD_R: u32 = 0x4000_0000u32
+const CHECK_BRD_CSEL: u32 = 0x2000_0000u32
+const CHECK_SPR_EXP_M: u32 = 0x1000_0000u32
+const CHECK_SPR_M: u32 = 0x0E00_0000u32
+const CHECK_SPR_DMA: u32 = 0x0200_0000u32
+const CHECK_SPR_DISP: u32 = 0x0400_0000u32
+const UPDATE_MCBASE: u32 = 0x0600_0000u32
+const CHECK_SPR_CRUNCH: u32 = 0x0800_0000u32
+const UPDATE_VC_M: u32 = 0x0100_0000u32
+const UPDATE_RC_M: u32 = 0x0080_0000u32
+const VISIBLE_M: u32 = 0x0040_0000u32
+const XPOS_M: u32 = 0x003F_0000u32
+const XPOS_B: u32 = 16u32
+const PHI2_FETCH_C_M: u32 = 0x0000_8000u32
+const PHI1_SPR_NUM_M: u32 = 0x0000_7000u32
+const PHI1_SPR_NUM_B: u32 = 12u32
+const PHI1_TYPE_M: u32 = 0x0000_0E00u32
+const PHI1_IDLE: u32 = 0x0000_0000u32
+const PHI1_REFRESH: u32 = 0x0000_0200u32
+const PHI1_FETCH_G: u32 = 0x0000_0400u32
+const PHI1_SPR_PTR: u32 = 0x0000_0600u32
+const PHI1_SPR_DMA1: u32 = 0x0000_0800u32
+const FETCH_BA_M: u32 = 0x0000_0100u32
+const SPRITE_BA_MASK_M: u32 = 0x0000_00FFu32
+
+// Colodore palette (VICE colodore.vpl), packed as R, G, B triplets (48 bytes)
+pub const COLODORE_RGB: [u8; 48] = [
+    0x00u8, 0x00u8, 0x00u8, // 0 black
+    0xFFu8, 0xFFu8, 0xFFu8, // 1 white
+    0x96u8, 0x28u8, 0x2Eu8, // 2 red
+    0x5Bu8, 0xD6u8, 0xCEu8, // 3 cyan
+    0x9Fu8, 0x2Du8, 0xADu8, // 4 purple
+    0x41u8, 0xB9u8, 0x36u8, // 5 green
+    0x27u8, 0x24u8, 0xC4u8, // 6 blue
+    0xEFu8, 0xF3u8, 0x47u8, // 7 yellow
+    0x9Fu8, 0x48u8, 0x15u8, // 8 orange
+    0x5Eu8, 0x35u8, 0x00u8, // 9 brown
+    0xDAu8, 0x5Fu8, 0x66u8, // 10 light red
+    0x47u8, 0x47u8, 0x47u8, // 11 dark grey
+    0x78u8, 0x78u8, 0x78u8, // 12 mid grey
+    0x91u8, 0xFFu8, 0x84u8, // 13 light green
+    0x68u8, 0x64u8, 0xFFu8, // 14 light blue
+    0xAEu8, 0xAEu8, 0xAEu8, // 15 light grey
+]
+
+// =============================================================================
+// Cycle-flag accessors (vicii-chip-model.h)
+// =============================================================================
+
+@inline
+priv fn cycle_get_sprite_ba_mask(flags: u32) -> u8 {
+    (flags & SPRITE_BA_MASK_M).to_u8()
+}
+
+@inline
+priv fn cycle_is_fetch_ba(flags: u32) -> bool {
+    (flags & FETCH_BA_M) != 0u32
+}
+
+@inline
+priv fn cycle_is_sprite_ptr_dma0(flags: u32) -> bool {
+    (flags & PHI1_TYPE_M) == PHI1_SPR_PTR
+}
+
+@inline
+priv fn cycle_is_sprite_dma1_dma2(flags: u32) -> bool {
+    (flags & PHI1_TYPE_M) == PHI1_SPR_DMA1
+}
+
+@inline
+priv fn cycle_get_sprite_num(flags: u32) -> u64 {
+    ((flags & PHI1_SPR_NUM_M) >> PHI1_SPR_NUM_B).to_u64()
+}
+
+@inline
+priv fn cycle_is_refresh(flags: u32) -> bool {
+    (flags & PHI1_TYPE_M) == PHI1_REFRESH
+}
+
+@inline
+priv fn cycle_is_fetch_g(flags: u32) -> bool {
+    (flags & PHI1_TYPE_M) == PHI1_FETCH_G
+}
+
+@inline
+priv fn cycle_may_fetch_c(flags: u32) -> bool {
+    (flags & PHI2_FETCH_C_M) != 0u32
+}
+
+@inline
+priv fn cycle_is_visible(flags: u32) -> bool {
+    (flags & VISIBLE_M) != 0u32
+}
+
+@inline
+priv fn cycle_get_xpos(flags: u32) -> u16 {
+    (((flags & XPOS_M) >> XPOS_B) << 3u32).to_u16()
+}
+
+@inline
+priv fn cycle_is_update_vc(flags: u32) -> bool {
+    (flags & UPDATE_VC_M) != 0u32
+}
+
+@inline
+priv fn cycle_is_update_rc(flags: u32) -> bool {
+    (flags & UPDATE_RC_M) != 0u32
+}
+
+@inline
+priv fn cycle_is_check_spr_crunch(flags: u32) -> bool {
+    (flags & CHECK_SPR_M) == CHECK_SPR_CRUNCH
+}
+
+@inline
+priv fn cycle_is_update_mcbase(flags: u32) -> bool {
+    (flags & CHECK_SPR_M) == UPDATE_MCBASE
+}
+
+@inline
+priv fn cycle_is_check_spr_exp(flags: u32) -> bool {
+    (flags & CHECK_SPR_EXP_M) != 0u32
+}
+
+@inline
+priv fn cycle_is_check_spr_dma(flags: u32) -> bool {
+    (flags & CHECK_SPR_M) == CHECK_SPR_DMA
+}
+
+@inline
+priv fn cycle_is_check_spr_disp(flags: u32) -> bool {
+    (flags & CHECK_SPR_M) == CHECK_SPR_DISP
+}
+
+@inline
+priv fn cycle_is_check_border_l(flags: u32, csel: bool) -> bool {
+    if (flags & CHECK_BRD_L) != 0u32 {
+        if (flags & CHECK_BRD_CSEL) != 0u32 { csel } else { !csel }
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn cycle_is_check_border_r(flags: u32, csel: bool) -> bool {
+    if (flags & CHECK_BRD_R) != 0u32 {
+        if (flags & CHECK_BRD_CSEL) != 0u32 { csel } else { !csel }
+    } else {
+        false
+    }
+}
+
+// =============================================================================
+// Compiled PAL 63-cycle table (PORT OF vicii-chip-model.c cycle_tab_pal)
+// =============================================================================
+
+priv fn pack_entry(xpos_phi1: u32, phi1_type: u32, spr_num: u32, fetch_c: bool, ba_fetch: bool, spr_ba: u32, extra: u32) -> u32 {
+    let e: u32 = (spr_ba & SPRITE_BA_MASK_M)
+        | (if ba_fetch { FETCH_BA_M } else { 0u32 })
+        | phi1_type
+        | ((spr_num & 7u32) << PHI1_SPR_NUM_B)
+        | (if fetch_c { PHI2_FETCH_C_M | VISIBLE_M } else { 0u32 })
+        | (((xpos_phi1 >> 3u32) << XPOS_B) & XPOS_M)
+        | extra
+    e
+}
+
+/// Build the 63-cycle PAL VIC-II (6569) cycle table matching VICE `cycle_tab_pal`.
+pub fn build_pal_cycle_table() -> [u32; 65] {
+    let t: [u32; 65] = [0u32; 65]
+    // Cycles 1..10 (indices 0..9): sprites 3..7 pointers + DMA
+    t[0u64] = pack_entry(0x194u32, PHI1_SPR_PTR, 3u32, false, false, (1u32 << 3u32) | (1u32 << 4u32), 0u32)
+    t[1u64] = pack_entry(0x19Cu32, PHI1_SPR_DMA1, 3u32, false, false, (1u32 << 3u32) | (1u32 << 4u32) | (1u32 << 5u32), 0u32)
+    t[2u64] = pack_entry(0x1A4u32, PHI1_SPR_PTR, 4u32, false, false, (1u32 << 4u32) | (1u32 << 5u32), 0u32)
+    t[3u64] = pack_entry(0x1ACu32, PHI1_SPR_DMA1, 4u32, false, false, (1u32 << 4u32) | (1u32 << 5u32) | (1u32 << 6u32), 0u32)
+    t[4u64] = pack_entry(0x1B4u32, PHI1_SPR_PTR, 5u32, false, false, (1u32 << 5u32) | (1u32 << 6u32), 0u32)
+    t[5u64] = pack_entry(0x1BCu32, PHI1_SPR_DMA1, 5u32, false, false, (1u32 << 5u32) | (1u32 << 6u32) | (1u32 << 7u32), 0u32)
+    t[6u64] = pack_entry(0x1C4u32, PHI1_SPR_PTR, 6u32, false, false, (1u32 << 6u32) | (1u32 << 7u32), 0u32)
+    t[7u64] = pack_entry(0x1CCu32, PHI1_SPR_DMA1, 6u32, false, false, (1u32 << 6u32) | (1u32 << 7u32), 0u32)
+    t[8u64] = pack_entry(0x1D4u32, PHI1_SPR_PTR, 7u32, false, false, 1u32 << 7u32, 0u32)
+    t[9u64] = pack_entry(0x1DCu32, PHI1_SPR_DMA1, 7u32, false, false, 1u32 << 7u32, 0u32)
+    // Cycles 11..15 (indices 10..14): DRAM refresh + BA fetch start + VC update + crunch
+    t[10u64] = pack_entry(0x1E4u32, PHI1_REFRESH, 0u32, false, false, 0u32, 0u32)
+    t[11u64] = pack_entry(0x1ECu32, PHI1_REFRESH, 0u32, false, true, 0u32, 0u32)
+    t[12u64] = pack_entry(0x1F4u32, PHI1_REFRESH, 0u32, false, true, 0u32, 0u32)
+    t[13u64] = pack_entry(0x004u32, PHI1_REFRESH, 0u32, false, true, 0u32, UPDATE_VC_M)
+    t[14u64] = pack_entry(0x00Cu32, PHI1_REFRESH, 0u32, true, true, 0u32, CHECK_SPR_CRUNCH)
+    // Cycles 16..54 (indices 15..53): FetchG + FetchC + BA_FETCH
+    t[15u64] = pack_entry(0x014u32, PHI1_FETCH_G, 0u32, true, true, 0u32, UPDATE_MCBASE)
+    t[16u64] = pack_entry(0x01Cu32, PHI1_FETCH_G, 0u32, true, true, 0u32, CHECK_BRD_L | CHECK_BRD_CSEL)
+    t[17u64] = pack_entry(0x024u32, PHI1_FETCH_G, 0u32, true, true, 0u32, CHECK_BRD_L)
+    for idx in 18..54u64 {
+        let xpos: u32 = 0x02Cu32 + ((idx - 18u64).to_u32() * 8u32)
+        t[idx] = pack_entry(xpos, PHI1_FETCH_G, 0u32, true, true, 0u32, 0u32)
+    }
+    // Cycles 55..63 (indices 54..62): right border, sprite DMA/EXP/DISP, RC update, sprites 0..2
+    t[54u64] = pack_entry(0x14Cu32, PHI1_FETCH_G, 0u32, false, false, 1u32 << 0u32, CHECK_SPR_DMA)
+    t[55u64] = pack_entry(0x154u32, PHI1_IDLE, 0u32, false, false, 1u32 << 0u32, CHECK_SPR_DMA | CHECK_BRD_R | CHECK_SPR_EXP_M)
+    t[56u64] = pack_entry(0x15Cu32, PHI1_IDLE, 0u32, false, false, (1u32 << 0u32) | (1u32 << 1u32), CHECK_BRD_R | CHECK_BRD_CSEL)
+    t[57u64] = pack_entry(0x164u32, PHI1_SPR_PTR, 0u32, false, false, (1u32 << 0u32) | (1u32 << 1u32), CHECK_SPR_DISP | UPDATE_RC_M)
+    t[58u64] = pack_entry(0x16Cu32, PHI1_SPR_DMA1, 0u32, false, false, (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32), 0u32)
+    t[59u64] = pack_entry(0x174u32, PHI1_SPR_PTR, 1u32, false, false, (1u32 << 1u32) | (1u32 << 2u32), 0u32)
+    t[60u64] = pack_entry(0x17Cu32, PHI1_SPR_DMA1, 1u32, false, false, (1u32 << 1u32) | (1u32 << 2u32) | (1u32 << 3u32), 0u32)
+    t[61u64] = pack_entry(0x184u32, PHI1_SPR_PTR, 2u32, false, false, (1u32 << 2u32) | (1u32 << 3u32), 0u32)
+    t[62u64] = pack_entry(0x18Cu32, PHI1_SPR_DMA1, 2u32, false, false, (1u32 << 2u32) | (1u32 << 3u32) | (1u32 << 4u32), 0u32)
+    t
+}
+
+// =============================================================================
+// Video model & Sprite state
+// =============================================================================
+
+@derive(Copy, Eq)
+pub struct VideoModel {
+    pub cycles_per_line: u16,
+    pub lines_per_frame: u16,
+    pub clock_hz: u32,
+    pub power_hz: u32,
+    pub color_latency: bool,
+}
+
+pub fn VideoModel.pal_6569() -> VideoModel {
+    VideoModel {
+        cycles_per_line: PAL_CYCLES_PER_LINE,
+        lines_per_frame: PAL_LINES_PER_FRAME,
+        clock_hz: PAL_CLOCK_HZ,
+        power_hz: PAL_POWER_HZ,
+        color_latency: true,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Sprite {
+    pub x: u16,
+    pub pointer: u8,
+    pub data: u32,
+    pub mc: u8,
+    pub mcbase: u8,
+    pub exp_flop: u8,
+}
+
+pub fn Sprite.new() -> Sprite {
+    Sprite { x: 0u16, pointer: 0u8, data: 0u32, mc: 0u8, mcbase: 0u8, exp_flop: 1u8 }
+}
+
+// =============================================================================
+// VicII state (viciisc)
+// =============================================================================
+
+pub struct VicII {
+    pub regs: [u8; 64],
+    pub raster_cycle: u16,
+    pub cycle_flags: u32,
+    pub raster_line: u16,
+    pub start_of_frame: bool,
+
+    pub irq_status: u8,
+    pub raster_irq_line: u16,
+    pub raster_irq_triggered: bool,
+
+    pub ysmooth: u8,
+    pub allow_bad_lines: bool,
+    pub bad_line: bool,
+
+    pub idle_state: bool,
+    pub vcbase: u16,
+    pub vc: u16,
+    pub rc: u8,
+    pub vmli: u16,
+
+    pub reg11_delay: u8,
+    pub prefetch_cycles: u8,
+
+    pub sprite_display_bits: u8,
+    pub sprite_dma: u8,
+    pub sprite: [Sprite; 8],
+
+    pub sprite_sprite_collisions: u8,
+    pub sprite_background_collisions: u8,
+    pub clear_collisions: u8,
+
+    pub vborder: bool,
+    pub set_vborder: bool,
+    pub main_border: bool,
+
+    pub refresh_counter: u8,
+    pub last_read_phi1: u8,
+    pub last_bus_phi2: u8,
+
+    pub frame: u64,
+    pub irq_line: bool,
+    pub ba_low_flag: bool,
+
+    // Per-cycle fetch buffers
+    pub gbuf: u8,
+    pub vbuf: [u8; 40],
+    pub cbuf: [u8; 40],
+    pub color_latency: bool,
+
+    // Per-cycle pixel pipeline state (vicii-draw-cycle.c)
+    priv gbuf_pipe0_reg: u8,
+    priv cbuf_pipe0_reg: u8,
+    priv vbuf_pipe0_reg: u8,
+    priv gbuf_pipe1_reg: u8,
+    priv cbuf_pipe1_reg: u8,
+    priv vbuf_pipe1_reg: u8,
+    priv xscroll_pipe: u8,
+    priv vmode11_pipe: u8,
+    priv vmode16_pipe: u8,
+    priv vmode16_pipe2: u8,
+    priv gbuf_reg: u8,
+    priv gbuf_mc_flop: u8,
+    priv gbuf_pixel_reg: u8,
+    priv cbuf_reg: u8,
+    priv vbuf_reg: u8,
+    priv dmli: u64,
+    priv sprite_x_pipe: [u16; 8],
+    priv sprite_pri_bits: u8,
+    priv sprite_mc_bits: u8,
+    priv sprite_expx_bits: u8,
+    priv sprite_pending_bits: u8,
+    priv sprite_active_bits: u8,
+    priv sprite_halt_bits: u8,
+    priv sbuf_reg: [u32; 8],
+    priv sbuf_pixel_reg: [u8; 8],
+    priv sbuf_expx_flops: u8,
+    priv sbuf_mc_flops: u8,
+    priv border_state: u8,
+    priv render_buffer: [u8; 8],
+    priv pri_buffer: [u8; 8],
+    priv pixel_buffer: [u8; 8],
+    priv cregs: [u8; 47],
+    priv draw_last_color_reg: u8,
+    priv draw_last_color_value: u8,
+    priv cycle_flags_pipe: u32,
+    pub last_color_reg: u8,
+    pub last_color_value: u8,
+
+    // Double-buffered 520x312 palette-index framebuffers (swapped in O(1) at frame end)
+    pub dbuf: Vec<u8>,
+    pub displayed: Vec<u8>,
+    priv dbuf_offset: u64,
+    priv dbuf_line: u64,
+
+    // Timing geometry
+    priv cycle_table: [u32; 65],
+    pub cycles_per_line: u16,
+    pub screen_height: u16,
+}
+
+/// Construct a power-on PAL 6569 VIC-II.
+pub fn VicII.new() -> VicII {
+    VicII.new_with_model(VideoModel.pal_6569())
+}
+
+pub fn VicII.new_with_model(model: VideoModel) -> VicII {
+    let cregs: [u8; 47] = [0u8; 47]
+    for i in 0..16u64 {
+        cregs[i] = i.to_u8()
+    }
+    VicII {
+        regs: [0u8; 64],
+        raster_cycle: 0u16,
+        cycle_flags: 0u32,
+        raster_line: 0u16,
+        start_of_frame: false,
+        irq_status: 0u8,
+        raster_irq_line: 0u16,
+        raster_irq_triggered: false,
+        ysmooth: 0u8,
+        allow_bad_lines: false,
+        bad_line: false,
+        idle_state: false,
+        vcbase: 0u16,
+        vc: 0u16,
+        rc: 0u8,
+        vmli: 0u16,
+        reg11_delay: 0u8,
+        prefetch_cycles: 0u8,
+        sprite_display_bits: 0u8,
+        sprite_dma: 0u8,
+        sprite: [Sprite.new(); 8],
+        sprite_sprite_collisions: 0u8,
+        sprite_background_collisions: 0u8,
+        clear_collisions: 0u8,
+        vborder: true,
+        set_vborder: true,
+        main_border: true,
+        refresh_counter: 0xFFu8,
+        last_read_phi1: 0u8,
+        last_bus_phi2: 0xFFu8,
+        frame: 0u64,
+        irq_line: false,
+        ba_low_flag: false,
+        gbuf: 0u8,
+        vbuf: [0u8; 40],
+        cbuf: [0u8; 40],
+        color_latency: model.color_latency,
+        gbuf_pipe0_reg: 0u8,
+        cbuf_pipe0_reg: 0u8,
+        vbuf_pipe0_reg: 0u8,
+        gbuf_pipe1_reg: 0u8,
+        cbuf_pipe1_reg: 0u8,
+        vbuf_pipe1_reg: 0u8,
+        xscroll_pipe: 0u8,
+        vmode11_pipe: 0u8,
+        vmode16_pipe: 0u8,
+        vmode16_pipe2: 0u8,
+        gbuf_reg: 0u8,
+        gbuf_mc_flop: 0u8,
+        gbuf_pixel_reg: 0u8,
+        cbuf_reg: 0u8,
+        vbuf_reg: 0u8,
+        dmli: 0u64,
+        sprite_x_pipe: [0u16; 8],
+        sprite_pri_bits: 0u8,
+        sprite_mc_bits: 0u8,
+        sprite_expx_bits: 0u8,
+        sprite_pending_bits: 0u8,
+        sprite_active_bits: 0u8,
+        sprite_halt_bits: 0u8,
+        sbuf_reg: [0u32; 8],
+        sbuf_pixel_reg: [0u8; 8],
+        sbuf_expx_flops: 0u8,
+        sbuf_mc_flops: 0u8,
+        border_state: 0u8,
+        render_buffer: [0u8; 8],
+        pri_buffer: [0u8; 8],
+        pixel_buffer: [0u8; 8],
+        cregs,
+        draw_last_color_reg: 0xFFu8,
+        draw_last_color_value: 0u8,
+        cycle_flags_pipe: 0u32,
+        last_color_reg: 0xFFu8,
+        last_color_value: 0u8,
+        dbuf: Vec.filled<u8>(FB_LEN, 0u8),
+        displayed: Vec.filled<u8>(FB_LEN, 0u8),
+        dbuf_offset: 0u64,
+        dbuf_line: 0u64,
+        cycle_table: build_pal_cycle_table(),
+        cycles_per_line: model.cycles_per_line,
+        screen_height: model.lines_per_frame,
+    }
+}
+
+/// Reset VIC-II registers and pipeline state in place (zero allocation).
+pub fn VicII.reset(mut v: VicII) {
+    for i in 0..64u64 { v.regs[i] = 0u8 }
+    v.raster_cycle = 0u16
+    v.cycle_flags = 0u32
+    v.raster_line = 0u16
+    v.start_of_frame = false
+    v.irq_status = 0u8
+    v.raster_irq_line = 0u16
+    v.raster_irq_triggered = false
+    v.ysmooth = 0u8
+    v.allow_bad_lines = false
+    v.bad_line = false
+    v.idle_state = false
+    v.vcbase = 0u16
+    v.vc = 0u16
+    v.rc = 0u8
+    v.vmli = 0u16
+    v.reg11_delay = 0u8
+    v.prefetch_cycles = 0u8
+    v.sprite_display_bits = 0u8
+    v.sprite_dma = 0u8
+    for i in 0..8u64 { v.sprite[i] = Sprite.new() }
+    v.sprite_sprite_collisions = 0u8
+    v.sprite_background_collisions = 0u8
+    v.clear_collisions = 0u8
+    v.vborder = true
+    v.set_vborder = true
+    v.main_border = true
+    v.refresh_counter = 0xFFu8
+    v.last_read_phi1 = 0u8
+    v.last_bus_phi2 = 0xFFu8
+    v.frame = 0u64
+    v.irq_line = false
+    v.ba_low_flag = false
+    v.gbuf = 0u8
+    for i in 0..40u64 {
+        v.vbuf[i] = 0u8
+        v.cbuf[i] = 0u8
+    }
+    v.gbuf_pipe0_reg = 0u8
+    v.cbuf_pipe0_reg = 0u8
+    v.vbuf_pipe0_reg = 0u8
+    v.gbuf_pipe1_reg = 0u8
+    v.cbuf_pipe1_reg = 0u8
+    v.vbuf_pipe1_reg = 0u8
+    v.xscroll_pipe = 0u8
+    v.vmode11_pipe = 0u8
+    v.vmode16_pipe = 0u8
+    v.vmode16_pipe2 = 0u8
+    v.gbuf_reg = 0u8
+    v.gbuf_mc_flop = 0u8
+    v.gbuf_pixel_reg = 0u8
+    v.cbuf_reg = 0u8
+    v.vbuf_reg = 0u8
+    v.dmli = 0u64
+    for i in 0..8u64 {
+        v.sprite_x_pipe[i] = 0u16
+        v.sbuf_reg[i] = 0u32
+        v.sbuf_pixel_reg[i] = 0u8
+        v.render_buffer[i] = 0u8
+        v.pri_buffer[i] = 0u8
+        v.pixel_buffer[i] = 0u8
+    }
+    v.sprite_pri_bits = 0u8
+    v.sprite_mc_bits = 0u8
+    v.sprite_expx_bits = 0u8
+    v.sprite_pending_bits = 0u8
+    v.sprite_active_bits = 0u8
+    v.sprite_halt_bits = 0u8
+    v.sbuf_expx_flops = 0u8
+    v.sbuf_mc_flops = 0u8
+    v.border_state = 0u8
+    for i in 0..47u64 {
+        v.cregs[i] = if i < 16u64 { i.to_u8() } else { 0u8 }
+    }
+    v.draw_last_color_reg = 0xFFu8
+    v.draw_last_color_value = 0u8
+    v.cycle_flags_pipe = 0u32
+    v.last_color_reg = 0xFFu8
+    v.last_color_value = 0u8
+    v.dbuf_offset = 0u64
+    v.dbuf_line = 0u64
+    for i in 0..FB_LEN {
+        v.dbuf[i] = 0u8
+        v.displayed[i] = 0u8
+    }
+}
+
+// =============================================================================
+// VIC memory port reads (vicii-fetch.c:50-214)
+// =============================================================================
+
+@overflow(wrap)
+@inline
+priv fn vic_phi1_read(ram: [u8], char_rom: [u8], vbank: u16, addr: u16) -> u8 {
+    let a = addr + vbank
+    if (a & 0x7000u16) == 0x1000u16 && char_rom.len() == 4096u64 {
+        char_rom[(a & 0x0FFFu16).to_u64()]
+    } else {
+        ram[a.to_u64()]
+    }
+}
+
+@inline
+priv fn vic_color_read(color_ram: [u8], vc: u16) -> u8 {
+    color_ram[(vc & 0x03FFu16).to_u64()] & 0x0Fu8
+}
+
+// =============================================================================
+// IRQ helpers (vicii-irq.c)
+// =============================================================================
+
+@inline
+priv fn VicII.irq_set_line(mut v: VicII) {
+    if (v.irq_status & v.regs[R_IRQ_MASK]) != 0u8 {
+        v.irq_status |= IRQ_SUMMARY
+        v.irq_line = true
+    } else {
+        v.irq_status &= 0x7Fu8
+        v.irq_line = false
+    }
+}
+
+@inline
+priv fn VicII.irq_raster_trigger(mut v: VicII) {
+    if (v.irq_status & IRQ_RASTER) == 0u8 {
+        v.irq_status |= IRQ_RASTER
+        v.irq_set_line()
+    }
+}
+
+@inline
+priv fn VicII.irq_sbcoll_set(mut v: VicII) {
+    v.irq_status |= IRQ_SBCOLL
+    v.irq_set_line()
+}
+
+@inline
+priv fn VicII.irq_sscoll_set(mut v: VicII) {
+    v.irq_status |= IRQ_SSCOLL
+    v.irq_set_line()
+}
+
+// =============================================================================
+// Per-cycle helpers & memory fetches (vicii-cycle.c + vicii-fetch.c)
+// =============================================================================
+
+@inline
+priv fn VicII.check_badline(mut v: VicII) {
+    if (v.raster_line & 7u16) == v.ysmooth.to_u16() {
+        v.bad_line = true
+        v.idle_state = false
+    } else {
+        v.bad_line = false
+    }
+}
+
+@inline
+priv fn VicII.check_sprite_display(mut v: VicII) {
+    let enable = v.regs[R_SP_ENABLE]
+    let b: u8 = 1u8
+    for i in 0..NUM_SPRITES {
+        let y = v.regs[i * 2u64 + 1u64]
+        v.sprite[i].mc = v.sprite[i].mcbase
+        if (v.sprite_dma & b) != 0u8 {
+            if (enable & b) != 0u8 && y.to_u16() == (v.raster_line & 0xFFu16) {
+                v.sprite_display_bits |= b
+            }
+        } else {
+            v.sprite_display_bits &= ~b
+        }
+        b = b << 1u8
+    }
+}
+
+@inline
+priv fn VicII.sprite_mcbase_update(mut v: VicII) {
+    for i in 0..NUM_SPRITES {
+        if v.sprite[i].exp_flop != 0u8 {
+            v.sprite[i].mcbase = v.sprite[i].mc
+            if v.sprite[i].mcbase == 63u8 {
+                v.sprite_dma &= ~(1u8 << i.to_u8())
+            }
+        }
+    }
+}
+
+@inline
+priv fn VicII.check_exp(mut v: VicII) {
+    let y_exp = v.regs[R_SP_Y_EXP]
+    let b: u8 = 1u8
+    for i in 0..NUM_SPRITES {
+        if (v.sprite_dma & b) != 0u8 && (y_exp & b) != 0u8 {
+            v.sprite[i].exp_flop ^= 1u8
+        }
+        b = b << 1u8
+    }
+}
+
+@inline
+priv fn VicII.check_sprite_dma(mut v: VicII) {
+    let enable = v.regs[R_SP_ENABLE]
+    let b: u8 = 1u8
+    for i in 0..NUM_SPRITES {
+        let y = v.regs[i * 2u64 + 1u64]
+        if (enable & b) != 0u8 && y.to_u16() == (v.raster_line & 0xFFu16) && (v.sprite_dma & b) == 0u8 {
+            v.sprite_dma |= b
+            v.sprite[i].mcbase = 0u8
+            v.sprite[i].exp_flop = 1u8
+        }
+        b = b << 1u8
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn VicII.start_of_frame_reset(mut v: VicII) {
+    v.start_of_frame = false
+    v.raster_line = 0u16
+    v.refresh_counter = 0xFFu8
+    v.allow_bad_lines = false
+    v.vcbase = 0u16
+    v.vc = 0u16
+    v.frame += 1u64
+    // O(1) pointer swap: publish completed `dbuf` into `displayed` with zero allocation.
+    let finished = std.mem.take(mut v.dbuf)
+    v.dbuf = std.mem.replace(mut v.displayed, move finished)
+}
+
+@overflow(wrap)
+@inline
+priv fn VicII.end_of_line(mut v: VicII) {
+    if v.raster_line == (v.screen_height - 1u16) {
+        v.start_of_frame = true
+    }
+}
+
+@inline
+priv fn VicII.start_of_line(mut v: VicII) {
+    if v.raster_line == FIRST_DMA_LINE && !v.allow_bad_lines && (v.regs[R_CTRL1] & 0x10u8) != 0u8 {
+        v.allow_bad_lines = true
+    }
+    if v.raster_line == LAST_DMA_LINE {
+        v.allow_bad_lines = false
+    }
+    v.bad_line = false
+}
+
+@inline
+priv fn VicII.check_vborder_top(mut v: VicII, line: u16) {
+    let start: u16 = if (v.regs[R_CTRL1] & 0x08u8) != 0u8 { 0x33u16 } else { 0x37u16 }
+    if line == start && (v.regs[R_CTRL1] & 0x10u8) != 0u8 {
+        v.vborder = false
+        v.set_vborder = false
+    }
+}
+
+@inline
+priv fn VicII.check_vborder_bottom(mut v: VicII, line: u16) {
+    let stop: u16 = if (v.regs[R_CTRL1] & 0x08u8) != 0u8 { 0xFBu16 } else { 0xF7u16 }
+    if line == stop {
+        v.set_vborder = true
+    }
+}
+
+@inline
+priv fn VicII.check_hborder(mut v: VicII) {
+    let csel = (v.regs[R_CTRL2] & 0x08u8) != 0u8
+    if cycle_is_check_border_l(v.cycle_flags, csel) {
+        v.check_vborder_bottom(v.raster_line)
+        v.vborder = v.set_vborder
+        if !v.vborder {
+            v.main_border = false
+        }
+    }
+    if cycle_is_check_border_r(v.cycle_flags, csel) {
+        v.main_border = true
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn VicII.v_fetch_addr(v: VicII, offset: u16) -> u16 {
+    ((v.regs[R_MEM_PTR].to_u16() & 0xF0u16) << 6u16) + offset
+}
+
+@overflow(wrap)
+@inline
+priv fn VicII.g_fetch_addr(v: VicII, mode: u8) -> u16 {
+    let a: u16 = if (mode & 0x20u8) != 0u8 {
+        ((v.vc << 3u16) | v.rc.to_u16()) | ((v.regs[R_MEM_PTR].to_u16() & 0x08u16) << 10u16)
+    } else {
+        ((v.vbuf[v.vmli.to_u64()].to_u16() << 3u16) | v.rc.to_u16()) | ((v.regs[R_MEM_PTR].to_u16() & 0x0Eu16) << 10u16)
+    }
+    if (mode & 0x40u8) != 0u8 {
+        a & 0x39FFu16
+    } else {
+        a
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn VicII.fetch_sprites_phi2(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vbank: u16) {
+    if cycle_is_sprite_ptr_dma0(flags) {
+        let i = cycle_get_sprite_num(flags)
+        let sprdata: u32 = v.last_bus_phi2.to_u32()
+        if (v.sprite_dma & (1u8 << i.to_u8())) != 0u8 {
+            if v.prefetch_cycles == 0u8 {
+                let addr = (v.sprite[i].pointer.to_u16() << 6u16) + v.sprite[i].mc.to_u16()
+                sprdata = vic_phi1_read(ram, char_rom, vbank, addr).to_u32()
+            }
+            v.sprite[i].mc = (v.sprite[i].mc + 1u8) & 0x3Fu8
+        }
+        v.sprite[i].data = (v.sprite[i].data & 0x00FFFFu32) | (sprdata << 16u32)
+    }
+    if cycle_is_sprite_dma1_dma2(flags) {
+        let i = cycle_get_sprite_num(flags)
+        let sprdata: u32 = v.last_bus_phi2.to_u32()
+        if (v.sprite_dma & (1u8 << i.to_u8())) != 0u8 {
+            if v.prefetch_cycles == 0u8 {
+                let addr = (v.sprite[i].pointer.to_u16() << 6u16) + v.sprite[i].mc.to_u16()
+                sprdata = vic_phi1_read(ram, char_rom, vbank, addr).to_u32()
+            }
+            v.sprite[i].mc = (v.sprite[i].mc + 1u8) & 0x3Fu8
+        }
+        v.sprite[i].data = (v.sprite[i].data & 0xFFFF00u32) | sprdata
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn VicII.fetch_phi1(mut v: VicII, flags: u32, ram: [u8], char_rom: [u8], vbank: u16) {
+    if cycle_is_fetch_g(flags) {
+        if !v.idle_state {
+            let addr: u16 = if v.color_latency {
+                let mode = v.regs[R_CTRL1] | (v.reg11_delay & 0x20u8)
+                let a = v.g_fetch_addr(mode)
+                if ((v.regs[R_CTRL1] ^ v.reg11_delay) & 0x20u8) != 0u8 {
+                    let addr_from = v.g_fetch_addr(v.reg11_delay)
+                    let addr_to = v.g_fetch_addr(v.regs[R_CTRL1])
+                    if (addr_from & 0x7000u16) != 0x1000u16 && (addr_to & 0x7000u16) == 0x1000u16 {
+                        a = (addr_from & 0xFFu16) | (addr_to & 0x3F00u16)
+                    }
+                }
+                a
+            } else {
+                v.g_fetch_addr(v.reg11_delay)
+            }
+            let data = vic_phi1_read(ram, char_rom, vbank, addr)
+            v.gbuf = data
+            v.vmli += 1u16
+            v.vc = (v.vc + 1u16) & 0x3FFu16
+            v.last_read_phi1 = data
+        } else {
+            let reg11 = if v.color_latency { v.regs[R_CTRL1] } else { v.reg11_delay }
+            let addr: u16 = if (reg11 & 0x40u8) != 0u8 { 0x39FFu16 } else { 0x3FFFu16 }
+            let data = vic_phi1_read(ram, char_rom, vbank, addr)
+            v.gbuf = data
+            v.last_read_phi1 = data
+        }
+        return
+    }
+    if cycle_is_sprite_ptr_dma0(flags) {
+        let s = cycle_get_sprite_num(flags)
+        let addr = v.v_fetch_addr(0x03F8u16 + s.to_u16())
+        let ptr = vic_phi1_read(ram, char_rom, vbank, addr)
+        v.sprite[s].pointer = ptr
+        v.last_read_phi1 = ptr
+        return
+    }
+    if cycle_is_sprite_dma1_dma2(flags) {
+        let s = cycle_get_sprite_num(flags)
+        let sprdata: u32 = if (v.sprite_dma & (1u8 << s.to_u8())) != 0u8 {
+            let addr = (v.sprite[s].pointer.to_u16() << 6u16) + v.sprite[s].mc.to_u16()
+            let d = vic_phi1_read(ram, char_rom, vbank, addr).to_u32()
+            v.sprite[s].mc = (v.sprite[s].mc + 1u8) & 0x3Fu8
+            d
+        } else {
+            vic_phi1_read(ram, char_rom, vbank, 0x3FFFu16).to_u32()
+        }
+        v.sprite[s].data = (v.sprite[s].data & 0xFF00FFu32) | (sprdata << 8u32)
+        v.last_read_phi1 = sprdata.to_u8()
+        return
+    }
+    if cycle_is_refresh(flags) {
+        let addr = 0x3F00u16 + v.refresh_counter.to_u16()
+        v.refresh_counter = v.refresh_counter - 1u8
+        v.last_read_phi1 = vic_phi1_read(ram, char_rom, vbank, addr)
+        return
+    }
+    v.last_read_phi1 = vic_phi1_read(ram, char_rom, vbank, 0x3FFFu16)
+}
+
+@inline
+priv fn VicII.fetch_matrix(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) {
+    let vmli = v.vmli.to_u64()
+    if v.prefetch_cycles != 0u8 {
+        v.vbuf[vmli] = 0xFFu8
+        v.cbuf[vmli] = vic_color_read(color_ram, v.vc)
+    } else {
+        v.vbuf[vmli] = vic_phi1_read(ram, char_rom, vbank, v.v_fetch_addr(v.vc))
+        v.cbuf[vmli] = vic_color_read(color_ram, v.vc)
+    }
+}
+
+// =============================================================================
+// Main per-cycle tick & BA cycle steal (vicii-cycle.c:374, 628)
+// =============================================================================
+
+/// Advance VIC-II by exactly one master cycle; returns true when BA is low.
+@overflow(wrap)
+pub fn VicII.tick(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) -> bool {
+    let ba_low = false
+
+    // End of Phi2: sprite data fetches for previous cycle's flags
+    v.fetch_sprites_phi2(v.cycle_flags, ram, char_rom, vbank)
+
+    // Advance raster cycle & load cycle_flags
+    v.raster_cycle += 1u16
+    if v.raster_cycle == v.cycles_per_line {
+        v.raster_cycle = 0u16
+    }
+    v.cycle_flags = v.cycle_table[v.raster_cycle.to_u64()]
+
+    // Start of Phi1: fetch, hborder, pixel draw, collision edge IRQs
+    v.fetch_phi1(v.cycle_flags, ram, char_rom, vbank)
+    v.check_hborder()
+
+    let can_ss = v.sprite_sprite_collisions == 0u8
+    let can_sb = v.sprite_background_collisions == 0u8
+
+    vicii_draw_cycle(mut v)
+
+    if v.clear_collisions == 0x1Eu8 {
+        v.sprite_sprite_collisions = 0u8
+        v.clear_collisions = 0u8
+    } else if v.clear_collisions == 0x1Fu8 {
+        v.sprite_background_collisions = 0u8
+        v.clear_collisions = 0u8
+    }
+    if can_ss && v.sprite_sprite_collisions != 0u8 {
+        v.irq_sscoll_set()
+    }
+    if can_sb && v.sprite_background_collisions != 0u8 {
+        v.irq_sbcoll_set()
+    }
+
+    // Start of Phi2: line/frame counters, raster IRQ, vertical borders
+    if v.raster_cycle == 0u16 {
+        v.end_of_line()
+        v.start_of_line()
+    }
+    if v.start_of_frame {
+        if v.raster_cycle == 1u16 {
+            v.start_of_frame_reset()
+        }
+    } else if v.raster_cycle == 0u16 {
+        v.raster_line += 1u16
+    }
+
+    if v.raster_line == v.raster_irq_line {
+        if !v.raster_irq_triggered {
+            v.irq_raster_trigger()
+            v.raster_irq_triggered = true
+        }
+    } else {
+        v.raster_irq_triggered = false
+    }
+
+    v.check_vborder_top(v.raster_line)
+    v.check_vborder_bottom(v.raster_line)
+    if v.raster_cycle == 0u16 {
+        v.vborder = v.set_vborder
+    }
+
+    // Sprite lifecycle
+    if cycle_is_update_mcbase(v.cycle_flags) {
+        v.sprite_mcbase_update()
+    }
+    if cycle_is_check_spr_dma(v.cycle_flags) {
+        v.check_sprite_dma()
+    }
+    if cycle_is_check_spr_exp(v.cycle_flags) {
+        v.check_exp()
+    }
+    if cycle_is_check_spr_disp(v.cycle_flags) {
+        v.check_sprite_display()
+    }
+
+    // Graphics badline / VC / RC logic
+    if v.raster_line == FIRST_DMA_LINE && !v.allow_bad_lines {
+        v.allow_bad_lines = (v.regs[R_CTRL1] & 0x10u8) != 0u8
+    }
+    if v.allow_bad_lines {
+        v.check_badline()
+    }
+    if cycle_is_update_vc(v.cycle_flags) {
+        v.vc = v.vcbase
+        v.vmli = 0u16
+        if v.bad_line {
+            v.rc = 0u8
+        }
+    }
+    if cycle_is_update_rc(v.cycle_flags) {
+        if v.rc == 7u8 {
+            v.idle_state = true
+            v.vcbase = v.vc
+        }
+        if !v.idle_state || v.bad_line {
+            v.rc = (v.rc + 1u8) & 0x07u8
+            v.idle_state = false
+        }
+    }
+
+    // BA logic & prefetch countdown
+    if v.bad_line && cycle_is_fetch_ba(v.cycle_flags) {
+        ba_low = true
+    }
+    if (v.sprite_dma & cycle_get_sprite_ba_mask(v.cycle_flags)) != 0u8 {
+        ba_low = true
+    }
+    if ba_low {
+        if v.prefetch_cycles != 0u8 {
+            v.prefetch_cycles -= 1u8
+        }
+    } else {
+        v.prefetch_cycles = 4u8
+    }
+
+    // Matrix c-access
+    if v.bad_line && cycle_may_fetch_c(v.cycle_flags) {
+        v.fetch_matrix(ram, char_rom, color_ram, vbank)
+    }
+
+    v.last_bus_phi2 = 0xFFu8
+    v.reg11_delay = v.regs[R_CTRL1]
+    v.ba_low_flag = ba_low
+    ba_low
+}
+
+/// Steal CPU cycles while BA stays low (`vicii_steal_cycles`, vicii-cycle.c:628).
+@inline
+pub fn VicII.steal_cycles(mut v: VicII, ram: [u8], char_rom: [u8], color_ram: [u8], vbank: u16) -> u64 {
+    if !v.ba_low_flag {
+        return 0u64
+    }
+    let stolen: u64 = 0u64
+    while true {
+        let ba = v.tick(ram, char_rom, color_ram, vbank)
+        stolen += 1u64
+        if !ba || stolen > 64u64 {
+            break
+        }
+    }
+    v.ba_low_flag = false
+    stolen
+}
+
+// =============================================================================
+// Register R/W ($D000-$D03F, mirrored across $D000-$D3FF; vicii-mem.c)
+// =============================================================================
+
+@inline
+priv fn VicII.update_raster_line(mut v: VicII) {
+    let lo = v.regs[R_RASTER].to_u16()
+    let hi = (v.regs[R_CTRL1] & 0x80u8).to_u16() << 1u16
+    v.raster_irq_line = lo | hi
+}
+
+priv fn VicII.d017_store(mut v: VicII, value: u8) {
+    if value == v.regs[R_SP_Y_EXP] {
+        return
+    }
+    let b: u8 = 1u8
+    for i in 0..NUM_SPRITES {
+        if (value & b) == 0u8 && v.sprite[i].exp_flop == 0u8 {
+            if cycle_is_check_spr_crunch(v.cycle_flags) {
+                let mc = v.sprite[i].mc
+                let mcbase = v.sprite[i].mcbase
+                v.sprite[i].mc = (0x2Au8 & (mcbase & mc)) | (0x15u8 & (mcbase | mc))
+            }
+            v.sprite[i].exp_flop = 1u8
+        }
+        b = b << 1u8
+    }
+    v.regs[R_SP_Y_EXP] = value
+}
+
+/// Write a VIC-II register (`offset` masked to 6 bits).
+pub fn VicII.write_reg(mut v: VicII, offset: u8, value: u8) {
+    let addr = (offset & 0x3Fu8).to_u64()
+    v.last_bus_phi2 = value
+
+    match addr {
+        0u64 | 2u64 | 4u64 | 6u64 | 8u64 | 10u64 | 12u64 | 14u64 => {
+            if value != v.regs[addr] {
+                v.regs[addr] = value
+                let n = addr >> 1u64
+                let msb: u16 = if (v.regs[0x10u64] & (1u8 << n.to_u8())) != 0u8 { 0x100u16 } else { 0u16 }
+                v.sprite[n].x = value.to_u16() | msb
+            }
+        }
+        1u64 | 3u64 | 5u64 | 7u64 | 9u64 | 11u64 | 13u64 | 15u64 => {
+            v.regs[addr] = value
+        }
+        0x10u64 => {
+            if value != v.regs[0x10u64] {
+                v.regs[0x10u64] = value
+                let b: u8 = 1u8
+                for i in 0..NUM_SPRITES {
+                    let msb: u16 = if (value & b) != 0u8 { 0x100u16 } else { 0u16 }
+                    v.sprite[i].x = v.regs[2u64 * i].to_u16() | msb
+                    b = b << 1u8
+                }
+            }
+        }
+        0x11u64 => {
+            v.ysmooth = value & 0x07u8
+            v.regs[0x11u64] = value
+            v.update_raster_line()
+        }
+        0x12u64 => {
+            if value != v.regs[0x12u64] {
+                v.regs[0x12u64] = value
+                v.update_raster_line()
+            }
+        }
+        0x13u64 | 0x14u64 => {}
+        0x15u64 => v.regs[0x15u64] = value
+        0x16u64 => v.regs[0x16u64] = value
+        0x17u64 => v.d017_store(value)
+        0x18u64 => v.regs[0x18u64] = value
+        0x19u64 => {
+            v.irq_status &= ~((value & 0x0Fu8) | 0x80u8)
+            v.irq_set_line()
+        }
+        0x1Au64 => {
+            v.regs[0x1Au64] = value & 0x0Fu8
+            v.irq_set_line()
+        }
+        0x1Bu64 => v.regs[0x1Bu64] = value
+        0x1Cu64 => v.regs[0x1Cu64] = value
+        0x1Du64 => v.regs[0x1Du64] = value
+        0x1Eu64 | 0x1Fu64 => {}
+        0x20u64 | 0x21u64 | 0x22u64 | 0x23u64 | 0x24u64 | 0x25u64 | 0x26u64
+        | 0x27u64 | 0x28u64 | 0x29u64 | 0x2Au64 | 0x2Bu64 | 0x2Cu64 | 0x2Du64 | 0x2Eu64 => {
+            let v4 = value & 0x0Fu8
+            v.regs[addr] = v4
+            v.last_color_reg = addr.to_u8()
+            v.last_color_value = v4
+        }
+        _ => {}
+    }
+}
+
+/// Side-effect-free VIC-II register read (for peeks/tests).
+pub fn VicII.read_reg(v: VicII, offset: u8) -> u8 {
+    let addr = (offset & 0x3Fu8).to_u64()
+    match addr {
+        0u64 | 1u64 | 2u64 | 3u64 | 4u64 | 5u64 | 6u64 | 7u64
+        | 8u64 | 9u64 | 10u64 | 11u64 | 12u64 | 13u64 | 14u64 | 15u64 | 0x10u64 => v.regs[addr]
+        0x11u64 => (v.regs[0x11u64] & 0x7Fu8) | (((v.raster_line & 0x100u16) >> 1u16).to_u8())
+        0x12u64 => (v.raster_line & 0xFFu16).to_u8()
+        0x13u64 | 0x14u64 => 0u8
+        0x15u64 => v.regs[0x15u64]
+        0x16u64 => v.regs[0x16u64] | 0xC0u8
+        0x17u64 => v.regs[0x17u64]
+        0x18u64 => v.regs[0x18u64] | 0x01u8
+        0x19u64 => v.irq_status | 0x70u8
+        0x1Au64 => v.regs[0x1Au64] | 0xF0u8
+        0x1Bu64 => v.regs[0x1Bu64]
+        0x1Cu64 => v.regs[0x1Cu64]
+        0x1Du64 => v.regs[0x1Du64]
+        0x1Eu64 => v.sprite_sprite_collisions
+        0x1Fu64 => v.sprite_background_collisions
+        0x20u64 | 0x21u64 | 0x22u64 | 0x23u64 | 0x24u64 | 0x25u64 | 0x26u64
+        | 0x27u64 | 0x28u64 | 0x29u64 | 0x2Au64 | 0x2Bu64 | 0x2Cu64 | 0x2Du64 | 0x2Eu64 => v.regs[addr] | 0xF0u8
+        _ => 0xFFu8
+    }
+}
+
+/// Live CPU VIC-II register read (schedules read-to-clear on $D01E/$D01F).
+pub fn VicII.read_reg_mut(mut v: VicII, offset: u8) -> u8 {
+    let addr = (offset & 0x3Fu8).to_u64()
+    if addr == 0x1Eu64 {
+        let val = v.sprite_sprite_collisions
+        v.regs[0x1Eu64] = val
+        v.clear_collisions = 0x1Eu8
+        v.last_bus_phi2 = val
+        val
+    } else if addr == 0x1Fu64 {
+        let val = v.sprite_background_collisions
+        v.regs[0x1Fu64] = val
+        v.clear_collisions = 0x1Fu8
+        v.last_bus_phi2 = val
+        val
+    } else {
+        v.read_reg(offset)
+    }
+}
+
+// =============================================================================
+// Framebuffer RGBA conversion (384x272 PAL crop using Colodore palette)
+// =============================================================================
+
+/// Convert the last completed `displayed` frame (384x272 PAL crop) into RGBA8888 bytes.
+/// `out` must have length >= `PAL_RGBA_LEN` (417,792 bytes). Zero heap allocation.
+pub fn VicII.render_rgba(v: VicII, mut out: [u8]) {
+    let dst: u64 = 0u64
+    for y in 0..PAL_CROP_H {
+        let row_base = (PAL_CROP_Y0 + y) * FB_W + PAL_CROP_X0
+        for x in 0..PAL_CROP_W {
+            let ci = (v.displayed[row_base + x] & 0x0Fu8).to_u64() * 3u64
+            out[dst] = COLODORE_RGB[ci]
+            out[dst + 1u64] = COLODORE_RGB[ci + 1u64]
+            out[dst + 2u64] = COLODORE_RGB[ci + 2u64]
+            out[dst + 3u64] = 0xFFu8
+            dst += 4u64
+        }
+    }
+}

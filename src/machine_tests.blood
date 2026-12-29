@@ -1,0 +1,135 @@
+namespace u64x
+
+@budget(max_heap_allocs: 0)
+priv fn run_frame_and_render_zero_alloc(mut m: C64Machine, mut rgba: [u8]) -> u64x.cpu.JamStatus {
+    let st = m.run_frame()
+    m.render_rgba(mut rgba)
+    st
+}
+
+test "c64 bus color ram masking, expansion open bus, and cia2 vic bank switching" {
+    let bus = u64x.bus.C64Bus.new()
+
+    // Color RAM ($D800-$DBFF) stores low 4 bits and reads back high nibble as $F0
+    bus.write(0xD800u16, 0xABu8)
+    assert bus.read(0xD800u16) == 0xFBu8
+    bus.write(0xDBFFu16, 0x05u8)
+    assert bus.read(0xDBFFu16) == 0xF5u8
+
+    // Empty expansion port ($DE00-$DFFF) ignores writes and returns VIC Phi1 open bus
+    bus.vic.last_read_phi1 = 0x5Au8
+    bus.write(0xDE00u16, 0x12u8)
+    bus.write(0xDF00u16, 0x34u8)
+    assert bus.read(0xDE00u16) == 0x5Au8
+    assert bus.read(0xDF00u16) == 0x5Au8
+
+    // CIA2 $DD00 PA0-1 selects active 16 KB VIC-II bank (inverted)
+    assert bus.vic_bank_base() == 0x0000u16 // reset pull-ups = %11 -> bank 0
+    bus.write(0xDD02u16, 0x03u8) // DDRA bits 0-1 output
+    bus.write(0xDD00u16, 0x02u8) // %10 -> ~%10 & 3 = 1 -> $4000
+    assert bus.vic_bank_base() == 0x4000u16
+    bus.write(0xDD00u16, 0x01u8) // %01 -> ~%01 & 3 = 2 -> $8000
+    assert bus.vic_bank_base() == 0x8000u16
+    bus.write(0xDD00u16, 0x00u8) // %00 -> ~%00 & 3 = 3 -> $C000
+    assert bus.vic_bank_base() == 0xC000u16
+}
+
+test "c64 machine dispatches live VIC raster and CIA1 timer IRQs to 6510 ISR" {
+    let m = C64Machine.new()
+
+    // Bank out ROMs so RAM holds reset/IRQ vectors ($35: RAM + I/O + RAM)
+    // Put a minimal KERNAL stub at $F000 that sets $00/$01=$2F/$35, enables a
+    // VIC raster IRQ at line 80 and a CIA1 Timer A periodic IRQ, then loops.
+    // ISR at $F100 checks $D019 (increments $02 and acks VIC) and $DC0D
+    // (increments $03 when bit 0 set), then RTI.
+    let kernal = Vec.filled<u8>(u64x.bus.KERNAL_ROM_SIZE, 0xEAu8)
+
+    // Reset vector -> $F000, IRQ vector -> $F100
+    kernal[0x1FFCu64] = 0x00u8
+    kernal[0x1FFDu64] = 0xF0u8
+    kernal[0x1FFEu64] = 0x00u8
+    kernal[0x1FFFu64] = 0xF1u8
+
+    // $F000 (offset $1000 in kernal):
+    let init_code: [u8; 49] = [
+        0x78u8,                         // SEI
+        0xA9u8, 0x1Bu8, 0x8Du8, 0x11u8, 0xD0u8, // LDA #$1B ; STA $D011 (DEN=1, raster hi=0)
+        0xA9u8, 0x50u8, 0x8Du8, 0x12u8, 0xD0u8, // LDA #$50 ; STA $D012 (raster line 80)
+        0xA9u8, 0x0Fu8, 0x8Du8, 0x19u8, 0xD0u8, // LDA #$0F ; STA $D019 (ack stale VIC IRQs)
+        0xA9u8, 0x01u8, 0x8Du8, 0x1Au8, 0xD0u8, // LDA #$01 ; STA $D01A (enable raster IRQ)
+        0xA9u8, 0x81u8, 0x8Du8, 0x0Du8, 0xDCu8, // LDA #$81 ; STA $DC0D (enable CIA1 TA IRQ)
+        0xA9u8, 0x00u8, 0x8Du8, 0x04u8, 0xDCu8, // LDA #$00 ; STA $DC04 (TA lo = 0)
+        0xA9u8, 0x10u8, 0x8Du8, 0x05u8, 0xDCu8, // LDA #$10 ; STA $DC05 (TA hi = $10 -> 4096 cycles)
+        0xA9u8, 0x11u8, 0x8Du8, 0x0Eu8, 0xDCu8, // LDA #$11 ; STA $DC0E (start + force load)
+        0xADu8, 0x0Du8, 0xDCu8,                 // LDA $DC0D (clear any stale CIA1 ICR)
+        0x58u8,                                 // CLI
+        0x4Cu8, 0x2Eu8, 0xF0u8,                 // JMP $F02E (spin waiting for IRQs)
+        0xEAu8,
+    ]
+    for i in 0..init_code.len() {
+        kernal[0x1000u64 + i] = init_code[i]
+    }
+
+    // $F100 (offset $1100 in kernal): IRQ handler
+    let isr_code: [u8; 25] = [
+        0x48u8,                         // PHA
+        0xADu8, 0x19u8, 0xD0u8,         // LDA $D019
+        0x29u8, 0x01u8,                 // AND #$01
+        0xF0u8, 0x05u8,                 // BEQ +5 (check_cia)
+        0x8Du8, 0x19u8, 0xD0u8,         // STA $D019 (ack VIC raster IRQ)
+        0xE6u8, 0x02u8,                 // INC $02
+        // check_cia:
+        0xADu8, 0x0Du8, 0xDCu8,         // LDA $DC0D (read + ack CIA1 ICR)
+        0x29u8, 0x01u8,                 // AND #$01
+        0xF0u8, 0x02u8,                 // BEQ +2 (done)
+        0xE6u8, 0x03u8,                 // INC $03
+        // done:
+        0x68u8,                         // PLA
+        0x40u8,                         // RTI
+        0xEAu8,
+    ]
+    for i in 0..isr_code.len() {
+        kernal[0x1100u64 + i] = isr_code[i]
+    }
+
+    m.bus.load_kernal_rom(kernal)?
+    m.cold_reset()
+
+    // Run 2 full PAL frames (~39,312 cycles)
+    assert m.run_frame() == .Ok
+    assert m.run_frame() == .Ok
+
+    // VIC raster IRQ must have fired exactly twice (once per frame)
+    assert m.bus.ram[0x0002u64] == 2u8
+    // CIA1 Timer A (4096-cycle period) must have fired ~9 times across ~39,312 cycles
+    assert m.bus.ram[0x0003u64] >= 8u8 && m.bus.ram[0x0003u64] <= 10u8
+}
+
+test "full PAL frame execution and RGBA render allocate zero heap memory" {
+    let m = C64Machine.new()
+    let kernal = Vec.filled<u8>(u64x.bus.KERNAL_ROM_SIZE, 0xEAu8)
+    kernal[0x1FFCu64] = 0x00u8
+    kernal[0x1FFDu64] = 0xF0u8
+    // Tight loop at $F000: JMP $F000
+    kernal[0x1000u64] = 0x4Cu8
+    kernal[0x1001u64] = 0x00u8
+    kernal[0x1002u64] = 0xF0u8
+    m.bus.load_kernal_rom(kernal)?
+    m.cold_reset()
+
+    // Enable display + sprites + CIA1 periodic timer to exercise every hot path
+    m.bus.write(0xD011u16, 0x1Bu8)
+    m.bus.write(0xD015u16, 0x03u8)
+    m.bus.write(0xD001u16, 100u8)
+    m.bus.write(0xD003u16, 120u8)
+    m.bus.write(0xDC04u16, 0x00u8)
+    m.bus.write(0xDC05u16, 0x40u8)
+    m.bus.write(0xDC0Eu16, 0x11u8)
+
+    let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+
+    // Warm up one frame, then verify a full rendered frame does 0 heap allocations
+    assert m.run_frame() == .Ok
+    assert run_frame_and_render_zero_alloc(mut m, mut rgba) == .Ok
+    assert m.bus.vic.frame == 2u64
+}

@@ -1,0 +1,188 @@
+namespace u64x.cia
+
+priv fn new_test_cia(model: u32) -> CiaCore {
+    let c = CiaCore.new(model, 985248u32, 50u32)
+    let p = Cia1Ports {}
+    reset(mut c, mut p)
+    c.irq_events.clear()
+    c
+}
+
+priv fn step_cia(mut c: CiaCore, mut p: Cia1Ports, cycles: u64) {
+    for _ in 0..cycles {
+        c.clk += 1u64
+        if c.clk >= c.next_alarm_clk() {
+            process_alarms(mut c, mut p, c.clk)
+        }
+    }
+}
+
+test "cia timer A continuous force-load underflow raises and clears IRQ" {
+    let c = new_test_cia(CIA_MODEL_6526)
+    let p = Cia1Ports {}
+
+    // Enable Timer A interrupt ($81)
+    store(mut c, mut p, CIA_ICR.to_u16(), 0x81u8)
+    // Latch = 10 ($000A)
+    store(mut c, mut p, CIA_TAL.to_u16(), 0x0Au8)
+    store(mut c, mut p, CIA_TAH.to_u16(), 0x00u8)
+    // Start continuous + force load ($11)
+    store(mut c, mut p, CIA_CRA.to_u16(), CIA_CR_START | CIA_CR_FORCE_LOAD)
+
+    // Step 20 cycles: must underflow at least once and assert IRQ
+    step_cia(mut c, mut p, 20u64)
+    assert c.irq_events.len() > 0u64
+    let saw_assert = false
+    for ev in c.irq_events {
+        if ev.asserted {
+            saw_assert = true
+        }
+    }
+    assert saw_assert
+
+    // Reading ICR returns bit 7 (IRQ) | bit 0 (TA) and clears flags + deasserts IRQ
+    c.irq_events.clear()
+    let icr = read(mut c, mut p, CIA_ICR.to_u16())
+    assert (icr & 0x81u8) == 0x81u8
+    let saw_deassert = false
+    for ev in c.irq_events {
+        if !ev.asserted {
+            saw_deassert = true
+        }
+    }
+    assert saw_deassert
+
+    // Timer A must still be running in continuous mode
+    let cra = read(mut c, mut p, CIA_CRA.to_u16())
+    assert (cra & CIA_CR_START) != 0u8
+
+    // Second ICR read right after sees cleared flags
+    let icr2 = read(mut c, mut p, CIA_ICR.to_u16())
+    assert (icr2 & 0x01u8) == 0u8
+}
+
+test "cia timer A one-shot stops after single underflow" {
+    let c = new_test_cia(CIA_MODEL_6526)
+    let p = Cia1Ports {}
+
+    store(mut c, mut p, CIA_ICR.to_u16(), 0x81u8)
+    store(mut c, mut p, CIA_TAL.to_u16(), 0x05u8)
+    store(mut c, mut p, CIA_TAH.to_u16(), 0x00u8)
+    store(mut c, mut p, CIA_CRA.to_u16(), CIA_CR_START | CIA_CR_FORCE_LOAD | CIA_CR_RUNMODE_ONE_SHOT)
+
+    step_cia(mut c, mut p, 15u64)
+
+    let cra = read(mut c, mut p, CIA_CRA.to_u16())
+    assert (cra & CIA_CR_START) == 0u8
+    let icr = read(mut c, mut p, CIA_ICR.to_u16())
+    assert (icr & 0x81u8) == 0x81u8
+}
+
+test "cia timer B counts timer A underflows" {
+    let c = new_test_cia(CIA_MODEL_6526)
+    let p = Cia1Ports {}
+
+    // Enable Timer B interrupt only ($82)
+    store(mut c, mut p, CIA_ICR.to_u16(), 0x82u8)
+    // Timer A latch = 4, continuous
+    store(mut c, mut p, CIA_TAL.to_u16(), 0x04u8)
+    store(mut c, mut p, CIA_TAH.to_u16(), 0x00u8)
+    // Timer B latch = 3, count Timer A underflows (CRB bits 6:5 = 10 -> 0x40)
+    store(mut c, mut p, CIA_TBL.to_u16(), 0x03u8)
+    store(mut c, mut p, CIA_TBH.to_u16(), 0x00u8)
+    store(mut c, mut p, CIA_CRB.to_u16(), CIA_CR_START | CIA_CR_FORCE_LOAD | 0x40u8)
+    store(mut c, mut p, CIA_CRA.to_u16(), CIA_CR_START | CIA_CR_FORCE_LOAD)
+
+    // After 10 cycles, Timer A has underflowed ~1-2 times; Timer B should NOT have fired yet
+    step_cia(mut c, mut p, 10u64)
+    let tb_mid = read(mut c, mut p, CIA_TBL.to_u16())
+    assert tb_mid < 3u8
+    assert c.irq_events.len() == 0u64
+
+    // After 25 more cycles, Timer A has underflowed >4 times; Timer B must have underflowed
+    step_cia(mut c, mut p, 25u64)
+    let icr = read(mut c, mut p, CIA_ICR.to_u16())
+    assert (icr & 0x82u8) == 0x82u8
+}
+
+test "cia 6526 vs 6526A IRQ assertion latency differs by 1 cycle" {
+    let old_cia = new_test_cia(CIA_MODEL_6526)
+    let new_cia = new_test_cia(CIA_MODEL_6526A)
+    let p = Cia1Ports {}
+
+    store(mut old_cia, mut p, CIA_ICR.to_u16(), 0x81u8)
+    store(mut old_cia, mut p, CIA_TAL.to_u16(), 0x05u8)
+    store(mut old_cia, mut p, CIA_TAH.to_u16(), 0x00u8)
+    store(mut old_cia, mut p, CIA_CRA.to_u16(), CIA_CR_START | CIA_CR_FORCE_LOAD)
+
+    store(mut new_cia, mut p, CIA_ICR.to_u16(), 0x81u8)
+    store(mut new_cia, mut p, CIA_TAL.to_u16(), 0x05u8)
+    store(mut new_cia, mut p, CIA_TAH.to_u16(), 0x00u8)
+    store(mut new_cia, mut p, CIA_CRA.to_u16(), CIA_CR_START | CIA_CR_FORCE_LOAD)
+
+    step_cia(mut old_cia, mut p, 20u64)
+    step_cia(mut new_cia, mut p, 20u64)
+
+    assert old_cia.irq_events.len() > 0u64
+    assert new_cia.irq_events.len() > 0u64
+    let old_clk = old_cia.irq_events[0u64].clk
+    let new_clk = new_cia.irq_events[0u64].clk
+    assert old_clk == new_clk + 1u64
+}
+
+test "cia BCD TOD ticks, latches on hour read, and triggers alarm IRQ" {
+    let c = new_test_cia(CIA_MODEL_6526)
+    let p = Cia1Ports {}
+
+    // 50 Hz PAL TOD mode (CRA bit 7 = 1)
+    store(mut c, mut p, CIA_CRA.to_u16(), CIA_CRA_TODIN_50HZ)
+    // Set TOD alarm to 01:00:00.2 (CRB bit 7 = 1)
+    store(mut c, mut p, CIA_CRB.to_u16(), CIA_CRB_ALARM)
+    store(mut c, mut p, CIA_TOD_HR.to_u16(), 0x01u8)
+    store(mut c, mut p, CIA_TOD_MIN.to_u16(), 0x00u8)
+    store(mut c, mut p, CIA_TOD_SEC.to_u16(), 0x00u8)
+    store(mut c, mut p, CIA_TOD_TEN.to_u16(), 0x02u8)
+
+    // Switch CRB bit 7 = 0 to set TOD clock to 01:00:00.0 (writing tenths starts TOD)
+    store(mut c, mut p, CIA_CRB.to_u16(), 0x00u8)
+    store(mut c, mut p, CIA_ICR.to_u16(), 0x84u8) // enable TOD IRQ
+    store(mut c, mut p, CIA_TOD_HR.to_u16(), 0x01u8)
+    store(mut c, mut p, CIA_TOD_MIN.to_u16(), 0x00u8)
+    store(mut c, mut p, CIA_TOD_SEC.to_u16(), 0x00u8)
+    store(mut c, mut p, CIA_TOD_TEN.to_u16(), 0x00u8)
+
+    // 1 tenth of a second at 985,248 Hz is ~98,525 cycles. Advance 110,000 cycles -> .1
+    step_cia(mut c, mut p, 110000u64)
+
+    // Reading HR latches all 4 registers until TEN is read
+    let hr = read(mut c, mut p, CIA_TOD_HR.to_u16())
+    assert hr == 0x01u8
+    // Advance another 110,000 cycles -> clock reaches .2 (alarm fires!)
+    step_cia(mut c, mut p, 110000u64)
+    // Latched tenths must still read 0x01 (captured when HR was read)
+    let latched_ten = read(mut c, mut p, CIA_TOD_TEN.to_u16())
+    assert latched_ten == 0x01u8
+    // Now unlatched: reading tenths again sees live 0x02
+    let live_ten = read(mut c, mut p, CIA_TOD_TEN.to_u16())
+    assert live_ten == 0x02u8
+
+    // TOD alarm IRQ must have fired
+    let icr = read(mut c, mut p, CIA_ICR.to_u16())
+    assert (icr & 0x84u8) == 0x84u8
+}
+
+test "cia2 port A composes bank bits with pull-ups and idle IEC high lines" {
+    let c = CiaCore.new(CIA_MODEL_6526, 985248u32, 50u32)
+    let p2 = Cia2Ports.idle()
+    reset(mut c, mut p2)
+
+    // Reset DDRA=0 -> all outputs float high ($FF) -> bank 0 (~$FF & 3 == 0)
+    assert c.pa_out() == 0xFFu8
+    assert (read(mut c, mut p2, CIA_PRA.to_u16()) & 0xC0u8) == 0xC0u8
+
+    // Set DDRA=$03 (outputs on bits 0-1), PRA=$01 -> pa_out low 2 bits = %01 -> bank 2
+    store(mut c, mut p2, CIA_DDRA.to_u16(), 0x03u8)
+    store(mut c, mut p2, CIA_PRA.to_u16(), 0x01u8)
+    assert (c.pa_out() & 0x03u8) == 0x01u8
+    assert ((~c.pa_out()) & 0x03u8) == 0x02u8
+}
