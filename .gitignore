@@ -10,3 +10,14 @@ venv/
 .pytest_cache/
 google*.html
 tmp-*.md
+
+# Blood build / cache artifacts
+.blood/
+*.o
+*.obj
+*.exe
+*.dll
+*.dylib
+*.a
+*.wasm
+/u64x

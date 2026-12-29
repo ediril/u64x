@@ -1,0 +1,207 @@
+namespace u64x.bus
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_loop(mut cpu: u64x.cpu.Cpu6510, mut bus: C64Bus, mut int: u64x.cpu.IntStatus, steps: u64) {
+    for _ in 0..steps {
+        let _ = u64x.cpu.execute(mut cpu, mut bus, mut int)
+    }
+}
+
+test "pla banking across all 8 port configurations and ram-under-rom writes" {
+    let bus = C64Bus.new()
+
+    // Populate distinct sentinel bytes in BASIC, CHARGEN, KERNAL, I/O, and underlying RAM
+    let basic = Vec.filled<u8>(BASIC_ROM_SIZE, 0xBAu8)
+    let kernal = Vec.filled<u8>(KERNAL_ROM_SIZE, 0xFEu8)
+    let chargen = Vec.filled<u8>(CHARGEN_ROM_SIZE, 0xC4u8)
+    bus.load_basic_rom(basic)?
+    bus.load_kernal_rom(kernal)?
+    bus.load_chargen_rom(chargen)?
+
+    bus.ram[0xA000u64] = 0x11u8
+    bus.ram[0xD000u64] = 0x22u8
+    bus.ram[0xE000u64] = 0x33u8
+    bus.io[0x0000u64] = 0x99u8
+
+    // Power-on defaults: port_dir=0, port_data=0 -> pull-ups read $17, BASIC+IO+KERNAL visible
+    assert bus.read(0x0000u16) == 0x00u8
+    assert bus.read(0x0001u16) == 0x17u8
+    assert bus.read(0xA000u16) == 0xBAu8
+    assert bus.read(0xD000u16) == 0x99u8
+    assert bus.read(0xE000u16) == 0xFEu8
+
+    // Configure standard output direction ($2F) and test all 8 combinations of bits 0..2
+    bus.write(0x0000u16, 0x2Fu8)
+
+    // %000 ($30): RAM / RAM / RAM
+    bus.write(0x0001u16, 0x30u8)
+    assert bus.read(0x0001u16) == 0x30u8
+    assert bus.read(0xA000u16) == 0x11u8
+    assert bus.read(0xD000u16) == 0x22u8
+    assert bus.read(0xE000u16) == 0x33u8
+
+    // %001 ($31): RAM / CHARGEN / RAM
+    bus.write(0x0001u16, 0x31u8)
+    assert bus.read(0xA000u16) == 0x11u8
+    assert bus.read(0xD000u16) == 0xC4u8
+    assert bus.read(0xE000u16) == 0x33u8
+
+    // %010 ($32): RAM / CHARGEN / KERNAL
+    bus.write(0x0001u16, 0x32u8)
+    assert bus.read(0xA000u16) == 0x11u8
+    assert bus.read(0xD000u16) == 0xC4u8
+    assert bus.read(0xE000u16) == 0xFEu8
+
+    // %011 ($33): BASIC / CHARGEN / KERNAL
+    bus.write(0x0001u16, 0x33u8)
+    assert bus.read(0xA000u16) == 0xBAu8
+    assert bus.read(0xD000u16) == 0xC4u8
+    assert bus.read(0xE000u16) == 0xFEu8
+
+    // %100 ($34): RAM / RAM / RAM (CHAREN=1 ignored when LORAM=0 & HIRAM=0)
+    bus.write(0x0001u16, 0x34u8)
+    assert bus.read(0xA000u16) == 0x11u8
+    assert bus.read(0xD000u16) == 0x22u8
+    assert bus.read(0xE000u16) == 0x33u8
+
+    // %101 ($35): RAM / IO / RAM
+    bus.write(0x0001u16, 0x35u8)
+    assert bus.read(0xA000u16) == 0x11u8
+    assert bus.read(0xD000u16) == 0x99u8
+    assert bus.read(0xE000u16) == 0x33u8
+
+    // %110 ($36): RAM / IO / KERNAL
+    bus.write(0x0001u16, 0x36u8)
+    assert bus.read(0xA000u16) == 0x11u8
+    assert bus.read(0xD000u16) == 0x99u8
+    assert bus.read(0xE000u16) == 0xFEu8
+
+    // %111 ($37): BASIC / IO / KERNAL
+    bus.write(0x0001u16, 0x37u8)
+    assert bus.read(0xA000u16) == 0xBAu8
+    assert bus.read(0xD000u16) == 0x99u8
+    assert bus.read(0xE000u16) == 0xFEu8
+
+    // Writes through BASIC/KERNAL ROM land in underlying RAM without mutating ROMs
+    bus.write(0xA000u16, 0x44u8)
+    bus.write(0xE000u16, 0x55u8)
+    // Write to $D000 while IO mapped hits IO only, not underlying RAM
+    bus.write(0xD000u16, 0x66u8)
+    assert bus.read(0xA000u16) == 0xBAu8
+    assert bus.read(0xD000u16) == 0x66u8
+    assert bus.read(0xE000u16) == 0xFEu8
+
+    // Switch to all-RAM ($30) and confirm RAM underneath reflects writes accurately
+    bus.write(0x0001u16, 0x30u8)
+    assert bus.read(0xA000u16) == 0x44u8
+    assert bus.read(0xD000u16) == 0x22u8
+    assert bus.read(0xE000u16) == 0x55u8
+
+    // Switch to CHARGEN ($33) and write $D000 -> lands in underlying RAM, not CHARGEN or IO
+    bus.write(0x0001u16, 0x33u8)
+    bus.write(0xD000u16, 0x77u8)
+    assert bus.read(0xD000u16) == 0xC4u8
+    bus.write(0x0001u16, 0x30u8)
+    assert bus.read(0xD000u16) == 0x77u8
+    bus.write(0x0001u16, 0x37u8)
+    assert bus.read(0xD000u16) == 0x66u8
+}
+
+test "cpu executing on c64 bus toggles banking and runs zero-alloc" {
+    let bus = C64Bus.new()
+    let basic = Vec.filled<u8>(BASIC_ROM_SIZE, 0xA5u8)
+    bus.load_basic_rom(basic)?
+
+    // Program at $0800:
+    //   A9 2F       LDA #$2F
+    //   85 00       STA $00      ; port_dir = $2F
+    //   A9 37       LDA #$37
+    //   85 01       STA $01      ; BASIC+IO+KERNAL visible
+    //   AD 00 A0    LDA $A000    ; reads BASIC ROM ($A5)
+    //   85 10       STA $10
+    //   A9 5Au8     LDA #$5A
+    //   8D 00 A0    STA $A000    ; writes underlying RAM under BASIC
+    //   A9 30       LDA #$30
+    //   85 01       STA $01      ; bank out ROMs (all RAM)
+    //   AD 00 A0    LDA $A000    ; reads written RAM ($5A)
+    //   85 11       STA $11
+    //   4C 19 08    JMP $0819    ; self-loop for zero-alloc hot check
+    let prog: [u8; 28] = [
+        0xA9u8, 0x2Fu8,
+        0x85u8, 0x00u8,
+        0xA9u8, 0x37u8,
+        0x85u8, 0x01u8,
+        0xADu8, 0x00u8, 0xA0u8,
+        0x85u8, 0x10u8,
+        0xA9u8, 0x5Au8,
+        0x8Du8, 0x00u8, 0xA0u8,
+        0xA9u8, 0x30u8,
+        0x85u8, 0x01u8,
+        0xADu8, 0x00u8, 0xA0u8,
+        0x85u8, 0x11u8,
+        0x4Cu8,
+    ]
+    for i in 0..prog.len() {
+        bus.ram[0x0800u64 + i] = prog[i]
+    }
+    bus.ram[0x081Cu64] = 0x1Bu8
+    bus.ram[0x081Du64] = 0x08u8
+
+    let cpu = u64x.cpu.Cpu6510.new()
+    let int = u64x.cpu.IntStatus.new()
+    cpu.reset_to(0x0800u16)
+
+    // Run 1000 instructions under @budget(max_heap_allocs: 0)
+    run_hot_loop(mut cpu, mut bus, mut int, 1000u64)
+    assert bus.ram[0x0010u64] == 0xA5u8
+    assert bus.ram[0x0011u64] == 0x5Au8
+    assert cpu.reg_pc == 0x081Bu16
+}
+
+test "rom loader validates file sizes via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/roms")?
+        std.sys.Fs.write("/roms/basic.bin", Vec.filled<u8>(BASIC_ROM_SIZE, 0x12u8))?
+        std.sys.Fs.write("/roms/kernal.bin", Vec.filled<u8>(KERNAL_ROM_SIZE, 0x34u8))?
+        std.sys.Fs.write("/roms/chargen.bin", Vec.filled<u8>(CHARGEN_ROM_SIZE, 0x56u8))?
+        std.sys.Fs.write("/roms/bad.bin", Vec.filled<u8>(128u64, 0xFFu8))?
+
+        let bus = C64Bus.new()
+        u64x.rom.load_c64_roms(mut bus, "/roms/basic.bin", "/roms/kernal.bin", "/roms/chargen.bin")?
+        assert bus.read(0xA000u16) == 0x12u8
+        assert bus.read(0xE000u16) == 0x34u8
+        bus.write(0x0000u16, 0x2Fu8)
+        bus.write(0x0001u16, 0x33u8)
+        assert bus.read(0xD000u16) == 0x56u8
+
+        // Wrong size fails with RomSizeError
+        let bad_ok = try {
+            let _ = u64x.rom.load_rom_file("/roms/bad.bin", "BASIC", BASIC_ROM_SIZE)?
+            true
+        } catch {
+            RomSizeError { expected, actual, .. } => {
+                assert expected == BASIC_ROM_SIZE
+                assert actual == 128u64
+                false
+            }
+            std.sys.IoError { .. } => {
+                assert false
+                false
+            }
+        }
+        assert !bad_ok
+
+        // Missing file fails with IoError
+        let missing_ok = try {
+            let _ = u64x.rom.load_rom_file("/roms/missing.bin", "KERNAL", KERNAL_ROM_SIZE)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            RomSizeError { .. } => {
+                assert false
+                false
+            }
+        }
+        assert !missing_ok
+    }
+}

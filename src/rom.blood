@@ -1,0 +1,36 @@
+// Host filesystem ROM loader for user-supplied local C64 ROM images.
+// Copyrighted Commodore ROM images are never bundled in this repository.
+
+namespace u64x.rom
+
+/// Read a single ROM file from disk and validate its exact hardware size.
+pub fn load_rom_file(
+    path: str,
+    slot: str,
+    expected_len: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, u64x.bus.RomSizeError } {
+    let data = std.sys.Fs.read(path)?
+    if data.len() != expected_len {
+        fail u64x.bus.RomSizeError {
+            slot: slot.clone(),
+            expected: expected_len,
+            actual: data.len(),
+        }
+    }
+    data
+}
+
+/// Load user-supplied local BASIC (8 KB), KERNAL (8 KB), and CHARGEN (4 KB) ROMs into `bus`.
+pub fn load_c64_roms(
+    mut bus: u64x.bus.C64Bus,
+    basic_path: str,
+    kernal_path: str,
+    chargen_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, u64x.bus.RomSizeError } {
+    let basic = load_rom_file(basic_path, "BASIC", u64x.bus.BASIC_ROM_SIZE)?
+    let kernal = load_rom_file(kernal_path, "KERNAL", u64x.bus.KERNAL_ROM_SIZE)?
+    let chargen = load_rom_file(chargen_path, "CHARGEN", u64x.bus.CHARGEN_ROM_SIZE)?
+    bus.load_basic_rom(basic)?
+    bus.load_kernal_rom(kernal)?
+    bus.load_chargen_rom(chargen)?
+}

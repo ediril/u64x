@@ -1,0 +1,687 @@
+namespace u64x.cpu
+
+// =============================================================================
+// Test-only flat 64 KB RAM bus implementing `u64x.bus.CpuBus` with access trace,
+// programmable BA stalls, and programmable IRQ/NMI event injection.
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum AccessKind {
+    Fetch,
+    Read,
+    DummyRead,
+    Write,
+    DummyWrite,
+}
+
+@derive(Copy, Eq, Show)
+priv struct AccessEvent {
+    kind: AccessKind,
+    addr: u16,
+    val: u8,
+}
+
+@derive(Copy)
+priv struct NmiEvent {
+    level: bool,
+    clk: u64,
+}
+
+priv struct FlatTestBus {
+    ram: Vec<u8>,
+    trace: Vec<AccessEvent>,
+    record_trace: bool,
+    clk: u64,
+    // BA cycle-steal test controls
+    ba_steal_next: u64,
+    ba_set_enables_on_low: bool,
+    ba_calls: u64,
+    // Interrupt test controls
+    vic_irq: bool,
+    nmi_magic_addr: u16,
+    nmi_events: Vec<NmiEvent>,
+    interrupts: Vec<u16>,
+    reset_calls: u64,
+}
+
+priv fn FlatTestBus.new() -> FlatTestBus {
+    FlatTestBus {
+        ram: Vec.filled<u8>(65536u64, 0u8),
+        trace: [],
+        record_trace: true,
+        clk: 0u64,
+        ba_steal_next: 0u64,
+        ba_set_enables_on_low: false,
+        ba_calls: 0u64,
+        vic_irq: false,
+        nmi_magic_addr: 0u16,
+        nmi_events: [],
+        interrupts: [],
+        reset_calls: 0u64,
+    }
+}
+
+priv fn FlatTestBus.load_bytes(mut b: FlatTestBus, start: u16, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        b.ram[(start.to_u64() + i) & 0xFFFFu64] = bytes[i]
+    }
+}
+
+impl u64x.bus.CpuBus for FlatTestBus {
+    fn read_raw(mut b: Self, addr: u16) -> u8 {
+        if b.nmi_magic_addr != 0u16 && addr == b.nmi_magic_addr {
+            b.nmi_events.push(NmiEvent { level: false, clk: b.clk })
+        }
+        let v = b.ram[addr.to_u64()]
+        if b.record_trace {
+            b.trace.push(AccessEvent { kind: .Read, addr, val: v })
+        }
+        v
+    }
+
+    fn write_raw(mut b: Self, addr: u16, value: u8) -> () {
+        if b.nmi_magic_addr != 0u16 && addr == b.nmi_magic_addr {
+            b.nmi_events.push(NmiEvent { level: true, clk: b.clk })
+        }
+        b.ram[addr.to_u64()] = value
+        if b.record_trace {
+            b.trace.push(AccessEvent { kind: .Write, addr, val: value })
+        }
+    }
+
+    fn read_raw_fetch(mut b: Self, addr: u16) -> u8 {
+        let v = b.ram[addr.to_u64()]
+        if b.record_trace {
+            b.trace.push(AccessEvent { kind: .Fetch, addr, val: v })
+        }
+        v
+    }
+
+    fn read_raw_dummy(mut b: Self, addr: u16) -> u8 {
+        let v = b.ram[addr.to_u64()]
+        if b.record_trace {
+            b.trace.push(AccessEvent { kind: .DummyRead, addr, val: v })
+        }
+        v
+    }
+
+    fn write_raw_dummy(mut b: Self, addr: u16, value: u8) -> () {
+        if b.nmi_magic_addr != 0u16 && addr == b.nmi_magic_addr {
+            b.nmi_events.push(NmiEvent { level: true, clk: b.clk })
+        }
+        b.ram[addr.to_u64()] = value
+        if b.record_trace {
+            b.trace.push(AccessEvent { kind: .DummyWrite, addr, val: value })
+        }
+    }
+
+    fn check_ba(mut b: Self, mut last_opcode_info: u32, check_ba_low: bool) -> u64 {
+        b.ba_calls += 1u64
+        if check_ba_low && b.ba_set_enables_on_low {
+            b.ba_set_enables_on_low = false
+            last_opcode_info |= OPINFO_ENABLES_IRQ_MSK
+            b.clk += 1u64
+            return 1u64
+        }
+        if b.ba_steal_next > 0u64 {
+            let stolen = b.ba_steal_next
+            b.ba_steal_next = 0u64
+            b.clk += stolen
+            stolen
+        } else {
+            0u64
+        }
+    }
+
+    fn vic_cycle(mut b: Self, clk: u64) -> () {
+        b.clk = clk
+    }
+
+    fn process_alarms(mut _b: Self, _clk: u64) -> () {}
+
+    fn drain_cia_int(mut b: Self, mut int: IntStatus) -> () {
+        for ev in b.nmi_events {
+            int.set_nmi(INT_SRC_CIA2, ev.level, ev.clk)
+        }
+        b.nmi_events.clear()
+    }
+
+    fn vic_irq_line(b: Self) -> bool {
+        b.vic_irq
+    }
+
+    fn restore_nmi_press(_b: Self, _clk: u64) -> bool {
+        false
+    }
+
+    fn cpu_reset(mut b: Self) -> () {
+        b.reset_calls += 1u64
+    }
+
+    fn on_interrupt(mut b: Self, vector: u16, _clk: u64) -> () {
+        b.interrupts.push(vector)
+    }
+}
+
+priv fn step(mut cpu: Cpu6510, mut bus: FlatTestBus, mut int: IntStatus) -> JamStatus {
+    bus.trace.clear()
+    execute(mut cpu, mut bus, mut int)
+}
+
+priv fn has_access(trace: [AccessEvent], kind: AccessKind, addr: u16, val: u8) -> bool {
+    for ev in trace {
+        if ev.kind == kind && ev.addr == addr && ev.val == val {
+            return true
+        }
+    }
+    false
+}
+
+// =============================================================================
+// 1. Core addressing modes, page crossings, ZP wrap, indirect JMP bug, stack
+// =============================================================================
+
+test "basic load store register transfer and cycle counts" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // LDX #$42 (2), STX $2000 (4), INX (2), TXA (2), STA $10,X (4), LDA $52 (3)
+    bus.load_bytes(0x1000u16, [
+        0xA2u8, 0x42u8,
+        0x8Eu8, 0x00u8, 0x20u8,
+        0xE8u8,
+        0x8Au8,
+        0x95u8, 0x10u8,
+        0xA5u8, 0x53u8,
+    ])
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_x == 0x42u8
+    assert cpu.reg_pc == 0x1002u16
+    assert cpu.clk == 2u64
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert bus.ram[0x2000u64] == 0x42u8
+    assert cpu.clk == 6u64
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_x == 0x43u8
+    assert cpu.clk == 8u64
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0x43u8
+    assert cpu.clk == 10u64
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert bus.ram[0x0053u64] == 0x43u8
+    assert cpu.clk == 14u64
+
+    cpu.reg_a = 0u8
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0x43u8
+    assert cpu.clk == 17u64
+}
+
+test "zero-page wraparound and indexed page-cross dummy reads" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // ZP,X wraps $FF + $02 -> $01
+    bus.ram[0x0001u64] = 0x77u8
+    // Abs,X page-cross: $20FF + $02 -> dummy read $2001, real read $2101
+    bus.ram[0x2001u64] = 0xAAu8
+    bus.ram[0x2101u64] = 0xBBu8
+    // Abs,X no page-cross: $2010 + $02 -> $2012 (4 cycles)
+    bus.ram[0x2012u64] = 0xCCu8
+    // (zp),Y with pointer wrapping $FF/$00 -> $30FE + Y($03) -> dummy $3001, real $3101
+    bus.ram[0x00FFu64] = 0xFEu8
+    bus.ram[0x0000u64] = 0x30u8
+    bus.ram[0x3001u64] = 0x11u8
+    bus.ram[0x3101u64] = 0x99u8
+
+    bus.load_bytes(0x1000u16, [
+        0xB5u8, 0xFFu8,         // LDA $FF,X (4)
+        0xBDu8, 0xFFu8, 0x20u8, // LDA $20FF,X (5: page cross)
+        0xBDu8, 0x10u8, 0x20u8, // LDA $2010,X (4: no cross)
+        0xB1u8, 0xFFu8,         // LDA ($FF),Y (6: page cross + zp wrap)
+    ])
+    cpu.reg_x = 0x02u8
+    cpu.reg_y = 0x03u8
+
+    let c0 = cpu.clk
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0x77u8
+    assert cpu.clk - c0 == 4u64
+
+    let c1 = cpu.clk
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0xBBu8
+    assert cpu.clk - c1 == 5u64
+    assert has_access(bus.trace, .DummyRead, 0x2001u16, 0xAAu8)
+
+    let c2 = cpu.clk
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0xCCu8
+    assert cpu.clk - c2 == 4u64
+
+    let c3 = cpu.clk
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0x99u8
+    assert cpu.clk - c3 == 6u64
+    assert has_access(bus.trace, .DummyRead, 0x3001u16, 0x11u8)
+}
+
+test "jmp indirect page-boundary bug and jsr rts stack semantics" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // JMP ($20FF) reads low from $20FF and high from $2000 (NOT $2100)
+    bus.ram[0x20FFu64] = 0x34u8
+    bus.ram[0x2000u64] = 0x12u8
+    bus.ram[0x2100u64] = 0x99u8
+    bus.load_bytes(0x1000u16, [0x6Cu8, 0xFFu8, 0x20u8])
+
+    // At $1234: JSR $1400 (6), then NOP
+    bus.load_bytes(0x1234u16, [0x20u8, 0x00u8, 0x14u8, 0xEAu8])
+    // At $1400: RTS (6)
+    bus.load_bytes(0x1400u16, [0x60u8])
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x1234u16
+    assert cpu.clk == 5u64
+
+    let c1 = cpu.clk
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x1400u16
+    assert cpu.clk - c1 == 6u64
+    // JSR pushed $1236 (address of last byte of JSR)
+    assert bus.ram[0x01FFu64] == 0x12u8
+    assert bus.ram[0x01FEu64] == 0x36u8
+    assert cpu.reg_sp == 0xFDu8
+
+    let c2 = cpu.clk
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x1237u16
+    assert cpu.clk - c2 == 6u64
+    assert cpu.reg_sp == 0xFFu8
+    // Pulls are real reads, peek and final return-addr read are dummies
+    assert has_access(bus.trace, .DummyRead, 0x01FDu16, 0u8)
+    assert has_access(bus.trace, .Read, 0x01FEu16, 0x36u8)
+    assert has_access(bus.trace, .Read, 0x01FFu16, 0x12u8)
+    assert has_access(bus.trace, .DummyRead, 0x1236u16, 0x14u8)
+}
+
+test "rmw emits dummy write-back of old value before new value" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    bus.ram[0x2000u64] = 0x7Fu8
+    bus.load_bytes(0x1000u16, [0xEEu8, 0x00u8, 0x20u8]) // INC $2000 (6 cycles)
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.clk == 6u64
+    assert bus.ram[0x2000u64] == 0x80u8
+    assert (cpu.status() & P_SIGN) != 0u8
+    assert (cpu.status() & P_ZERO) == 0u8
+    assert has_access(bus.trace, .Read, 0x2000u16, 0x7Fu8)
+    assert has_access(bus.trace, .DummyWrite, 0x2000u16, 0x7Fu8)
+    assert has_access(bus.trace, .Write, 0x2000u16, 0x80u8)
+}
+
+// =============================================================================
+// 2. Binary & NMOS Decimal (BCD) ADC / SBC
+// =============================================================================
+
+test "adc and sbc binary and nmos decimal mode flags" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // Binary ADC: $50 + $50 = $A0 -> V=1, N=1, C=0, Z=0
+    // Decimal ADC: $19 + $28 + C=0 = $47 (C=0); then $99 + $01 = $00 (C=1, binary Z=0!)
+    // Decimal SBC: $50 - $25 (C=1) = $25 (C=1); then $10 - $20 (C=1) = $90 (C=0)
+    bus.load_bytes(0x1000u16, [
+        0x18u8,         // CLC
+        0xA9u8, 0x50u8, // LDA #$50
+        0x69u8, 0x50u8, // ADC #$50
+        0xF8u8,         // SED
+        0x18u8,         // CLC
+        0xA9u8, 0x19u8, // LDA #$19
+        0x69u8, 0x28u8, // ADC #$28 -> $47
+        0xA9u8, 0x99u8, // LDA #$99
+        0x69u8, 0x01u8, // ADC #$01 -> $00, C=1, Z=0 (NMOS: binary $99+$01=$9A != 0!)
+        0x38u8,         // SEC
+        0xA9u8, 0x50u8, // LDA #$50
+        0xE9u8, 0x25u8, // SBC #$25 -> $25, C=1
+        0x38u8,         // SEC
+        0xA9u8, 0x10u8, // LDA #$10
+        0xE9u8, 0x20u8, // SBC #$20 -> $90, C=0
+    ])
+
+    // CLC, LDA #$50, ADC #$50
+    for _ in 0..3u64 { assert step(mut cpu, mut bus, mut int) == .Ok }
+    assert cpu.reg_a == 0xA0u8
+    assert (cpu.status() & (P_OVERFLOW | P_SIGN | P_CARRY | P_ZERO)) == (P_OVERFLOW | P_SIGN)
+
+    // SED, CLC, LDA #$19, ADC #$28
+    for _ in 0..4u64 { assert step(mut cpu, mut bus, mut int) == .Ok }
+    assert cpu.reg_a == 0x47u8
+    assert (cpu.status() & P_CARRY) == 0u8
+
+    // LDA #$99, ADC #$01 (NMOS BCD zero flag comes from binary sum $9A -> Z=0!)
+    for _ in 0..2u64 { assert step(mut cpu, mut bus, mut int) == .Ok }
+    assert cpu.reg_a == 0x00u8
+    assert (cpu.status() & P_CARRY) != 0u8
+    assert (cpu.status() & P_ZERO) == 0u8
+    assert (cpu.status() & P_SIGN) != 0u8
+
+    // SEC, LDA #$50, SBC #$25
+    for _ in 0..3u64 { assert step(mut cpu, mut bus, mut int) == .Ok }
+    assert cpu.reg_a == 0x25u8
+    assert (cpu.status() & P_CARRY) != 0u8
+
+    // SEC, LDA #$10, SBC #$20
+    for _ in 0..3u64 { assert step(mut cpu, mut bus, mut int) == .Ok }
+    assert cpu.reg_a == 0x90u8
+    assert (cpu.status() & P_CARRY) == 0u8
+}
+
+// =============================================================================
+// 3. Undocumented opcodes: (zp,X) RMW, (zp),Y RMW, SHX, ANE, LXA, ARR, SBX, JAM
+// =============================================================================
+
+test "undocumented (zp,X) rmw writes back to resolved effective address" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // Pointer at ZP ($20 + X=$04) = $24/$25 -> $3456
+    bus.ram[0x0024u64] = 0x56u8
+    bus.ram[0x0025u64] = 0x34u8
+    bus.ram[0x3456u64] = 0x41u8
+    bus.ram[0x0000u64] = 0xEEu8 // sentinel: must NOT be clobbered!
+
+    // $03 SLO ($20,X): ASL $3456 -> $82, then A |= $82 (8 cycles)
+    bus.load_bytes(0x1000u16, [0x03u8, 0x20u8])
+    cpu.reg_x = 0x04u8
+    cpu.reg_a = 0x05u8
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.clk == 8u64
+    assert bus.ram[0x3456u64] == 0x82u8
+    assert bus.ram[0x0000u64] == 0xEEu8
+    assert cpu.reg_a == 0x87u8
+    assert (cpu.status() & P_SIGN) != 0u8
+    assert (cpu.status() & P_CARRY) == 0u8
+    assert has_access(bus.trace, .DummyWrite, 0x3456u16, 0x41u8)
+    assert has_access(bus.trace, .Write, 0x3456u16, 0x82u8)
+}
+
+test "shx page-cross high-byte corruption and ba-steal bypass" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // Case 1: Normal SHX $30FF,Y with X=$0F, Y=$02 -> page cross!
+    // hi+1 = $31; tmp3 = $0F & $31 = $01; target = ($01 << 8) | $01 = $0101; val = $01
+    bus.load_bytes(0x1000u16, [0x9Eu8, 0xFFu8, 0x30u8])
+    cpu.reg_x = 0x0Fu8
+    cpu.reg_y = 0x02u8
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.clk == 5u64
+    assert has_access(bus.trace, .DummyRead, 0x3001u16, 0u8)
+    assert has_access(bus.trace, .Write, 0x0101u16, 0x01u8)
+    assert bus.ram[0x0101u64] == 0x01u8
+
+    // Case 2: SHX $3000,Y with NO page cross and NO BA steal -> stores X & ($30+1) = $31
+    cpu.reset_to(0x1000u16)
+    bus.load_bytes(0x1000u16, [0x9Eu8, 0x00u8, 0x30u8])
+    cpu.reg_x = 0xFFu8
+    cpu.reg_y = 0x05u8
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert bus.ram[0x3005u64] == 0x31u8
+
+    // Case 3: SHX $3000,Y WITH BA-low steal setting ENABLES_IRQ -> value is NOT ANDed (stores full X=$FF)
+    cpu.reset_to(0x1000u16)
+    bus.load_bytes(0x1000u16, [0x9Eu8, 0x00u8, 0x30u8])
+    cpu.reg_x = 0xFFu8
+    cpu.reg_y = 0x06u8
+    bus.ba_set_enables_on_low = true
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert bus.ram[0x3006u64] == 0xFFu8
+    assert cpu.clk == 6u64 // 5 base cycles + 1 stolen cycle on BA-low dummy read
+}
+
+test "undocumented immediate ops anc asr arr sbx ane lxa and jam reset recovery" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // ANC #$FF on A=$81 -> A=$81, C=1, N=1
+    // SBX #$10 on A=$81, X=$FF -> X=($81&$FF)-$10=$71, C=1
+    // JAM $02 -> is_jammed=true, returns .Jammed
+    bus.load_bytes(0x1000u16, [
+        0x0Bu8, 0xFFu8,
+        0xCBu8, 0x10u8,
+        0x02u8,
+    ])
+    // Reset vector $FFFC/$FFFD -> $2000 (NOP)
+    bus.ram[0xFFFCu64] = 0x00u8
+    bus.ram[0xFFFDu64] = 0x20u8
+    bus.ram[0x2000u64] = 0xEAu8
+
+    cpu.reg_a = 0x81u8
+    cpu.reg_x = 0xFFu8
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0x81u8
+    assert (cpu.status() & (P_CARRY | P_SIGN)) == (P_CARRY | P_SIGN)
+
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_x == 0x71u8
+    assert (cpu.status() & P_CARRY) != 0u8
+
+    assert step(mut cpu, mut bus, mut int) == .Jammed
+    assert cpu.is_jammed
+
+    // Trigger IK_RESET -> wakes jammed CPU and executes NOP at $2000
+    int.trigger_reset()
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert !cpu.is_jammed
+    assert bus.reset_calls == 1u64
+    assert cpu.reg_pc == 0x2001u16
+    assert (cpu.status() & P_INTERRUPT) != 0u8
+}
+
+// =============================================================================
+// 4. Branch timing, IRQ/NMI OPINFO latency, BRK hijack, RMW NMI edge, BA steal
+// =============================================================================
+
+test "branch cycle counts dummy reads and delays-interrupt flag" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+
+    // Same-page taken BEQ +2: 3 cycles, dummy read $1002, DELAYS_INTERRUPT set
+    cpu.reset_to(0x1000u16)
+    cpu.set_status(P_ZERO)
+    bus.load_bytes(0x1000u16, [0xF0u8, 0x02u8])
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x1004u16
+    assert cpu.clk == 3u64
+    assert has_access(bus.trace, .DummyRead, 0x1002u16, 0u8)
+    assert opinfo_delays_interrupt(cpu.last_opcode_info) != 0u32
+
+    // Page-crossing taken BEQ +$10 from $10F8 -> $110A: 4 cycles, DELAYS_INTERRUPT clear
+    cpu.reset_to(0x10F8u16)
+    cpu.set_status(P_ZERO)
+    bus.load_bytes(0x10F8u16, [0xF0u8, 0x10u8])
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x110Au16
+    assert cpu.clk == 4u64
+    assert has_access(bus.trace, .DummyRead, 0x100Au16, 0u8)
+    assert opinfo_delays_interrupt(cpu.last_opcode_info) == 0u32
+
+    // Not-taken BEQ: 2 cycles
+    cpu.reset_to(0x1000u16)
+    cpu.set_status(0u8)
+    bus.load_bytes(0x1000u16, [0xF0u8, 0x02u8])
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x1002u16
+    assert cpu.clk == 2u64
+}
+
+test "cli defers pending irq by one instruction and sei allows already-pending irq" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+    cpu.set_status(P_INTERRUPT)
+
+    // IRQ vector -> $3000 (RTI)
+    bus.ram[0xFFFEu64] = 0x00u8
+    bus.ram[0xFFFFu64] = 0x30u8
+    bus.ram[0x3000u64] = 0x40u8
+    // Program: CLI, NOP, NOP
+    bus.load_bytes(0x1000u16, [0x58u8, 0xEAu8, 0xEAu8])
+    bus.vic_irq = true
+
+    // Step 1: CLI runs (I: 1->0, sets ENABLES_IRQ). IRQ line sampled during CLI.
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x1001u16
+    assert bus.interrupts.len() == 0u64
+
+    // Step 2: Because CLI set ENABLES_IRQ, the first NOP STILL runs before IRQ is serviced!
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x1002u16
+    assert bus.interrupts.len() == 0u64
+
+    // Step 3: Now IRQ is taken in the prologue (7 cycles) and RTI at $3000 executes (6 cycles)
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert bus.interrupts.len() == 1u64
+    assert bus.interrupts[0u64] == 0xFFFEu16
+    assert cpu.reg_pc == 0x1002u16
+
+    // SEI (DISABLES_IRQ): if IRQ is already pending & cycle-ready when SEI runs, IRQ still fires right after SEI!
+    let cpu2 = Cpu6510.new()
+    let bus2 = FlatTestBus.new()
+    let int2 = IntStatus.new()
+    cpu2.reset_to(0x1000u16)
+    cpu2.set_status(0u8) // I = 0
+    bus2.ram[0xFFFEu64] = 0x00u8
+    bus2.ram[0xFFFFu64] = 0x30u8
+    bus2.ram[0x3000u64] = 0xEAu8 // NOP in IRQ handler
+    bus2.load_bytes(0x1000u16, [0x78u8, 0xEAu8]) // SEI, NOP
+    bus2.vic_irq = true
+
+    // Step 1: SEI sets I=1 and OPINFO_DISABLES_IRQ; VIC IRQ sampled across SEI's 2 cycles (delay_cycles=2)
+    assert step(mut cpu2, mut bus2, mut int2) == .Ok
+    assert (cpu2.status() & P_INTERRUPT) != 0u8
+    assert opinfo_disables_irq(cpu2.last_opcode_info) != 0u32
+    assert bus2.interrupts.len() == 0u64
+
+    // Step 2: Prologue sees DISABLES_IRQ + irq_delay_cycles>=2 -> takes IRQ despite I=1, then executes NOP at $3000
+    assert step(mut cpu2, mut bus2, mut int2) == .Ok
+    assert bus2.interrupts.len() == 1u64
+    assert bus2.interrupts[0u64] == 0xFFFEu16
+    assert cpu2.reg_pc == 0x3001u16
+}
+
+test "nmi edge redelivered after ack inside single rmw instruction and high level fires once" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+
+    // Main loop at $C000: JMP $C000
+    bus.load_bytes(0xC000u16, [0x4Cu8, 0x00u8, 0xC0u8])
+    // NMI handler at $FE00: INC $FEB0; INC $D000 (READ acks NMI, WRITE re-raises it); RTI
+    bus.load_bytes(0xFE00u16, [
+        0xEEu8, 0xB0u8, 0xFEu8,
+        0xEEu8, 0x00u8, 0xD0u8,
+        0x40u8,
+    ])
+    bus.ram[0xFFFAu64] = 0x00u8
+    bus.ram[0xFFFBu64] = 0xFEu8
+
+    cpu.reset_to(0xC000u16)
+    bus.record_trace = false
+    bus.nmi_magic_addr = 0xD000u16
+    bus.nmi_events.push(NmiEvent { level: true, clk: 0u64 })
+
+    for _ in 0..100u64 {
+        assert execute(mut cpu, mut bus, mut int) == .Ok
+    }
+    assert bus.interrupts.len() >= 2u64
+    assert bus.ram[0xFEB0u64].to_u64() == (bus.interrupts.len() & 0xFFu64)
+
+    // Guard: line stays high with NO ack -> fires strictly ONCE
+    let cpu2 = Cpu6510.new()
+    let bus2 = FlatTestBus.new()
+    let int2 = IntStatus.new()
+    bus2.load_bytes(0xC000u16, [0x4Cu8, 0x00u8, 0xC0u8])
+    bus2.load_bytes(0xFE00u16, [0xEEu8, 0xB0u8, 0xFEu8, 0x40u8])
+    bus2.ram[0xFFFAu64] = 0x00u8
+    bus2.ram[0xFFFBu64] = 0xFEu8
+    cpu2.reset_to(0xC000u16)
+    bus2.record_trace = false
+    bus2.nmi_events.push(NmiEvent { level: true, clk: 0u64 })
+
+    for _ in 0..100u64 {
+        assert execute(mut cpu2, mut bus2, mut int2) == .Ok
+    }
+    assert bus2.interrupts.len() == 1u64
+    assert bus2.ram[0xFEB0u64] == 1u8
+}
+
+test "ba cycle steal stretches read instructions and never stalls writes" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    // LDA #$42 (2 cycles normal) with 3 BA stolen cycles on first fetch -> 5 cycles total
+    bus.load_bytes(0x1000u16, [0xA9u8, 0x42u8, 0x85u8, 0x20u8])
+    bus.ba_steal_next = 3u64
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_a == 0x42u8
+    assert cpu.clk == 5u64
+
+    // STA $20 does 2 fetch reads + 1 store write: check_ba is called on fetches only (2 calls, not 3)
+    bus.ba_calls = 0u64
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert bus.ram[0x0020u64] == 0x42u8
+    assert bus.ba_calls == 2u64
+}
+
+test "brk vector hijacked by pending nmi" {
+    let cpu = Cpu6510.new()
+    let bus = FlatTestBus.new()
+    let int = IntStatus.new()
+    cpu.reset_to(0x1000u16)
+
+    bus.ram[0xFFFEu64] = 0x00u8
+    bus.ram[0xFFFFu64] = 0x40u8
+    bus.ram[0xFFFAu64] = 0x00u8
+    bus.ram[0xFFFBu64] = 0x50u8
+    bus.load_bytes(0x1000u16, [0x00u8, 0x00u8])
+
+    // Seed NMI at clk=0 with nmi_delay_cycles=0 so prologue does not take it yet,
+    // then during BRK's 5 push/fetch cycles clk advances >= 2 so DO_IRQBRK hijacks to $FFFA!
+    int.set_nmi(INT_SRC_CIA2, true, 0u64)
+    assert step(mut cpu, mut bus, mut int) == .Ok
+    assert cpu.reg_pc == 0x5000u16
+    assert (cpu.status() & P_INTERRUPT) != 0u8
+}

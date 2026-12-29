@@ -1,0 +1,53 @@
+// Ported from TRX64 crates/trx64-core/src/c64_6510core.rs `C64Core6510Bus` (GPL-3.0-or-later).
+
+namespace u64x.bus
+
+/// Cycle-exact bus and peripheral hook surface driven by `u64x.cpu.execute`.
+///
+/// Real, fetch, and dummy reads/writes are distinct methods matching VICE's
+/// separate access paths (`mem_read_tab_ptr` / `_dummy` / `STORE_DUMMY`) so
+/// future devices (VIC, CIA, REU) and observers can distinguish true accesses
+/// from wasted cycles without altering CPU logic.
+pub trait CpuBus {
+    /// Real data read (LOAD path).
+    fn read_raw(mut b: Self, addr: u16) -> u8;
+
+    /// Real data write (STORE path).
+    fn write_raw(mut b: Self, addr: u16, value: u8) -> ();
+
+    /// Opcode or operand byte fetch (FETCH_OPCODE / JSR high-byte fetch).
+    fn read_raw_fetch(mut b: Self, addr: u16) -> u8;
+
+    /// Dummy bus read (page-cross fixup, branch target, stack peek, NOP operand).
+    fn read_raw_dummy(mut b: Self, addr: u16) -> u8;
+
+    /// Dummy bus write (RMW old-value write-back cycle).
+    fn write_raw_dummy(mut b: Self, addr: u16, value: u8) -> ();
+
+    /// VIC-II BA-low cycle steal before a CPU read (`mainc64cpu.c:194-208`).
+    /// Returns the number of stolen cycles (0 if BA is high). When `check_ba_low`
+    /// is true (SH*/ANE/LXA/CLI paths) and cycles are stolen, the implementor may
+    /// set `OPINFO_ENABLES_IRQ_MSK` in `last_opcode_info`.
+    fn check_ba(mut b: Self, mut last_opcode_info: u32, check_ba_low: bool) -> u64;
+
+    /// Per-cycle Phi1/Phi2 tick called from `clk_inc` after `cpu.clk` increments.
+    fn vic_cycle(mut b: Self, clk: u64) -> ();
+
+    /// Dispatch chip alarms (CIA timers, etc.) due at or before `clk`.
+    fn process_alarms(mut b: Self, clk: u64) -> ();
+
+    /// Replay queued CIA IRQ/NMI edge transitions into `int` at their exact clocks.
+    fn drain_cia_int(mut b: Self, mut int: u64x.cpu.IntStatus) -> ();
+
+    /// Current VIC-II IRQ line level, sampled each cycle in `clk_inc`.
+    fn vic_irq_line(b: Self) -> bool;
+
+    /// True once per RESTORE key press edge at `clk`.
+    fn restore_nmi_press(b: Self, clk: u64) -> bool;
+
+    /// Host callback invoked during `IK_RESET` dispatch.
+    fn cpu_reset(mut b: Self) -> ();
+
+    /// Observational hook fired before an NMI (`$FFFA`) or IRQ (`$FFFE`) entry runs.
+    fn on_interrupt(mut b: Self, vector: u16, clk: u64) -> ();
+}

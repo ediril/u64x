@@ -1,0 +1,268 @@
+// Ported from TRX64 crates/trx64-core/src/c64_6510core.rs (GPL-3.0-or-later),
+// itself a direct port of VICE interrupt.h / interrupt.c / mainc64cpu.c (GPL-2.0-or-later).
+
+namespace u64x.cpu
+
+// OPINFO masks (VICE 6510core.h:31-34)
+pub const OPINFO_NUMBER_MSK: u32 = 0xFFu32
+pub const OPINFO_DELAYS_INTERRUPT_MSK: u32 = 0x100u32
+pub const OPINFO_DISABLES_IRQ_MSK: u32 = 0x200u32
+pub const OPINFO_ENABLES_IRQ_MSK: u32 = 0x400u32
+
+@inline
+pub fn opinfo_number(opinfo: u32) -> u32 {
+    opinfo & OPINFO_NUMBER_MSK
+}
+
+@inline
+pub fn opinfo_delays_interrupt(opinfo: u32) -> u32 {
+    opinfo & OPINFO_DELAYS_INTERRUPT_MSK
+}
+
+@inline
+pub fn opinfo_disables_irq(opinfo: u32) -> u32 {
+    opinfo & OPINFO_DISABLES_IRQ_MSK
+}
+
+@inline
+pub fn opinfo_enables_irq(opinfo: u32) -> u32 {
+    opinfo & OPINFO_ENABLES_IRQ_MSK
+}
+
+// Interrupt constants (VICE interrupt.h:39-53)
+pub const INTERRUPT_DELAY: u64 = 2u64
+pub const CLOCK_MAX: u64 = 18446744073709551615u64
+
+pub const IK_NONE: u32 = 0u32
+pub const IK_NMI: u32 = 1u32
+pub const IK_IRQ: u32 = 2u32
+pub const IK_RESET: u32 = 4u32
+pub const IK_TRAP: u32 = 8u32
+pub const IK_MONITOR: u32 = 16u32
+pub const IK_DMA: u32 = 32u32
+pub const IK_IRQPEND: u32 = 64u32
+
+// Interrupt source slots (matching TRX64 C64_NUM_INT_SOURCES = 5)
+pub const C64_NUM_INT_SOURCES: u64 = 5u64
+pub const INT_SRC_VIC: u64 = 0u64
+pub const INT_SRC_CIA1: u64 = 1u64
+pub const INT_SRC_CIA2: u64 = 2u64
+pub const INT_SRC_RESTORE: u64 = 3u64
+pub const INT_SRC_EXPANSION: u64 = 4u64
+
+/// Cycle-exact 6510 interrupt status (mirror of VICE `interrupt_cpu_status_s`).
+///
+/// Tracks per-source IRQ/NMI lines, rising-edge timestamps, per-cycle delay counters
+/// (incremented by `clk_inc` while asserted), `IK_IRQPEND` deassert/CLI tails, and
+/// `last_opcode_info` for `DELAYS_INTERRUPT` / `DISABLES_IRQ` / `ENABLES_IRQ`.
+pub struct IntStatus {
+    pub num_ints: u32,
+    pub pending_int: [u32; 5],
+    pub nirq: i32,
+    pub irq_clk: u64,
+    pub nnmi: i32,
+    pub nmi_clk: u64,
+    pub num_dma_per_opcode: u32,
+    pub num_cycles_left: Vec<u64>,
+    pub dma_start_clk: Vec<u64>,
+    pub irq_delay_cycles: u64,
+    pub nmi_delay_cycles: u64,
+    pub last_opcode_info: u32,
+    pub num_last_stolen_cycles: u64,
+    pub last_stolen_cycles_clk: u64,
+    pub irq_pending_clk: u64,
+    pub global_pending_int: u32,
+}
+
+pub fn IntStatus.new() -> IntStatus {
+    let cs = IntStatus {
+        num_ints: 5u32,
+        pending_int: [0u32; 5],
+        nirq: 0i32,
+        irq_clk: CLOCK_MAX,
+        nnmi: 0i32,
+        nmi_clk: CLOCK_MAX,
+        num_dma_per_opcode: 0u32,
+        num_cycles_left: [],
+        dma_start_clk: [],
+        irq_delay_cycles: 0u64,
+        nmi_delay_cycles: 0u64,
+        last_opcode_info: 0u32,
+        num_last_stolen_cycles: 0u64,
+        last_stolen_cycles_clk: 0u64,
+        irq_pending_clk: CLOCK_MAX,
+        global_pending_int: IK_NONE,
+    }
+    cs.reset()
+    cs
+}
+
+/// Reset dynamic interrupt state while preserving registered source count.
+pub fn IntStatus.reset(mut cs: IntStatus) {
+    for i in 0..5u64 {
+        cs.pending_int[i] = IK_NONE
+    }
+    cs.nirq = 0i32
+    cs.nnmi = 0i32
+    cs.irq_clk = CLOCK_MAX
+    cs.nmi_clk = CLOCK_MAX
+    cs.num_last_stolen_cycles = 0u64
+    cs.last_stolen_cycles_clk = 0u64
+    cs.num_dma_per_opcode = 0u32
+    cs.num_cycles_left.clear()
+    cs.dma_start_clk.clear()
+    cs.irq_delay_cycles = 0u64
+    cs.nmi_delay_cycles = 0u64
+    cs.global_pending_int = IK_NONE
+    cs.irq_pending_clk = CLOCK_MAX
+}
+
+/// Trigger a hardware reset request (`IK_RESET`) handled on the next CPU prologue.
+@inline
+pub fn IntStatus.trigger_reset(mut cs: IntStatus) {
+    cs.global_pending_int |= IK_RESET
+}
+
+/// Per-source level-triggered IRQ setter (`interrupt_set_irq`, VICE interrupt.h:141-196).
+@overflow(wrap)
+@inline
+pub fn IntStatus.set_irq(mut cs: IntStatus, int_num: u64, value: bool, cpu_clk: u64) {
+    if int_num >= cs.num_ints.to_u64() {
+        return
+    }
+    if value {
+        if (cs.pending_int[int_num] & IK_IRQ) == 0u32 {
+            cs.pending_int[int_num] |= IK_IRQ
+            if cs.nirq == 0i32 {
+                cs.global_pending_int |= IK_IRQ | IK_IRQPEND
+                cs.irq_pending_clk = CLOCK_MAX
+                cs.irq_delay_cycles = 0u64
+                if cs.last_stolen_cycles_clk <= cpu_clk {
+                    cs.irq_clk = cpu_clk
+                } else {
+                    cs.irq_clk = cs.fixup_int_clk(cpu_clk)
+                }
+            }
+            cs.nirq += 1i32
+        }
+    } else if (cs.pending_int[int_num] & IK_IRQ) != 0u32 {
+        if cs.nirq > 0i32 {
+            cs.pending_int[int_num] &= ~IK_IRQ
+            cs.nirq -= 1i32
+            if cs.nirq == 0i32 {
+                cs.global_pending_int &= ~IK_IRQ
+                cs.irq_pending_clk = cpu_clk + 3u64
+            }
+        }
+    }
+}
+
+/// Per-source edge-triggered NMI setter (`interrupt_set_nmi`, VICE interrupt.h:199-250).
+@overflow(wrap)
+@inline
+pub fn IntStatus.set_nmi(mut cs: IntStatus, int_num: u64, value: bool, cpu_clk: u64) {
+    if int_num >= cs.num_ints.to_u64() {
+        return
+    }
+    if value {
+        if (cs.pending_int[int_num] & IK_NMI) == 0u32 {
+            if cs.nnmi == 0i32 && (cs.global_pending_int & IK_NMI) == 0u32 {
+                cs.global_pending_int |= IK_NMI
+                cs.nmi_delay_cycles = 0u64
+                if cs.last_stolen_cycles_clk <= cpu_clk {
+                    cs.nmi_clk = cpu_clk
+                } else {
+                    cs.nmi_clk = cs.fixup_int_clk(cpu_clk)
+                }
+            }
+            cs.nnmi += 1i32
+            cs.pending_int[int_num] |= IK_NMI
+        }
+    } else if (cs.pending_int[int_num] & IK_NMI) != 0u32 {
+        if cs.nnmi > 0i32 {
+            cs.nnmi -= 1i32
+            cs.pending_int[int_num] &= ~IK_NMI
+        }
+    }
+}
+
+/// Recompute `int_clk` when cycles were stolen mid-opcode (VICE interrupt.c:219-280).
+@overflow(wrap)
+priv fn IntStatus.fixup_int_clk(cs: IntStatus, cpu_clk: u64) -> u64 {
+    let num_cycles_left: u64 = 0u64
+    let last_num_cycles_left: u64 = 0u64
+    let cycles_left_to_trigger_irq: u64 = if opinfo_delays_interrupt(cs.last_opcode_info) != 0u32 { 2u64 } else { 1u64 }
+    let last_start_clk: u64 = CLOCK_MAX
+
+    let num_dma: u64 = cs.num_dma_per_opcode.to_u64()
+    while num_dma != 0u64 {
+        num_dma -= 1u64
+        num_cycles_left = cs.num_cycles_left[num_dma]
+        if (cs.dma_start_clk[num_dma] - 1u64) <= cpu_clk {
+            break
+        }
+        last_num_cycles_left = num_cycles_left
+        last_start_clk = cs.dma_start_clk[num_dma]
+    }
+    if (num_cycles_left - last_num_cycles_left) > (last_start_clk - cpu_clk - 1u64) {
+        num_cycles_left = last_num_cycles_left + (last_start_clk - cpu_clk - 1u64)
+    }
+
+    let int_clk: u64 = cs.last_stolen_cycles_clk
+    if cs.num_dma_per_opcode > 0u32 && cs.dma_start_clk[0] > cpu_clk {
+        int_clk = int_clk - (cs.dma_start_clk[0] - cpu_clk)
+    }
+    if num_cycles_left >= cycles_left_to_trigger_irq {
+        int_clk = int_clk - (cycles_left_to_trigger_irq + 1u64)
+    }
+    int_clk
+}
+
+@inline
+pub fn IntStatus.ack_nmi(mut cs: IntStatus) {
+    cs.global_pending_int &= ~IK_NMI
+}
+
+@inline
+pub fn IntStatus.ack_irq(mut cs: IntStatus) {
+    cs.global_pending_int &= ~IK_IRQPEND
+    cs.irq_pending_clk = CLOCK_MAX
+}
+
+@inline
+pub fn IntStatus.ack_reset(mut cs: IntStatus) {
+    cs.global_pending_int &= ~IK_RESET
+}
+
+/// VICE `interrupt_check_nmi_delay` (mainc64cpu.c:663-685).
+/// BRK ($00) defers NMI by one opcode; same-page taken branches add 1 cycle.
+@inline
+pub fn IntStatus.check_nmi_delay(cs: IntStatus) -> bool {
+    let delay_cycles: u64 = INTERRUPT_DELAY
+    if opinfo_number(cs.last_opcode_info) == 0x00u32 {
+        return false
+    }
+    if opinfo_delays_interrupt(cs.last_opcode_info) != 0u32 {
+        delay_cycles += 1u64
+    }
+    cs.nmi_delay_cycles >= delay_cycles
+}
+
+/// VICE `interrupt_check_irq_delay` (mainc64cpu.c:690-710).
+/// Same-page taken branches add 1 cycle; an I-clearing CLI/PLP defers one
+/// instruction by latching `IK_IRQPEND`.
+@inline
+pub fn IntStatus.check_irq_delay(mut cs: IntStatus) -> bool {
+    let delay_cycles: u64 = INTERRUPT_DELAY
+    if opinfo_delays_interrupt(cs.last_opcode_info) != 0u32 {
+        delay_cycles += 1u64
+    }
+    if cs.irq_delay_cycles >= delay_cycles {
+        if opinfo_enables_irq(cs.last_opcode_info) == 0u32 {
+            return true
+        } else {
+            cs.global_pending_int |= IK_IRQPEND
+        }
+    }
+    false
+}

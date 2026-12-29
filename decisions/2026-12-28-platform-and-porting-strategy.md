@@ -1,7 +1,7 @@
 # Platform, Language, and Porting Strategy
 
-- **Date:** 2026-12-28
-- **Status:** Decided (revisable if Milestone 0 spike reveals a hard toolchain blocker)
+- **Date:** 2026-12-28 (updated 2026-12-29: X mode deferred to focus on C64 + Ultimate first)
+- **Status:** Decided (revisable if a hard toolchain blocker surfaces)
 
 ## Decisions
 
@@ -23,18 +23,8 @@
    - License `u64x` under **GPL-3.0-or-later**, preserving upstream copyright and attribution notices from `TRX64` (`GPL-3.0-or-later`) and `VICE` (`GPL-2.0-or-later`).
    - Copyrighted Commodore ROM images (BASIC, KERNAL, CHARGEN, drive ROMs) and commercial media are **never** committed to this repository; they are loaded from user-supplied local paths at runtime and test time.
 
-5. **Modes, naming, and X-mode design rules.**
+5. **Current focus, naming, and deferred X mode (updated 2026-12-29).**
    - **Guiding principle:** *Preserve the constraints that inspire creativity. Remove the ones that merely cause inconvenience.*
    - **Repository and CLI:** `u64x`.
-   - **Modes:** Two user-facing modes sharing one deterministic hardware core:
-     - **Standard mode** — faithful C64 Ultimate emulation (cycle-accurate stock C64 core plus Ultimate hardware capabilities used by software: turbo up to 64 MHz, REU, runtime-programmable 16-color palette, Ultimate Audio, UCI).
-     - **X mode** — optional enhancements with graceful fallback layered on top of Standard mode.
-   - **Graceful degradation is mandatory for X mode:** a single PRG runs identically in gameplay, game state, and save files in both Standard mode (and on real C64 Ultimate hardware) and X mode. Every X-mode addition must obey six rules:
-     1. Standard mode remains faithful to C64 Ultimate hardware.
-     2. X mode is opt-in.
-     3. Every enhanced feature has a defined fallback.
-     4. Developers can override automatically generated fallbacks.
-     5. Gameplay and game state remain independent of visual enhancements.
-     6. Existing C64 and Ultimate software remains unaffected.
-   - X mode starts focused on opt-in presentation enhancements: 32 programmable active colors (with 16-color fallbacks), 8 hardware sprites (retaining raster multiplexing, original collision detection, and original expansion; no blitter, flipping, rotation, or arbitrary scaling), 4 programmable sprite palettes, and 126-byte enhanced sprite modes (`24×21` 3-color hires and `16×21` 7-color multicolor) stored separately from the base 63-byte sprite data and substituted when X mode is enabled.
-   - Do not over-specify X mode upfront: let real games and apps drive any further X extensions.
+   - **Current focus:** Deliver a working, faithful **C64 and C64 Ultimate** emulator first (cycle-accurate stock C64 core plus Ultimate hardware capabilities used by software: turbo up to 64 MHz, REU, runtime-programmable 16-color palette, Ultimate Audio, UCI).
+   - **X mode deferred:** Optional X-mode presentation enhancements (32 active colors, 4 programmable sprite palettes, 126-byte 3-color/7-color sprite modes with graceful fallback to 63-byte sprites so a single PRG runs identically on stock C64 Ultimate hardware) are set aside for now and moved to the deferred queue in `TODO.md`. Revisit only after C64 and C64 Ultimate emulation works end to end.

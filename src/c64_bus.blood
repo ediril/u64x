@@ -1,0 +1,357 @@
+// Commodore 64 PLA memory map and $0000/$0001 CPU I/O port bus.
+//
+// Ported from TRX64 crates/trx64-core/src/full.rs (GPL-3.0-or-later),
+// matching VICE c64meminit.c PLA banking equations (GPL-2.0-or-later).
+
+namespace u64x.bus
+
+pub const RAM_SIZE: u64 = 65536u64
+pub const BASIC_ROM_SIZE: u64 = 8192u64
+pub const KERNAL_ROM_SIZE: u64 = 8192u64
+pub const CHARGEN_ROM_SIZE: u64 = 4096u64
+pub const IO_WINDOW_SIZE: u64 = 4096u64
+pub const PLA_CONFIG_COUNT: u64 = 32u64
+
+/// $8000-$9FFF mapping.
+@derive(Copy, Eq, Show)
+pub enum Bank8 {
+    Ram,
+    CartLo,
+}
+
+/// $A000-$BFFF mapping.
+@derive(Copy, Eq, Show)
+pub enum BankA {
+    Ram,
+    Basic,
+    CartHi,
+}
+
+/// $E000-$FFFF mapping.
+@derive(Copy, Eq, Show)
+pub enum BankE {
+    Ram,
+    Kernal,
+    CartHiUltimax,
+}
+
+/// Decoded PLA memory configuration entry (indexed by LORAM|HIRAM|CHAREN|EXROM|GAME).
+@derive(Copy, Eq)
+pub struct MemConfig {
+    pub bank8: Bank8,
+    pub bank_a: BankA,
+    pub bank_e: BankE,
+    pub basic: bool,
+    pub kernal: bool,
+    pub io: bool,
+    pub char_rom: bool,
+    pub ultimax: bool,
+}
+
+/// Build the 32-entry C64 PLA configuration table (VICE c64meminit.c).
+/// Index bits: 0=LORAM, 1=HIRAM, 2=CHAREN, 3=EXROM, 4=GAME.
+pub fn build_memconfig_table() -> [MemConfig; 32] {
+    let default_cfg = MemConfig {
+        bank8: .Ram,
+        bank_a: .Ram,
+        bank_e: .Ram,
+        basic: false,
+        kernal: false,
+        io: false,
+        char_rom: false,
+        ultimax: false,
+    }
+    let table: [MemConfig; 32] = [default_cfg; 32]
+    for idx in 0..PLA_CONFIG_COUNT {
+        let loram = (idx & 0x01u64) != 0u64
+        let hiram = (idx & 0x02u64) != 0u64
+        let charen = (idx & 0x04u64) != 0u64
+        let exrom = (idx & 0x08u64) != 0u64
+        let game = (idx & 0x10u64) != 0u64
+        let ultimax = !game && exrom
+
+        let bank8: Bank8 = if ultimax || (loram && hiram && !exrom) {
+            .CartLo
+        } else {
+            .Ram
+        }
+
+        let bank_a: BankA = if ultimax {
+            .Ram
+        } else if hiram && !exrom && !game {
+            .CartHi
+        } else if loram && hiram {
+            .Basic
+        } else {
+            .Ram
+        }
+
+        let io = if ultimax {
+            true
+        } else {
+            (loram || hiram) && charen
+        }
+
+        let char_rom = !ultimax && !charen && (hiram || (loram && game))
+
+        let bank_e: BankE = if ultimax {
+            .CartHiUltimax
+        } else if hiram {
+            .Kernal
+        } else {
+            .Ram
+        }
+
+        table[idx] = MemConfig {
+            bank8,
+            bank_a,
+            bank_e,
+            basic: bank_a is .Basic,
+            kernal: bank_e is .Kernal,
+            io,
+            char_rom,
+            ultimax,
+        }
+    }
+    table
+}
+
+/// Error raised when a ROM buffer does not match its hardware slot size.
+@derive(Eq, Show)
+pub struct RomSizeError {
+    pub slot: str,
+    pub expected: u64,
+    pub actual: u64,
+}
+
+/// Stock C64 memory bus with 64 KB RAM, BASIC/KERNAL/CHARGEN ROM slots,
+/// $D000-$DFFF I/O window backing store, and $0000/$0001 CPU port PLA banking.
+///
+/// In Milestone 1 (before VIC-II, CIAs, and SID are attached), the $D000-$DFFF
+/// I/O window reads and writes its 4 KB backing array deterministically, and
+/// `vic_cycle`/`process_alarms`/`check_ba` are clean no-ops ready for Milestone 2.
+pub struct C64Bus {
+    pub ram: Vec<u8>,
+    pub basic_rom: Vec<u8>,
+    pub kernal_rom: Vec<u8>,
+    pub char_rom: Vec<u8>,
+    pub io: Vec<u8>,
+    pub port_dir: u8,
+    pub port_data: u8,
+    pub exrom: bool,
+    pub game: bool,
+    pub config: MemConfig,
+    pub memconfig_table: [MemConfig; 32],
+    pub clk: u64,
+}
+
+/// Construct a stock no-cart C64 bus (`EXROM=1, GAME=1`, CPU port reset to input
+/// mode so motherboard pull-ups map BASIC + I/O + KERNAL at power-on).
+pub fn C64Bus.new() -> C64Bus {
+    let table = build_memconfig_table()
+    // Power-on: port_dir=0, port_data=0 -> (!0 | 0) & 7 = 7, EXROM=1, GAME=1 -> idx 0x1F.
+    let initial_cfg = table[0x1Fu64]
+    C64Bus {
+        ram: Vec.filled<u8>(RAM_SIZE, 0u8),
+        basic_rom: Vec.filled<u8>(BASIC_ROM_SIZE, 0u8),
+        kernal_rom: Vec.filled<u8>(KERNAL_ROM_SIZE, 0u8),
+        char_rom: Vec.filled<u8>(CHARGEN_ROM_SIZE, 0u8),
+        io: Vec.filled<u8>(IO_WINDOW_SIZE, 0u8),
+        port_dir: 0u8,
+        port_data: 0u8,
+        exrom: true,
+        game: true,
+        config: initial_cfg,
+        memconfig_table: table,
+        clk: 0u64,
+    }
+}
+
+/// Recompute the active PLA `MemConfig` from `$0000`/`$0001` and `EXROM`/`GAME`.
+@inline
+pub fn C64Bus.pla_config_changed(mut b: C64Bus) {
+    let port: u64 = ((~b.port_dir | b.port_data) & 0x07u8).to_u64()
+    let exrom_bit: u64 = if b.exrom { 0x08u64 } else { 0u64 }
+    let game_bit: u64 = if b.game { 0x10u64 } else { 0u64 }
+    let idx = (port | exrom_bit | game_bit) & 0x1Fu64
+    b.config = b.memconfig_table[idx]
+}
+
+/// Compute the byte read from `$0001` (VICE / TRX64 stock no-datasette pull-ups).
+@inline
+pub fn C64Bus.cpu_port_data_read(b: C64Bus) -> u8 {
+    let dir = b.port_dir
+    let data = b.port_data
+    let pullup = 0x17u8
+    let data_out = data & dir
+    let retval = (data | ~dir) & (data_out | pullup)
+    if (dir & 0x20u8) == 0u8 {
+        retval &= 0xDFu8
+    }
+    if (dir & 0x40u8) == 0u8 {
+        retval &= 0xBFu8
+    }
+    if (dir & 0x80u8) == 0u8 {
+        retval &= 0x7Fu8
+    }
+    retval
+}
+
+/// Load an 8 KB BASIC ROM image (`$A000-$BFFF`).
+pub fn C64Bus.load_basic_rom(mut b: C64Bus, data: [u8]) fails { RomSizeError } {
+    if data.len() != BASIC_ROM_SIZE {
+        fail RomSizeError { slot: "BASIC", expected: BASIC_ROM_SIZE, actual: data.len() }
+    }
+    for i in 0..BASIC_ROM_SIZE {
+        b.basic_rom[i] = data[i]
+    }
+}
+
+/// Load an 8 KB KERNAL ROM image (`$E000-$FFFF`).
+pub fn C64Bus.load_kernal_rom(mut b: C64Bus, data: [u8]) fails { RomSizeError } {
+    if data.len() != KERNAL_ROM_SIZE {
+        fail RomSizeError { slot: "KERNAL", expected: KERNAL_ROM_SIZE, actual: data.len() }
+    }
+    for i in 0..KERNAL_ROM_SIZE {
+        b.kernal_rom[i] = data[i]
+    }
+}
+
+/// Load a 4 KB CHARGEN ROM image (`$D000-$DFFF` when `CHAREN=0`).
+pub fn C64Bus.load_chargen_rom(mut b: C64Bus, data: [u8]) fails { RomSizeError } {
+    if data.len() != CHARGEN_ROM_SIZE {
+        fail RomSizeError { slot: "CHARGEN", expected: CHARGEN_ROM_SIZE, actual: data.len() }
+    }
+    for i in 0..CHARGEN_ROM_SIZE {
+        b.char_rom[i] = data[i]
+    }
+}
+
+/// Reset CPU port latches to power-on state (motherboard pull-ups active).
+pub fn C64Bus.reset_port(mut b: C64Bus) {
+    b.port_dir = 0u8
+    b.port_data = 0u8
+    b.pla_config_changed()
+}
+
+/// Read one byte through the live C64 PLA memory map.
+@overflow(wrap)
+@inline
+pub fn C64Bus.read(b: C64Bus, addr: u16) -> u8 {
+    if addr == 0x0000u16 {
+        b.port_dir
+    } else if addr == 0x0001u16 {
+        b.cpu_port_data_read()
+    } else if addr < 0xA000u16 {
+        if b.config.ultimax && addr >= 0x1000u16 {
+            0xFFu8
+        } else {
+            b.ram[addr.to_u64()]
+        }
+    } else if addr < 0xC000u16 {
+        if b.config.basic {
+            b.basic_rom[(addr - 0xA000u16).to_u64()]
+        } else if b.config.ultimax {
+            0xFFu8
+        } else {
+            b.ram[addr.to_u64()]
+        }
+    } else if addr < 0xD000u16 {
+        if b.config.ultimax {
+            0xFFu8
+        } else {
+            b.ram[addr.to_u64()]
+        }
+    } else if addr < 0xE000u16 {
+        if b.config.io {
+            b.io[(addr - 0xD000u16).to_u64()]
+        } else if b.config.char_rom {
+            b.char_rom[(addr - 0xD000u16).to_u64()]
+        } else {
+            b.ram[addr.to_u64()]
+        }
+    } else {
+        if b.config.kernal {
+            b.kernal_rom[(addr - 0xE000u16).to_u64()]
+        } else if b.config.ultimax {
+            0xFFu8
+        } else {
+            b.ram[addr.to_u64()]
+        }
+    }
+}
+
+/// Write one byte through the live C64 PLA memory map.
+/// Writes to ROM regions always land in the underlying RAM.
+@overflow(wrap)
+@inline
+pub fn C64Bus.write(mut b: C64Bus, addr: u16, value: u8) {
+    if addr == 0x0000u16 {
+        b.port_dir = value
+        b.ram[0u64] = value
+        b.pla_config_changed()
+    } else if addr == 0x0001u16 {
+        b.port_data = value
+        b.ram[1u64] = value
+        b.pla_config_changed()
+    } else if addr >= 0xD000u16 && addr < 0xE000u16 {
+        if b.config.io {
+            b.io[(addr - 0xD000u16).to_u64()] = value
+        } else {
+            b.ram[addr.to_u64()] = value
+        }
+    } else {
+        if b.config.ultimax && addr >= 0x1000u16 && addr < 0xD000u16 {
+            return
+        }
+        b.ram[addr.to_u64()] = value
+    }
+}
+
+impl CpuBus for C64Bus {
+    fn read_raw(mut b: Self, addr: u16) -> u8 {
+        b.read(addr)
+    }
+
+    fn write_raw(mut b: Self, addr: u16, value: u8) -> () {
+        b.write(addr, value)
+    }
+
+    fn read_raw_fetch(mut b: Self, addr: u16) -> u8 {
+        b.read(addr)
+    }
+
+    fn read_raw_dummy(mut b: Self, addr: u16) -> u8 {
+        b.read(addr)
+    }
+
+    fn write_raw_dummy(mut b: Self, addr: u16, value: u8) -> () {
+        b.write(addr, value)
+    }
+
+    fn check_ba(mut _b: Self, mut _last_opcode_info: u32, _check_ba_low: bool) -> u64 {
+        0u64
+    }
+
+    fn vic_cycle(mut b: Self, clk: u64) -> () {
+        b.clk = clk
+    }
+
+    fn process_alarms(mut _b: Self, _clk: u64) -> () {}
+
+    fn drain_cia_int(mut _b: Self, mut _int: u64x.cpu.IntStatus) -> () {}
+
+    fn vic_irq_line(_b: Self) -> bool {
+        false
+    }
+
+    fn restore_nmi_press(_b: Self, _clk: u64) -> bool {
+        false
+    }
+
+    fn cpu_reset(mut b: Self) -> () {
+        b.reset_port()
+    }
+
+    fn on_interrupt(mut _b: Self, _vector: u16, _clk: u64) -> () {}
+}
