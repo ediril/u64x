@@ -9,3 +9,4 @@ venv/
 *.webloc
 .pytest_cache/
 google*.html
+tmp-*.md
