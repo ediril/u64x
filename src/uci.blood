@@ -1,12 +1,13 @@
 // Ultimate Command Interface (UCI) hardware block ($DF1C-$DF1F, or $DE1C-$DE1F
-// with EasyFlash) + built-in Target $01 (DOS) and Target $04 (Control, including
-// $51-$54 runtime 16-color RGB palette commands).
+// with EasyFlash) + built-in Target $01/$02 (Ultimate DOS with host-directory
+// file access & REU DMA loading) and Target $04 (Control, including $51-$54
+// runtime 16-color RGB palette commands).
 //
 // Hardware state machine and 2 KB dual-port RAM ported from TRX64
 // crates/trx64-core/src/uci.rs (GPL-3.0-or-later) / GideonZ 1541ultimate
 // fpga/io/command_interface/vhdl_source/command_protocol.vhd (GPL-3.0-or-later).
-// Control Target palette protocol matches GideonZ/1541ultimate
-// software/io/command_interface/palette_command.h and control_target.cc.
+// DOS and Control Target command formats match GideonZ/1541ultimate
+// software/filemanager/dos.cc and software/io/command_interface/control_target.cc.
 
 namespace u64x.uci
 
@@ -38,11 +39,26 @@ const UNLOCK_KEY2_VAL: u8 = 0xCDu8
 
 // UCI Target IDs
 pub const TARGET_DOS: u8 = 0x01u8
+pub const TARGET_DOS2: u8 = 0x02u8
 pub const TARGET_CONTROL: u8 = 0x04u8
 
-// DOS Target ($01) commands
+// DOS Target ($01/$02) commands (dos.h)
 pub const DOS_CMD_IDENTIFY: u8 = 0x01u8
+pub const DOS_CMD_OPEN_FILE: u8 = 0x02u8
+pub const DOS_CMD_CLOSE_FILE: u8 = 0x03u8
+pub const DOS_CMD_READ_DATA: u8 = 0x04u8
+pub const DOS_CMD_FILE_SEEK: u8 = 0x06u8
+pub const DOS_CMD_FILE_INFO: u8 = 0x07u8
+pub const DOS_CMD_FILE_STAT: u8 = 0x08u8
+pub const DOS_CMD_CHANGE_DIR: u8 = 0x11u8
+pub const DOS_CMD_GET_PATH: u8 = 0x12u8
+pub const DOS_CMD_OPEN_DIR: u8 = 0x13u8
+pub const DOS_CMD_READ_DIR: u8 = 0x14u8
+pub const DOS_CMD_COPY_UI_PATH: u8 = 0x15u8
+pub const DOS_CMD_COPY_HOME_PATH: u8 = 0x17u8
+pub const DOS_CMD_LOAD_REU: u8 = 0x21u8
 pub const DOS_CMD_GET_TIME: u8 = 0x26u8
+pub const DOS_CMD_ECHO: u8 = 0xF0u8
 
 // Control Target ($04) commands (control_target.h)
 pub const CTRL_CMD_IDENTIFY: u8 = 0x01u8
@@ -56,7 +72,17 @@ pub const CTRL_CMD_SET_PALETTE: u8 = 0x52u8
 pub const CTRL_CMD_SET_PALETTE_COLOR: u8 = 0x53u8
 pub const CTRL_CMD_RESET_PALETTE: u8 = 0x54u8
 
-/// Ultimate Command Interface register file and 2 KB dual-port RAM.
+// Multi-part DOS streaming states
+const DOS_STATE_IDLE: u8 = 0u8
+const DOS_STATE_IN_FILE: u8 = 1u8
+const DOS_STATE_IN_DIR: u8 = 2u8
+const DOS_CHUNK_SIZE: u64 = 512u64
+
+// FAT attribute bits used by Gideon's DOS directory/info replies
+const FAT_ATTR_DIR: u8 = 0x10u8
+const FAT_ATTR_ARCHIVE: u8 = 0x20u8
+
+/// Ultimate Command Interface register file, 2 KB dual-port RAM, and DOS file state.
 pub struct Uci {
     pub enabled: bool,
     pub slot_base: u8,
@@ -76,6 +102,20 @@ pub struct Uci {
     pub unlock_armed: bool,
     pub unlock_seen: bool,
     pub reboot_requested: bool,
+
+    // Host-mounted UCI DOS filesystem state (serviced at frame boundary via `service_fs`)
+    pub host_root: str,
+    pub cwd: str,
+    pub pending_fs_cmd: Vec<u8>,
+    priv file_open: bool,
+    priv open_file_name: str,
+    priv open_file_data: Vec<u8>,
+    priv open_file_pos: u64,
+    priv dos_state: u8,
+    priv read_remaining: u64,
+    priv dir_names: Vec<str>,
+    priv dir_attribs: Vec<u8>,
+    priv dir_index: u64,
 }
 
 /// Construct a disabled zero-allocation UCI (stock C64 default).
@@ -99,30 +139,18 @@ pub fn Uci.disabled() -> Uci {
         unlock_armed: false,
         unlock_seen: false,
         reboot_requested: false,
-    }
-}
-
-/// Construct an enabled UCI mapped at `slot_base` (`SLOT_BASE_DF1C` or `SLOT_BASE_DE1C`).
-pub fn Uci.new(slot_base: u8) -> Uci {
-    Uci {
-        enabled: true,
-        slot_base: slot_base & 0x3Fu8,
-        bus_id: 0u8,
-        command_pointer: COMMAND_BUFFER_ADDR,
-        response_pointer: RESPONSE_BUFFER_ADDR,
-        status_pointer: STATUS_BUFFER_ADDR,
-        response_length: 0u16,
-        status_length: 0u16,
-        freeze: false,
-        trigger: false,
-        cmd_irq_en: false,
-        state: 0u8,
-        error_busy: false,
-        handshake_in: 0u8,
-        ram: Vec.filled<u8>(RAM_SIZE, 0u8),
-        unlock_armed: false,
-        unlock_seen: false,
-        reboot_requested: false,
+        host_root: "",
+        cwd: "",
+        pending_fs_cmd: [],
+        file_open: false,
+        open_file_name: "",
+        open_file_data: [],
+        open_file_pos: 0u64,
+        dos_state: DOS_STATE_IDLE,
+        read_remaining: 0u64,
+        dir_names: [],
+        dir_attribs: [],
+        dir_index: 0u64,
     }
 }
 
@@ -135,7 +163,19 @@ pub fn Uci.enable_at(mut u: Uci, slot_base: u8) {
     u.slot_base = slot_base & 0x3Fu8
 }
 
-/// Abort any in-flight command when the C64 resets (Gideon `ResetInterruptHandlerCmdIf`).
+/// Mount a host directory as the UCI DOS root (resets virtual `cwd` to root).
+pub fn Uci.set_host_root(mut u: Uci, dir: str) {
+    u.host_root = dir.clone()
+    u.cwd = ""
+}
+
+/// True when a UCI DOS command is waiting for `service_fs` (`std.sys.Fs`).
+@inline
+pub fn Uci.has_pending_fs(u: Uci) -> bool {
+    u.enabled && u.pending_fs_cmd.len() > 0u64
+}
+
+/// Abort any in-flight command and close open DOS handles on C64 reset (`Dos::c64_reset`).
 pub fn Uci.on_c64_reset(mut u: Uci) {
     u.command_pointer = COMMAND_BUFFER_ADDR
     u.response_pointer = RESPONSE_BUFFER_ADDR
@@ -150,6 +190,16 @@ pub fn Uci.on_c64_reset(mut u: Uci) {
     u.handshake_in = 0u8
     u.unlock_armed = false
     u.reboot_requested = false
+    u.pending_fs_cmd.clear()
+    u.file_open = false
+    u.open_file_name = ""
+    u.open_file_data.clear()
+    u.open_file_pos = 0u64
+    u.dos_state = DOS_STATE_IDLE
+    u.read_remaining = 0u64
+    u.dir_names.clear()
+    u.dir_attribs.clear()
+    u.dir_index = 0u64
 }
 
 @inline
@@ -323,19 +373,137 @@ pub fn Uci.complete_abort(mut u: Uci) {
     u.trigger = false
     u.cmd_irq_en = false
     u.state = 0u8
+    u.dos_state = DOS_STATE_IDLE
+    u.pending_fs_cmd.clear()
 }
 
-/// Dispatch any pending UCI command or abort directly against VIC-II palette & 1541 drive state.
+// =============================================================================
+// DOS info / hex formatting / path normalization helpers
+// =============================================================================
+
+priv fn hex_char_lower(n: u32) -> u8 {
+    let d = (n & 0x0Fu32).to_u8()
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_hex6(mut out: Vec<u8>, v: u32) {
+    for shift_i in 0..6u32 {
+        let shift = (5u32 - shift_i) * 4u32
+        let nib = (v >> shift) & 0x0Fu32
+        out.push(hex_char_lower(nib))
+    }
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn build_dos_info_reply(size: u32, attrib: u8, name: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(80u64)
+    // 4-byte LE size
+    out.push((size & 0xFFu32).to_u8())
+    out.push(((size >> 8u32) & 0xFFu32).to_u8())
+    out.push(((size >> 16u32) & 0xFFu32).to_u8())
+    out.push(((size >> 24u32) & 0xFFu32).to_u8())
+    // 2-byte date + 2-byte time (fixed deterministic FAT timestamp)
+    out.push(0x9Du8); out.push(0x5Du8)
+    out.push(0x00u8); out.push(0x00u8)
+    // 3-byte extension
+    let ext: [u8; 3] = [32u8, 32u8, 32u8]
+    let dot_pos = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 {
+            dot_pos = i
+        }
+    }
+    if dot_pos < name.len() {
+        let k: u64 = 0u64
+        for j in (dot_pos + 1u64)..name.len() {
+            if k < 3u64 {
+                ext[k] = name.byte(j)
+                k += 1u64
+            }
+        }
+    }
+    out.push(ext[0u64]); out.push(ext[1u64]); out.push(ext[2u64])
+    // 1-byte attrib
+    out.push(attrib)
+    // filename (up to 63 bytes)
+    let flen = if name.len() > 63u64 { 63u64 } else { name.len() }
+    for i in 0..flen {
+        out.push(name.byte(i))
+    }
+    out
+}
+
+priv fn serve_dos_more_data(mut u: Uci) {
+    let empty: [u8; 0] = []
+    if u.dos_state == DOS_STATE_IN_FILE {
+        let avail = if u.open_file_pos < u.open_file_data.len() {
+            u.open_file_data.len() - u.open_file_pos
+        } else {
+            0u64
+        }
+        let want = if u.read_remaining > DOS_CHUNK_SIZE { DOS_CHUNK_SIZE } else { u.read_remaining }
+        let take = if avail < want { avail } else { want }
+        let chunk = Vec.with_capacity<u8>(take)
+        for i in 0..take {
+            chunk.push(u.open_file_data[u.open_file_pos + i])
+        }
+        u.open_file_pos += take
+        u.read_remaining -= take
+        let done = (take < want) || (u.read_remaining == 0u64)
+        if done {
+            u.dos_state = DOS_STATE_IDLE
+        }
+        u.submit_reply(chunk, empty, !done)
+    } else if u.dos_state == DOS_STATE_IN_DIR {
+        if u.dir_index >= u.dir_names.len() {
+            u.dos_state = DOS_STATE_IDLE
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            return
+        }
+        let idx = u.dir_index
+        let entry_name = u.dir_names[idx]
+        let attr = u.dir_attribs[idx]
+        let buf = Vec.with_capacity<u8>(1u64 + entry_name.len())
+        buf.push(attr)
+        push_str_bytes(mut buf, entry_name)
+        u.dir_index += 1u64
+        let is_last = u.dir_index >= u.dir_names.len()
+        if is_last {
+            u.dos_state = DOS_STATE_IDLE
+            u.submit_reply(buf, std.bytes.of_str("00,OK"), false)
+        } else {
+            u.submit_reply(buf, empty, true)
+        }
+    } else {
+        u.submit_reply(empty, std.bytes.of_str("81,NOT IN DATA MODE"), false)
+    }
+}
+
+/// Dispatch any pending UCI command, `DATA_ACC` continuation, or abort.
+/// Pure hardware/memory commands complete synchronously; host-filesystem DOS
+/// commands (`OPEN_FILE`, `FILE_STAT`, `CHANGE_DIR`, `OPEN_DIR`) queue into
+/// `pending_fs_cmd` for `service_fs` when `host_root` is mounted.
 pub fn dispatch_pending(
     mut u: Uci,
     mut vic: u64x.vic.VicII,
     mut drive: u64x.drive.Drive1541,
+    mut reu: u64x.reu.Reu,
 ) {
     if !u.enabled {
         return
     }
     if (u.handshake_in & 0x04u8) != 0u8 {
         u.complete_abort()
+        return
+    }
+    if (u.handshake_in & 0x02u8) != 0u8 {
+        u.handshake_in &= ~0x02u8
+        serve_dos_more_data(mut u)
         return
     }
     if (u.handshake_in & 0x01u8) == 0u8 {
@@ -351,19 +519,153 @@ pub fn dispatch_pending(
     let target = cmd[0u64]
     let opcode = cmd[1u64]
 
-    if target == TARGET_DOS {
+    if target == TARGET_DOS || target == TARGET_DOS2 {
         if opcode == DOS_CMD_IDENTIFY {
             u.submit_reply(
                 std.bytes.of_str("ULTIMATE-II DOS V1.2"),
                 std.bytes.of_str("00,OK"),
                 false,
             )
+        } else if opcode == DOS_CMD_OPEN_FILE
+            || opcode == DOS_CMD_FILE_STAT
+            || opcode == DOS_CMD_CHANGE_DIR
+            || opcode == DOS_CMD_OPEN_DIR
+        {
+            if u.host_root.len() == 0u64 {
+                if opcode == DOS_CMD_CHANGE_DIR {
+                    u.submit_reply(empty, std.bytes.of_str("83,NO SUCH DIRECTORY"), false)
+                } else if opcode == DOS_CMD_OPEN_DIR {
+                    u.submit_reply(empty, std.bytes.of_str("01,DIRECTORY EMPTY"), false)
+                } else {
+                    u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+                }
+            } else {
+                // Defer to `service_fs` at the frame boundary (keeps state = BUSY until serviced)
+                u.pending_fs_cmd.clear()
+                for i in 0..len {
+                    u.pending_fs_cmd.push(cmd[i])
+                }
+            }
+        } else if opcode == DOS_CMD_CLOSE_FILE {
+            if u.file_open {
+                u.file_open = false
+                u.open_file_name = ""
+                u.open_file_data.clear()
+                u.open_file_pos = 0u64
+                u.dos_state = DOS_STATE_IDLE
+                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            } else {
+                u.submit_reply(empty, std.bytes.of_str("84,NO FILE TO CLOSE"), false)
+            }
+        } else if opcode == DOS_CMD_READ_DATA {
+            if !u.file_open {
+                u.submit_reply(empty, std.bytes.of_str("85,NO FILE OPEN"), false)
+            } else if len < 4u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                u.read_remaining = cmd[2u64].to_u64() | (cmd[3u64].to_u64() << 8u64)
+                u.dos_state = DOS_STATE_IN_FILE
+                serve_dos_more_data(mut u)
+            }
+        } else if opcode == DOS_CMD_FILE_SEEK {
+            if !u.file_open {
+                u.submit_reply(empty, std.bytes.of_str("85,NO FILE OPEN"), false)
+            } else if len < 6u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                let pos = cmd[2u64].to_u64()
+                    | (cmd[3u64].to_u64() << 8u64)
+                    | (cmd[4u64].to_u64() << 16u64)
+                    | (cmd[5u64].to_u64() << 24u64)
+                u.open_file_pos = if pos > u.open_file_data.len() { u.open_file_data.len() } else { pos }
+                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            }
+        } else if opcode == DOS_CMD_FILE_INFO {
+            if !u.file_open {
+                u.submit_reply(empty, std.bytes.of_str("85,NO FILE OPEN"), false)
+            } else {
+                let info = build_dos_info_reply(u.open_file_data.len().to_u32(), FAT_ATTR_ARCHIVE, u.open_file_name)
+                u.submit_reply(info, std.bytes.of_str("00,OK"), false)
+            }
+        } else if opcode == DOS_CMD_GET_PATH
+            || opcode == DOS_CMD_COPY_UI_PATH
+            || opcode == DOS_CMD_COPY_HOME_PATH
+        {
+            if opcode == DOS_CMD_COPY_UI_PATH || opcode == DOS_CMD_COPY_HOME_PATH {
+                if u.host_root.len() == 0u64 {
+                    u.submit_reply(empty, std.bytes.of_str("88,NO INFORMATION AVAILABLE"), false)
+                    return
+                }
+                u.cwd = ""
+            }
+            let p = if u.cwd.len() == 0u64 { "/" } else { "/${u.cwd}" }
+            u.submit_reply(std.bytes.of_str(p), std.bytes.of_str("00,OK"), false)
+        } else if opcode == DOS_CMD_READ_DIR {
+            u.dir_index = 0u64
+            u.dos_state = DOS_STATE_IN_DIR
+            serve_dos_more_data(mut u)
+        } else if opcode == DOS_CMD_LOAD_REU {
+            if !u.file_open {
+                u.submit_reply(empty, std.bytes.of_str("85,NO FILE OPEN"), false)
+            } else if len < 10u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                let addr = (cmd[2u64].to_u32()
+                    | (cmd[3u64].to_u32() << 8u32)
+                    | (cmd[4u64].to_u32() << 16u32)
+                    | (cmd[5u64].to_u32() << 24u32)) & 0x00FF_FFFFu32
+                let req_len = (cmd[6u64].to_u32()
+                    | (cmd[7u64].to_u32() << 8u32)
+                    | (cmd[8u64].to_u32() << 16u32)
+                    | (cmd[9u64].to_u32() << 24u32)) & 0x01FF_FFFFu32
+                let truncated = false
+                let cap_len = req_len
+                if (addr.to_u64() + cap_len.to_u64()) > 0x0100_0000u64 {
+                    cap_len = (0x0100_0000u64 - addr.to_u64()).to_u32()
+                    truncated = true
+                }
+                let avail = if u.open_file_pos < u.open_file_data.len() {
+                    u.open_file_data.len() - u.open_file_pos
+                } else {
+                    0u64
+                }
+                let count = if avail < cap_len.to_u64() { avail } else { cap_len.to_u64() }
+                if reu.enabled && reu.ram.len() > 0u64 {
+                    for i in 0..count {
+                        let dst = addr.to_u64() + i
+                        if dst < reu.ram.len() {
+                            reu.ram[dst] = u.open_file_data[u.open_file_pos + i]
+                        }
+                    }
+                }
+                u.open_file_pos += count
+                let msg = Vec.with_capacity<u8>(40u64)
+                msg.push(36u8) // '$'
+                push_hex6(mut msg, count.to_u32())
+                push_str_bytes(mut msg, " BYTES LOADED TO REU $")
+                push_hex6(mut msg, addr)
+                let st = if truncated { "02,REQUEST TRUNCATED" } else { "00,OK" }
+                u.submit_reply(msg, std.bytes.of_str(st), false)
+            }
         } else if opcode == DOS_CMD_GET_TIME {
-            u.submit_reply(
-                std.bytes.of_str("2026/12/29 00:00:00"),
-                std.bytes.of_str("00,OK"),
-                false,
-            )
+            let ext_fmt = if len > 2u64 { cmd[2u64] } else { 0u8 }
+            if ext_fmt == 0u8 {
+                u.submit_reply(
+                    std.bytes.of_str("2026/12/29 00:00:00"),
+                    std.bytes.of_str("00,OK"),
+                    false,
+                )
+            } else if ext_fmt == 1u8 {
+                u.submit_reply(
+                    std.bytes.of_str("TUE 2026/12/29 00:00:00"),
+                    std.bytes.of_str("00,OK"),
+                    false,
+                )
+            } else {
+                u.submit_reply(empty, std.bytes.of_str("21,UNKNOWN COMMAND"), false)
+            }
+        } else if opcode == DOS_CMD_ECHO {
+            u.submit_reply(cmd, std.bytes.of_str("00,OK"), false)
         } else {
             u.submit_reply(empty, std.bytes.of_str("21,UNKNOWN COMMAND"), false)
         }
@@ -387,7 +689,6 @@ pub fn dispatch_pending(
             let pwr = if drive.enabled { "on " } else { "off" }
             u.submit_reply(std.bytes.of_str(pwr), std.bytes.of_str("00,OK"), false)
         } else if opcode == CTRL_CMD_GET_DRVINFO {
-            // 1 drive (Drive A: type 0 = 1541, IEC addr 8, power 1/0)
             let info: [u8; 4] = [1u8, 0u8, 8u8, if drive.enabled { 1u8 } else { 0u8 }]
             u.submit_reply(info, std.bytes.of_str("00,OK"), false)
         } else if opcode == CTRL_CMD_GET_PALETTE {
@@ -428,5 +729,335 @@ pub fn dispatch_pending(
         }
     } else {
         u.submit_reply(empty, std.bytes.of_str("80,NO SUCH TARGET"), false)
+    }
+}
+
+// =============================================================================
+// Host filesystem bridge (`service_fs` — runs at frame boundary with `std.sys.Fs`)
+// =============================================================================
+
+priv fn decode_c64_path(bytes: [u8], start: u64) -> str {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b == 0u8 {
+            break
+        }
+        // PETSCII shifted lowercase ($C1-$DA) -> ASCII 'a'..'z'
+        let ch = if b >= 0xC1u8 && b <= 0xDAu8 {
+            b - 0xC1u8 + 97u8
+        } else {
+            b
+        }
+        out.push(ch)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ends_with_ci_str(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_str(s: str, start: u64, end_excl: u64) -> str {
+    let out = Vec.with_capacity<u8>(if end_excl > start { end_excl - start } else { 0u64 })
+    let i = start
+    while i < end_excl && i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn strip_ultimate_prefix(raw: str) -> (bool, str) {
+    let s = raw.clone()
+    let had_abs = s.len() > 0u64 && s.byte(0u64) == 47u8
+    while s.len() > 0u64 && s.byte(0u64) == 47u8 {
+        s = slice_str(s, 1u64, s.len())
+    }
+    // Strip Ultimate drive roots (USB0/, USB1/, USB2/, SD/, FLASH/)
+    if starts_with_ci(s, "usb0/") || starts_with_ci(s, "usb1/") || starts_with_ci(s, "usb2/") {
+        s = slice_str(s, 5u64, s.len())
+    } else if starts_with_ci(s, "sd/") {
+        s = slice_str(s, 3u64, s.len())
+    } else if starts_with_ci(s, "flash/") {
+        s = slice_str(s, 6u64, s.len())
+    } else if starts_with_ci(s, "usb0") && s.len() == 4u64
+        || starts_with_ci(s, "usb1") && s.len() == 4u64
+        || starts_with_ci(s, "usb2") && s.len() == 4u64
+        || starts_with_ci(s, "sd") && s.len() == 2u64
+    {
+        s = ""
+    }
+    while s.len() > 0u64 && s.byte(s.len() - 1u64) == 47u8 {
+        s = slice_str(s, 0u64, s.len() - 1u64)
+    }
+    (had_abs, s)
+}
+
+priv fn contains_parent_escape(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let seg_start = i
+        while i < n && s.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 2u64 && s.byte(seg_start) == 46u8 && s.byte(seg_start + 1u64) == 46u8 {
+            return true
+        }
+        if i < n {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn basename_str(s: str) -> str {
+    let last_slash: u64 = 0u64
+    let found = false
+    for i in 0..s.len() {
+        if s.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found {
+        slice_str(s, last_slash + 1u64, s.len())
+    } else {
+        s.clone()
+    }
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    if a.len() == 0u64 {
+        return b.clone()
+    }
+    if b.len() == 0u64 {
+        return a.clone()
+    }
+    if a.byte(a.len() - 1u64) == 47u8 {
+        "${a}${b}"
+    } else {
+        "${a}/${b}"
+    }
+}
+
+priv fn try_read_file_exact(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read(path)?
+        .Some(move data)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_stat_exact(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(st)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Resolve a C64 UCI filename against `host_root` + `cwd`, also tolerating
+/// Ultimate drive prefixes (`/SD/...`, `/USB1/...`) and archive subpaths matching `host_root`.
+priv fn resolve_file_path(u: Uci, raw_name: str) -> Option<str> needs { std.sys.Fs } {
+    let (had_abs, rel) = strip_ultimate_prefix(raw_name)
+    if rel.len() == 0u64 || contains_parent_escape(rel) {
+        return .None
+    }
+    // 1. Current virtual directory inside host_root
+    if !had_abs && u.cwd.len() > 0u64 {
+        let p = join_path(join_path(u.host_root, u.cwd), rel)
+        match try_stat_exact(p) {
+            .Some(st) => {
+                if st.kind is .File { return .Some(p) }
+            }
+            .None => {}
+        }
+    }
+    // 2. Direct path under host_root
+    let p2 = join_path(u.host_root, rel)
+    match try_stat_exact(p2) {
+        .Some(st) => {
+            if st.kind is .File { return .Some(p2) }
+        }
+        .None => {}
+    }
+    // 3. Basename directly inside host_root (handles e.g. `idi8b/ultdemo2026/4ev.mod` when mounted at `.../ultdemo2026`)
+    let base = basename_str(rel)
+    if base.len() > 0u64 && base != rel {
+        let p3 = join_path(u.host_root, base)
+        match try_stat_exact(p3) {
+            .Some(st) => {
+                if st.kind is .File { return .Some(p3) }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Service any pending host-filesystem UCI DOS command (`OPEN_FILE`, `FILE_STAT`,
+/// `CHANGE_DIR`, `OPEN_DIR`). Call at frame boundaries from hosts with `std.sys.Fs`.
+pub fn service_fs(mut u: Uci) needs { std.sys.Fs } {
+    if !u.has_pending_fs() {
+        return
+    }
+    let cmd = Vec.with_capacity<u8>(u.pending_fs_cmd.len())
+    for i in 0..u.pending_fs_cmd.len() {
+        cmd.push(u.pending_fs_cmd[i])
+    }
+    u.pending_fs_cmd.clear()
+
+    let empty: [u8; 0] = []
+    if cmd.len() < 2u64 {
+        u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+        return
+    }
+    let opcode = cmd[1u64]
+
+    if opcode == DOS_CMD_OPEN_FILE {
+        if cmd.len() < 4u64 {
+            u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            return
+        }
+        // Close any previously open handle (dos.cc:118)
+        u.file_open = false
+        u.open_file_data.clear()
+        u.open_file_pos = 0u64
+        u.open_file_name = ""
+
+        let raw_name = decode_c64_path(cmd, 3u64)
+        match resolve_file_path(u, raw_name) {
+            .Some(full_path) => {
+                match try_read_file_exact(full_path) {
+                    .Some(data) => {
+                        u.file_open = true
+                        u.open_file_name = basename_str(full_path)
+                        u.open_file_data = move data
+                        u.open_file_pos = 0u64
+                        u.dos_state = DOS_STATE_IDLE
+                        u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                    }
+                    .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+                }
+            }
+            .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+        }
+    } else if opcode == DOS_CMD_FILE_STAT {
+        let raw_name = decode_c64_path(cmd, 2u64)
+        match resolve_file_path(u, raw_name) {
+            .Some(full_path) => {
+                match try_stat_exact(full_path) {
+                    .Some(st) => {
+                        let attr = if st.kind is .Dir { FAT_ATTR_DIR } else { FAT_ATTR_ARCHIVE }
+                        let info = build_dos_info_reply(st.len.to_u32(), attr, basename_str(full_path))
+                        u.submit_reply(info, std.bytes.of_str("00,OK"), false)
+                    }
+                    .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+                }
+            }
+            .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+        }
+    } else if opcode == DOS_CMD_CHANGE_DIR {
+        let raw_dir = decode_c64_path(cmd, 2u64)
+        if raw_dir == ".." {
+            // Move up one virtual directory component, clamped at root
+            let last: u64 = 0u64
+            let found = false
+            for i in 0..u.cwd.len() {
+                if u.cwd.byte(i) == 47u8 {
+                    last = i
+                    found = true
+                }
+            }
+            u.cwd = if found { slice_str(u.cwd, 0u64, last) } else { "" }
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            return
+        }
+        let (had_abs, rel) = strip_ultimate_prefix(raw_dir)
+        if contains_parent_escape(rel) {
+            u.submit_reply(empty, std.bytes.of_str("83,NO SUCH DIRECTORY"), false)
+            return
+        }
+        if rel.len() == 0u64 {
+            u.cwd = ""
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            return
+        }
+        // Check candidate relative to cwd or host_root
+        let cand_rel = if !had_abs && u.cwd.len() > 0u64 { join_path(u.cwd, rel) } else { rel.clone() }
+        let full = join_path(u.host_root, cand_rel)
+        match try_stat_exact(full) {
+            .Some(st) => {
+                if st.kind is .Dir {
+                    u.cwd = cand_rel
+                    u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                    return
+                }
+            }
+            .None => {}
+        }
+        // If the requested path matches the trailing folder suffix of host_root
+        // (e.g. demo requests `idi8b/ultdemo2026` when mounted directly at `.../idi8b/ultdemo2026`),
+        // map cleanly to root!
+        if ends_with_ci_str(u.host_root, rel) {
+            u.cwd = ""
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            return
+        }
+        u.submit_reply(empty, std.bytes.of_str("83,NO SUCH DIRECTORY"), false)
+    } else if opcode == DOS_CMD_OPEN_DIR {
+        u.dir_names.clear()
+        u.dir_attribs.clear()
+        u.dir_index = 0u64
+        let target_dir = if u.cwd.len() == 0u64 { u.host_root.clone() } else { join_path(u.host_root, u.cwd) }
+        let ok = try {
+            let entries = std.sys.Fs.list(target_dir)?
+            for e in entries {
+                u.dir_names.push(e.name.clone())
+                u.dir_attribs.push(if e.kind is .Dir { FAT_ATTR_DIR } else { FAT_ATTR_ARCHIVE })
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok {
+            u.submit_reply(empty, std.bytes.of_str("86,CAN'T READ DIRECTORY"), false)
+        } else if u.dir_names.len() == 0u64 {
+            u.submit_reply(empty, std.bytes.of_str("01,DIRECTORY EMPTY"), false)
+        } else {
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+        }
+    } else {
+        u.submit_reply(empty, std.bytes.of_str("21,UNKNOWN COMMAND"), false)
     }
 }

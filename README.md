@@ -10,9 +10,39 @@ A cycle-accurate Commodore 64 and C64 Ultimate emulator in [Blood](https://githu
 - **Future (deferred)** — optional X-mode presentation enhancements with graceful fallback to stock C64 Ultimate hardware, shelved until C64 + Ultimate emulation works end to end.
 - **Repository and CLI** — `u64x`.
 
-## Status
+## Status & Feature Support
 
-Milestone 5 complete: playable cycle-accurate PAL Commodore 64 and C64 Ultimate emulator with 6510 CPU (`u64x.cpu`), dual 6526/6526A CIAs (`u64x.cia`), single-cycle VIC-II `viciisc` (`u64x.vic`), pure-Blood 44.1 kHz SID stereo audio (`u64x.sid`), bidirectional keyboard matrix + joysticks + `RESTORE` NMI (`u64x.input`), `.prg` loader (`u64x.prg`), `.crt` cartridges (`u64x.cart`: Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash), cycle-accurate 1541 disk drive with `.d64` support (`u64x.iec`, `u64x.via`, `u64x.gcr`, `u64x.drive`), and C64 Ultimate hardware extensions (`--ultimate`: runtime-programmable 16-color RGB palette + `.vpl` loader, turbo CPU up to 64 MHz preserving real-time PHI2, 128 KB–16 MB REU in `u64x.reu`, UCI `$DF1C`/`$DE1C` with DOS & Control target handlers in `u64x.uci`, Dual SID stereo at `$D420`, and Ultimate Audio 8-voice DMA PCM sampler in `u64x.sampler`). See `TODO.md` for deferred optional work (X mode, additional drive formats, MCP, WebAssembly).
+Core Commodore 64 and C64 Ultimate emulation (Milestones 0–5) is implemented and tested.
+
+- **Core Commodore 64**
+  - [x] Cycle-accurate MOS 6510 CPU (all 256 documented & illegal opcodes, BCD, `JAM`)
+  - [x] C64 PLA memory banking (`$0000`/`$0001`, `EXROM`/`GAME`, Ultimax)
+  - [x] Dual MOS 6526/6526A CIAs (timers, TOD, serial shift register, IRQ/NMI delays)
+  - [x] Single-cycle PAL VIC-II (`viciisc`: badlines, BA stealing, raster splits, sprites, collisions)
+  - [x] Pure-Blood 44.1 kHz MOS 6581/8580 SID synthesizer + WAV export
+  - [x] Bidirectional 8×8 keyboard matrix, Joystick Ports 1 & 2, and `RESTORE` (`/NMI`)
+  - [x] Interactive macOS SDL2 frontend (native menu bar, C64-font OSD, volume/mute, auto-warp) and deterministic headless CLI
+- **Media & Storage**
+  - [x] `.prg` loader (with BASIC `$0801` pointer fixups & auto-`RUN`)
+  - [x] `.crt` cartridges (Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash)
+  - [x] Cycle-accurate 1541 disk drive with `.d64` support (35–42 tracks, real IEC bus & GCR rotation)
+  - [ ] `.g64` flux/GCR disk images
+  - [ ] 1571 / 1581 drives (`.d71` / `.d81`)
+  - [ ] Writable `.d64` / EasyFlash save persistence
+  - [ ] Tape images (`.tap` / `.t64`)
+- **C64 Ultimate Hardware (`--ultimate`)**
+  - [x] Runtime-programmable 16-color RGB palette (UCI `$51–$54` and `--palette <file.vpl>`)
+  - [x] Turbo CPU up to 64 MHz (`$D030`, `$D031`, `$D07A`/`$D07B`, `$D0BC`, badline suppression, sub-cycle VIC color writes, real-time PHI2)
+  - [x] Cycle-stealing 17xx/Ultimate REU (`$DF00–$DF0A`, 128 KB–16 MB, `$FF00` trigger, IRQ)
+  - [x] Ultimate Command Interface (`$DF1C`/`$DE1C`, DOS filesystem & REU loader via `--uci-dir`, Control target)
+  - [x] Dual SID stereo (`$D420` / configurable) & Ultimate Audio 8-voice DMA PCM sampler (`$DF20–$DFFF`)
+- **Planned / Future**
+  - [ ] X mode (optional 32-color / enhanced-sprite extensions with stock C64 Ultimate fallback)
+  - [ ] WebAssembly browser build
+  - [ ] MCP server / JSON-RPC agent development interface
+  - [ ] NTSC VIC-II timing model
+
+See [TODO.md](TODO.md) for the ordered roadmap and [CHANGELOG.md](CHANGELOG.md) for completed milestones.
 
 ## Building & Running (macOS)
 

@@ -509,7 +509,7 @@ priv fn C64Bus.io_write(mut b: C64Bus, addr: u16, value: u8) {
         }
     } else {
         if b.uci.enabled && b.uci.c64_write(addr, value) {
-            u64x.uci.dispatch_pending(mut b.uci, mut b.vic, mut b.drive)
+            u64x.uci.dispatch_pending(mut b.uci, mut b.vic, mut b.drive, mut b.reu)
             return
         }
         if b.sid2_base >= 0xDE00u16 && (addr & 0xFFE0u16) == b.sid2_base {

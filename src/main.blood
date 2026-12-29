@@ -32,6 +32,7 @@ priv struct CliConfig {
     turbo_mhz: u32,
     turbo_set: bool,
     palette_path: str,
+    uci_dir: str,
     show_help: bool,
 }
 
@@ -66,8 +67,31 @@ priv fn default_config() -> CliConfig {
         turbo_mhz: 1u32,
         turbo_set: false,
         palette_path: "",
+        uci_dir: "",
         show_help: false,
     }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let last: u64 = 0u64
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last = i
+            found = true
+        }
+    }
+    if !found {
+        return "."
+    }
+    if last == 0u64 {
+        return "/"
+    }
+    let out = Vec.with_capacity<u8>(last)
+    for i in 0..last {
+        out.push(path.byte(i))
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 priv fn ends_with_ci(s: str, ext: str) -> bool {
@@ -196,6 +220,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --sid2 <hex|off>       Second stereo SID base address (e.g. D420, D500, DE00, or off)")
     std.sys.Stdio.eprintln("  --turbo <1..64>        Enable Ultimate turbo at initial multiplier (1..64 MHz)")
     std.sys.Stdio.eprintln("  --palette <file.vpl>   Load custom 16-color VICE .vpl RGB palette")
+    std.sys.Stdio.eprintln("  --uci-dir <dir>        Host directory mounted as UCI DOS root (default: media file's folder)")
     std.sys.Stdio.eprintln("  -h, --help             Show this help message")
 }
 
@@ -293,6 +318,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             i += 2u64
         } else if a == "--palette" && (i + 1u64) < n {
             cfg.palette_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--uci-dir" && (i + 1u64) < n {
+            cfg.uci_dir = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--rom-dir" && (i + 1u64) < n {
             cfg.rom_dir = args[i + 1u64].clone()
@@ -552,6 +580,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     if cfg.ultimate {
         m.bus.configure_ultimate_defaults()
     }
+    if cfg.uci_dir.len() > 0u64 {
+        if !m.bus.uci.enabled {
+            m.bus.configure_uci(true)
+        }
+        m.bus.uci.set_host_root(cfg.uci_dir)
+    } else if m.bus.uci.enabled {
+        // Default UCI DOS root to the launched media file's directory (or CWD)
+        let media_path = if cfg.prg_path.len() > 0u64 {
+            cfg.prg_path
+        } else if cfg.crt_path.len() > 0u64 {
+            cfg.crt_path
+        } else if cfg.d64_path.len() > 0u64 {
+            cfg.d64_path
+        } else {
+            ""
+        }
+        let default_dir = if media_path.len() > 0u64 { parent_dir_of(media_path) } else { "." }
+        m.bus.uci.set_host_root(default_dir)
+    }
     if cfg.reu_set {
         if !m.bus.configure_reu(cfg.reu_kb) {
             std.sys.Stdio.eprintln("error: unsupported --reu size ${cfg.reu_kb} (use 0, 128, 256, 512, 1024, 2048, 4096, 8192, or 16384)")
@@ -657,6 +704,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                     std.sys.Stdio.eprintln("warning: CPU jammed at PC=${m.cpu.reg_pc}")
                     break
                 }
+                if m.bus.uci.has_pending_fs() {
+                    u64x.uci.service_fs(mut m.bus.uci)
+                }
                 left -= step
                 if collect_audio {
                     if use_stereo {
@@ -678,6 +728,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             if m.run_frame() == .Jammed {
                 std.sys.Stdio.eprintln("warning: CPU jammed at PC=${m.cpu.reg_pc}")
                 break
+            }
+            if m.bus.uci.has_pending_fs() {
+                u64x.uci.service_fs(mut m.bus.uci)
             }
             if pending_run && u64x.prg.count_ready_on_screen(m.bus.ram) > ready_before {
                 u64x.prg.inject_run_command(mut m.bus)

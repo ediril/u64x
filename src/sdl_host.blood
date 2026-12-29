@@ -320,7 +320,7 @@ pub fn run_interactive(
     max_frames: u64,
     auto_run_after_load: bool,
     initial_joy_mode: u8,
-) -> i32 needs { SdlHost } {
+) -> i32 needs { SdlHost, std.sys.Fs } {
     let w = u64x.vic.PAL_CROP_W.to_i32()
     let h = u64x.vic.PAL_CROP_H.to_i32()
     let sr = m.bus.sid.sample_rate.to_i32()
@@ -504,6 +504,9 @@ pub fn run_interactive(
         if m.run_frame() == .Jammed {
             running = false
             break
+        }
+        if m.bus.uci.has_pending_fs() {
+            u64x.uci.service_fs(mut m.bus.uci)
         }
         if pending_run && u64x.prg.count_ready_on_screen(m.bus.ram) > ready_before {
             u64x.prg.inject_run_command(mut m.bus)

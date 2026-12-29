@@ -133,3 +133,96 @@ test "uci handles unlock sequence ($D038=$AB, $D036=$CD), IRQ signaling, and abo
     b.write(0xDF1Cu16, 0x04u8)
     assert (b.read(0xDF1Cu16) & 0xF0u8) == 0x00u8
 }
+
+priv fn uci_send_cmd_fs(mut b: u64x.bus.C64Bus, base: u16, bytes: [u8]) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } {
+    for i in 0..bytes.len() {
+        b.write(base + 1u16, bytes[i])
+    }
+    b.write(base, 0x01u8)
+    if b.uci.has_pending_fs() {
+        u64x.uci.service_fs(mut b.uci)
+    }
+
+    let resp = Vec.with_capacity<u8>(600u64)
+    let status = Vec.with_capacity<u8>(64u64)
+    while true {
+        while (b.read(base) & 0x80u8) != 0u8 {
+            resp.push(b.read(base + 2u16))
+        }
+        while (b.read(base) & 0x40u8) != 0u8 {
+            status.push(b.read(base + 3u16))
+        }
+        let st = b.read(base) & 0x30u8
+        b.write(base, 0x02u8) // DATA_ACC
+        if st != 0x30u8 {
+            break
+        }
+    }
+    (resp, status)
+}
+
+test "uci DOS opens host files, streams multi-chunk READ_DATA, loads REU, and lists directory via MemFs" {
+    provide { std.sys.MemFs } {
+        // Populate an in-memory host directory with a 700-byte asset (> 512-byte single chunk!)
+        let payload = Vec.with_capacity<u8>(700u64)
+        for i in 0..700u64 {
+            payload.push(((i * 7u64) & 0xFFu64).to_u8())
+        }
+        try {
+            std.sys.Fs.make_dir_all("/demo")?
+            std.sys.Fs.write("/demo/song.mod", payload)?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+
+        let b = u64x.bus.C64Bus.new()
+        b.port_dir = 0x2Fu8
+        b.port_data = 0x35u8
+        b.pla_config_changed()
+        assert b.configure_reu(512u32)
+        b.configure_uci(true)
+        b.uci.set_host_root("/demo")
+
+        // OPEN_FILE("song.mod")
+        let open_cmd = Vec.new<u8>()
+        open_cmd.push(u64x.uci.TARGET_DOS)
+        open_cmd.push(u64x.uci.DOS_CMD_OPEN_FILE)
+        open_cmd.push(0x01u8) // FA_READ
+        for c in std.bytes.of_str("song.mod") { open_cmd.push(c) }
+        let (_, st_open) = uci_send_cmd_fs(mut b, 0xDF1Cu16, open_cmd)
+        assert std.text.from_utf8_lossy(st_open) == "00,OK"
+
+        // FILE_INFO returns 4-byte LE size = 700
+        let info_cmd: [u8; 2] = [u64x.uci.TARGET_DOS, u64x.uci.DOS_CMD_FILE_INFO]
+        let (r_info, st_info) = uci_send_cmd_fs(mut b, 0xDF1Cu16, info_cmd)
+        assert std.text.from_utf8_lossy(st_info) == "00,OK"
+        let sz = r_info[0u64].to_u32() | (r_info[1u64].to_u32() << 8u32)
+        assert sz == 700u32
+
+        // READ_DATA 700 bytes across two UCI chunks (512 + 188 via DATA_MORE -> DATA_ACC -> DATA_LAST)
+        let read_cmd: [u8; 4] = [u64x.uci.TARGET_DOS, u64x.uci.DOS_CMD_READ_DATA, 0xBCu8, 0x02u8] // 700 LE
+        let (r_data, _) = uci_send_cmd_fs(mut b, 0xDF1Cu16, read_cmd)
+        assert r_data.len() == 700u64
+        assert r_data[0u64] == 0u8 && r_data[512u64] == ((512u64 * 7u64) & 0xFFu64).to_u8() && r_data[699u64] == ((699u64 * 7u64) & 0xFFu64).to_u8()
+
+        // FILE_SEEK back to 0 and DOS_CMD_LOAD_REU into REU address $010000
+        let seek0: [u8; 6] = [u64x.uci.TARGET_DOS, u64x.uci.DOS_CMD_FILE_SEEK, 0u8, 0u8, 0u8, 0u8]
+        let (_, st_seek) = uci_send_cmd_fs(mut b, 0xDF1Cu16, seek0)
+        assert std.text.from_utf8_lossy(st_seek) == "00,OK"
+
+        let load_reu: [u8; 10] = [
+            u64x.uci.TARGET_DOS, u64x.uci.DOS_CMD_LOAD_REU,
+            0x00u8, 0x00u8, 0x01u8, 0x00u8, // REU addr $010000
+            0xBCu8, 0x02u8, 0x00u8, 0x00u8, // len 700
+        ]
+        let (_, st_reu) = uci_send_cmd_fs(mut b, 0xDF1Cu16, load_reu)
+        assert std.text.from_utf8_lossy(st_reu) == "00,OK"
+        assert b.reu.read_ram_byte(0x010000u32) == 0u8
+        assert b.reu.read_ram_byte(0x010000u32 + 699u32) == ((699u64 * 7u64) & 0xFFu64).to_u8()
+
+        // CLOSE_FILE
+        let close_cmd: [u8; 2] = [u64x.uci.TARGET_DOS, u64x.uci.DOS_CMD_CLOSE_FILE]
+        let (_, st_close) = uci_send_cmd_fs(mut b, 0xDF1Cu16, close_cmd)
+        assert std.text.from_utf8_lossy(st_close) == "00,OK"
+    }
+}

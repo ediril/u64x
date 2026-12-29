@@ -92,8 +92,14 @@ pub const COLODORE_RGB: [u8; 48] = [
     0xAEu8, 0xAEu8, 0xAEu8, // 15 light grey
 ]
 
-// U64-II / C64 Ultimate CPU speed multiplier table (cycles per PHI2 cycle; u64_config.cc:327)
+// U64-II / C64 Ultimate CPU cycles per PHI2 cycle (measured on real C64U core 1.50; TRX64 vic.rs:1178).
+// Indices 14 and 15 run 47 and 63 CPU cycles/PHI2 (menu labels 48 and 64 MHz).
 pub const U64II_SPEEDS: [u32; 16] = [
+    1u32, 2u32, 3u32, 4u32, 6u32, 8u32, 10u32, 12u32,
+    14u32, 16u32, 20u32, 24u32, 32u32, 40u32, 47u32, 63u32,
+]
+
+const U64II_MENU_MHZ: [u32; 16] = [
     1u32, 2u32, 3u32, 4u32, 6u32, 8u32, 10u32, 12u32,
     14u32, 16u32, 20u32, 24u32, 32u32, 40u32, 48u32, 64u32,
 ]
@@ -114,7 +120,7 @@ pub fn u64_menu_as_d031(prefer: u8) -> u8 {
 pub fn u64_speed_index_for_mhz(mhz: u32) -> u8 {
     let best: u8 = 0u8
     for i in 0..16u64 {
-        if U64II_SPEEDS[i] <= mhz {
+        if U64II_MENU_MHZ[i] <= mhz {
             best = i.to_u8()
         }
     }

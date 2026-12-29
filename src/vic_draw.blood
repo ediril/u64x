@@ -360,7 +360,9 @@ priv fn resolve_color_token(v: VicII, token: u64, px: u64) -> u8 {
 priv fn draw_colors_6569(mut v: VicII, base: u64, i: u64) {
     let lookup_index = (i + 1u64) & 7u64
     let token = v.pixel_buffer[lookup_index].to_u64()
-    v.pixel_buffer[lookup_index] = resolve_color_token(v, token, lookup_index)
+    // Slot index is `i` (not `lookup_index`) so the 6569's 1-pixel color latency
+    // stays aligned across 8-pixel character boundaries (TRX64 vic_draw.rs:567-579).
+    v.pixel_buffer[lookup_index] = resolve_color_token(v, token, i)
     let pos = base + i
     if pos < FB_LEN {
         v.dbuf[pos] = v.pixel_buffer[i]

@@ -4,6 +4,13 @@ All notable completed milestones and changes to `u64x` are recorded here.
 
 ## Unreleased
 
+### Real-world C64 Ultimate software validation & UCI DOS filesystem (2026-12-29)
+- Validated `--ultimate` end to end against three real hardware-verified C64 Ultimate releases (`xahmol/mandelbrot-upic` v1.2.0, `xahmol/UltimateDemo2026` v1.1.2, and `xahmol/heartbeat-demo` v1.1.0), surfacing and fixing three real-software gaps:
+  - Fixed 6569 sub-cycle VIC-II color slot indexing in `src/vic_draw.blood` (`i` instead of `lookup_index`, matching `TRX64`), eliminating 1-pixel vertical streaks every 8 columns in 384×256 per-pixel border-color Upic rendering (`mandelbrot-upic`).
+  - Updated `U64II_SPEEDS` top two entries in `src/vic.blood` from `48, 64` to the real C64 Ultimate hardware-measured `47, 63` CPU cycles/PHI2 (`TRX64` `vic.rs`), eliminating right-edge scanline drift in 64 MHz Upic rendering.
+  - Implemented Gideon-compatible UCI DOS Target (`$01`/`$02`) host-directory filesystem commands in `src/uci.blood` (`OPEN_FILE`, `CLOSE_FILE`, `READ_DATA` with 512-byte `DATA_MORE`/`DATA_ACC` streaming, `FILE_SEEK`, `FILE_INFO`, `FILE_STAT`, `CHANGE_DIR`, `GET_PATH`, `COPY_UI_PATH`, `COPY_HOME_PATH`, `OPEN_DIR`, `READ_DIR`, `LOAD_REU`, `ECHO`) with `--uci-dir <dir>` (defaulting to the launched media file's folder), enabling `UltimateDemo2026` (`4ev.mod`) and `heartbeat-demo` (`maniac.reu`) to pass all hardware checks, load assets into 16 MB REU, and play live Ultimate Audio + SID music.
+- Added feature support checklist to `README.md`, regression tests for 6569 sub-cycle slot ordering (`src/turbo_tests.blood`) and UCI DOS `MemFs` streaming/REU loading (`src/uci_tests.blood`).
+
 ### Milestone 5 — C64 Ultimate hardware extensions (2026-12-29)
 - Added runtime-programmable 16-color RGB palette (`VicII.palette_rgb`, `set_palette_rgb`, `set_palette_color`, `get_palette_rgb`, `reset_palette`) and VICE/Ultimate `.vpl` parser (`u64x.vic.parse_vpl`) in `src/vic.blood`; programmed palettes survive C64 hardware resets and update `render_rgba` immediately.
 - Ported `TRX64`'s C64 Ultimate turbo CPU engine (`$D030`, `$D031`, `$D07A`/`$D07B`, `$D0BC–$D0FC` mirrors, U64-II speed table `[1..64]` MHz, badline stall suppression via `$D031` bit 7, and sub-cycle per-pixel VIC color writes) into `src/vic.blood`, `src/vic_draw.blood`, `src/bus.blood`, `src/cpu6510.blood`, and `src/c64_bus.blood` while keeping VIC-II, CIAs, SID, and 1541 locked to real-time 985,248 Hz PHI2 and keeping stock C64 mode open-bus at 1 MHz.
