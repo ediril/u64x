@@ -136,11 +136,17 @@ pub struct C64Bus {
     pub char_rom: Vec<u8>,
     pub color_ram: Vec<u8>,
     pub sid: u64x.sid.Sid6581,
+    pub sid2: u64x.sid.Sid6581,
+    pub sid2_base: u16, // 0 = disabled (stock C64), e.g. $D420 / $D500 / $DE00
     pub vic: u64x.vic.VicII,
     pub cia1: u64x.cia.CiaCore,
     pub cia2: u64x.cia.CiaCore,
     pub cart: u64x.cart.Cartridge,
     pub drive: u64x.drive.Drive1541,
+    pub reu: u64x.reu.Reu,
+    pub reu_dma_active: bool,
+    pub uci: u64x.uci.Uci,
+    pub sampler: u64x.sampler.UltimateSampler,
     pub keyboard: u64x.input.KeyboardMatrix,
     pub joy1: u64x.input.JoystickState,
     pub joy2: u64x.input.JoystickState,
@@ -172,11 +178,17 @@ pub fn C64Bus.new() -> C64Bus {
         char_rom: Vec.filled<u8>(CHARGEN_ROM_SIZE, 0u8),
         color_ram: Vec.filled<u8>(COLOR_RAM_SIZE, 0u8),
         sid: u64x.sid.Sid6581.new(),
+        sid2: u64x.sid.Sid6581.new(),
+        sid2_base: 0u16,
         vic: u64x.vic.VicII.new(),
         cia1,
         cia2,
         cart: u64x.cart.Cartridge.empty(),
         drive: u64x.drive.Drive1541.new(),
+        reu: u64x.reu.Reu.disabled(),
+        reu_dma_active: false,
+        uci: u64x.uci.Uci.disabled(),
+        sampler: u64x.sampler.UltimateSampler.disabled(),
         keyboard: u64x.input.KeyboardMatrix.new(),
         joy1: u64x.input.JoystickState.idle(),
         joy2: u64x.input.JoystickState.idle(),
@@ -200,10 +212,71 @@ pub fn C64Bus.sync_cart_lines(mut b: C64Bus) {
 }
 
 /// Attach a parsed `.crt` cartridge and assert its EXROM/GAME lines on the PLA.
+/// If UCI is enabled and EasyFlash occupies `$DF00-$DFFF`, relocates UCI to `$DE1C`.
 pub fn C64Bus.attach_cartridge(mut b: C64Bus, move cart: u64x.cart.Cartridge) {
     b.cart = move cart
     b.cart.reset()
     b.sync_cart_lines()
+    if b.uci.enabled && b.cart.kind == .EasyFlash {
+        b.uci.slot_base = u64x.uci.SLOT_BASE_DE1C
+    }
+}
+
+/// Enable or disable the Ultimate Command Interface (`$DF1C`, or `$DE1C` with EasyFlash).
+pub fn C64Bus.configure_uci(mut b: C64Bus, enabled: bool) {
+    if !enabled {
+        b.uci = u64x.uci.Uci.disabled()
+        return
+    }
+    let base = if b.cart.is_attached() && b.cart.kind == .EasyFlash {
+        u64x.uci.SLOT_BASE_DE1C
+    } else {
+        u64x.uci.SLOT_BASE_DF1C
+    }
+    b.uci.enable_at(base)
+}
+
+/// Configure a second stereo SID at `base_addr` (e.g. `$D420`, `$D500`, `$DE00`, or `0` to disable).
+pub fn C64Bus.configure_sid2(mut b: C64Bus, base_addr: u16) {
+    b.sid2_base = base_addr & 0xFFE0u16
+    b.sid2.reset()
+}
+
+/// Enable or disable the C64 Ultimate Audio 8-voice DMA PCM sampler (`$DF20-$DFFF`).
+pub fn C64Bus.configure_sampler(mut b: C64Bus, enabled: bool) {
+    if enabled {
+        b.sampler = u64x.sampler.UltimateSampler.new()
+    } else {
+        b.sampler = u64x.sampler.UltimateSampler.disabled()
+    }
+}
+
+/// Enable the full C64 Ultimate hardware profile:
+/// U64-II turbo registers (`$D030/$D031/$D07A/$D07B/$D0BC`), 16 MB REU, UCI,
+/// Dual SID stereo (`$D420`), and Ultimate Audio 8-voice DMA sampler (`$DF20-$DFFF`).
+pub fn C64Bus.configure_ultimate_defaults(mut b: C64Bus) {
+    let turbo_en = u64x.vic.U64_TURBO_EN_D031 | u64x.vic.U64_TURBO_EN_SCPU | u64x.vic.U64_TURBO_EN_D030
+    b.vic.configure_u64_turbo(true, turbo_en, 0x80u8)
+    let _ = b.configure_reu(16384u32)
+    b.configure_uci(true)
+    b.configure_sid2(0xD420u16)
+    b.configure_sampler(true)
+}
+
+/// Enable an REU of `size_kb` KiB (128, 256, 512, 1024, 2048, 4096, 8192, or 16384),
+/// or disable REU when `size_kb == 0`. Returns `false` for invalid sizes.
+pub fn C64Bus.configure_reu(mut b: C64Bus, size_kb: u32) -> bool {
+    if size_kb == 0u32 {
+        b.reu = u64x.reu.Reu.disabled()
+        return true
+    }
+    match u64x.reu.Reu.new(size_kb) {
+        .Some(r) => {
+            b.reu = move r
+            true
+        }
+        .None => false
+    }
 }
 
 /// Recompute the active PLA `MemConfig` from `$0000`/`$0001` and `EXROM`/`GAME`.
@@ -290,6 +363,7 @@ pub fn C64Bus.reset_chips(mut b: C64Bus) {
     b.clk = 0u64
     b.vic.reset()
     b.sid.reset()
+    b.sid2.reset()
     b.keyboard.clear()
     b.joy1 = u64x.input.JoystickState.idle()
     b.joy2 = u64x.input.JoystickState.idle()
@@ -302,6 +376,9 @@ pub fn C64Bus.reset_chips(mut b: C64Bus) {
     b.cia1.irq_events.clear()
     b.cia2.irq_events.clear()
     b.drive.reset()
+    b.reu.reset()
+    b.uci.on_c64_reset()
+    b.sampler.reset()
 }
 
 /// Dispatch any due CIA 1 / CIA 2 alarms at or before `clk`.
@@ -330,9 +407,17 @@ priv fn C64Bus.cia1_ports(b: C64Bus) -> u64x.cia.Cia1Ports {
 @inline
 priv fn C64Bus.io_read(mut b: C64Bus, addr: u16) -> u8 {
     if addr < 0xD400u16 {
+        match b.vic.u64_extra_read(addr) {
+            .Some(v) => return v
+            .None => {}
+        }
         b.vic.read_reg_mut((addr & 0x3Fu16).to_u8())
     } else if addr < 0xD800u16 {
-        b.sid.read((addr & 0x1Fu16).to_u64(), b.clk)
+        if b.sid2_base != 0u16 && (addr & 0xFFE0u16) == b.sid2_base {
+            b.sid2.read((addr & 0x1Fu16).to_u64(), b.clk)
+        } else {
+            b.sid.read((addr & 0x1Fu16).to_u64(), b.clk)
+        }
     } else if addr < 0xDC00u16 {
         (b.color_ram[(addr - 0xD800u16).to_u64()] & 0x0Fu8) | 0xF0u8
     } else if addr < 0xDD00u16 {
@@ -352,11 +437,33 @@ priv fn C64Bus.io_read(mut b: C64Bus, addr: u16) -> u8 {
         }
         u64x.cia.read(mut b.cia2, mut p2, addr)
     } else {
-        // $DE00-$DFFF expansion port IO1/IO2: cartridge first, then VIC-II Phi1 open bus
+        // $DE00-$DFFF expansion port IO1/IO2:
+        // UCI (8-byte window) -> SID2 (if mapped in $DE00-$DFFF) -> cartridge -> Ultimate Audio ($DF20-$DFFF) -> REU -> Phi1 open bus
+        if b.uci.enabled {
+            match b.uci.c64_read(addr) {
+                .Some(v) => return v
+                .None => {}
+            }
+        }
+        if b.sid2_base >= 0xDE00u16 && (addr & 0xFFE0u16) == b.sid2_base {
+            return b.sid2.read((addr & 0x1Fu16).to_u64(), b.clk)
+        }
         if b.cart.is_attached() {
             match b.cart.io_read(addr) {
                 .Some(v) => return v
                 .None => {}
+            }
+        }
+        if b.sampler.matches_addr(addr) {
+            b.sampler.catch_up(b.clk, b.reu)
+            return b.sampler.io_read(addr)
+        }
+        if (addr & 0xFF00u16) == 0xDF00u16 {
+            if b.reu_dma_active {
+                return 0u8
+            }
+            if b.reu.enabled {
+                return b.reu.io_read(addr & 0x1Fu16)
             }
         }
         b.vic.last_read_phi1
@@ -366,10 +473,21 @@ priv fn C64Bus.io_read(mut b: C64Bus, addr: u16) -> u8 {
 @overflow(wrap)
 @inline
 priv fn C64Bus.io_write(mut b: C64Bus, addr: u16, value: u8) {
+    // Snoop U64 UCI unlock sequence ($AB -> $D038 then $CD -> $D036) when Ultimate turbo is active
+    if b.vic.u64_turbo_enabled && b.uci.snoop_unlock(addr, value) && !b.uci.enabled {
+        b.configure_uci(true)
+    }
     if addr < 0xD400u16 {
+        if b.vic.u64_extra_write(addr) {
+            return
+        }
         b.vic.write_reg((addr & 0x3Fu16).to_u8(), value)
     } else if addr < 0xD800u16 {
-        b.sid.write((addr & 0x1Fu16).to_u64(), value, b.clk)
+        if b.sid2_base != 0u16 && (addr & 0xFFE0u16) == b.sid2_base {
+            b.sid2.write((addr & 0x1Fu16).to_u64(), value, b.clk)
+        } else {
+            b.sid.write((addr & 0x1Fu16).to_u64(), value, b.clk)
+        }
     } else if addr < 0xDC00u16 {
         b.color_ram[(addr - 0xD800u16).to_u64()] = value & 0x0Fu8
     } else if addr < 0xDD00u16 {
@@ -389,9 +507,26 @@ priv fn C64Bus.io_write(mut b: C64Bus, addr: u16, value: u8) {
                 b.drive.signal_atn(edge)
             }
         }
-    } else if b.cart.is_attached() {
-        if b.cart.io_write(addr, value) {
-            b.sync_cart_lines()
+    } else {
+        if b.uci.enabled && b.uci.c64_write(addr, value) {
+            u64x.uci.dispatch_pending(mut b.uci, mut b.vic, mut b.drive)
+            return
+        }
+        if b.sid2_base >= 0xDE00u16 && (addr & 0xFFE0u16) == b.sid2_base {
+            b.sid2.write((addr & 0x1Fu16).to_u64(), value, b.clk)
+            return
+        }
+        if b.cart.is_attached() {
+            if b.cart.io_write(addr, value) {
+                b.sync_cart_lines()
+            }
+        }
+        if b.sampler.matches_addr(addr) {
+            b.sampler.io_write(addr, value, b.clk, b.reu)
+            return
+        }
+        if (addr & 0xFF00u16) == 0xDF00u16 && !b.reu_dma_active && b.reu.enabled {
+            b.reu.io_write(addr & 0x1Fu16, value)
         }
     }
 }
@@ -490,6 +625,9 @@ pub fn C64Bus.write(mut b: C64Bus, addr: u16, value: u8) {
             return
         }
         b.ram[addr.to_u64()] = value
+        if addr == 0xFF00u16 && !b.reu_dma_active && b.reu.enabled {
+            b.reu.snoop_ff00()
+        }
     }
 }
 
@@ -563,12 +701,25 @@ impl CpuBus for C64Bus {
         b.vic.irq_line
     }
 
+    fn expansion_irq_line(b: Self) -> bool {
+        b.reu.irq || b.uci.irq_active() || b.sampler.irq_active()
+    }
+
     fn restore_nmi_press(mut b: Self, _clk: u64) -> bool {
         b.keyboard.poll_restore_press_edge()
     }
 
     fn poll_set_overflow(mut _b: Self, _clk: u64) -> bool {
         false
+    }
+
+    fn sync_turbo(b: Self) -> u32 {
+        b.vic.u64_speed_packed()
+    }
+
+    fn set_turbo_phase(mut b: Self, phase: u32, div: u32) -> () {
+        b.vic.turbo_phase = phase
+        b.vic.turbo_div = div
     }
 
     fn cpu_reset(mut b: Self) -> () {

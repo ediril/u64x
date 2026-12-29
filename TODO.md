@@ -2,18 +2,11 @@
 
 Ordered work queue and milestone roadmap. The first unchecked item is next.
 
-**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`), Milestone 3 SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS SDL2 frontend, and Milestone 4 `.crt` cartridges & cycle-accurate 1541 disk drive (`.d64`) (see `CHANGELOG.md`).
+**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`), Milestone 3 SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS SDL2 frontend, Milestone 4 `.crt` cartridges & cycle-accurate 1541 disk drive (`.d64`), and Milestone 5 C64 Ultimate hardware extensions (see `CHANGELOG.md`).
 
 ## Active Milestones
 
-- [ ] **Milestone 5 — C64 Ultimate hardware extensions**
-  - Port the Ultimate hardware extensions used by C64 Ultimate software (matching `TRX64` and Ultimate documentation):
-    - Runtime-programmable 16-color RGB palette.
-    - Turbo CPU speeds (up to 64 MHz) while preserving VIC timing.
-    - REU (RAM Expansion Unit).
-    - Ultimate Audio / dual SID stereo.
-    - Ultimate Command Interface (UCI) basics.
-  - **Checks:** Behavior tests verifying stock C64 software runs accurately and Ultimate features match documentation / `TRX64`.
+*(All planned C64 + C64 Ultimate core milestones M0–M5 are complete. Pick next direction from the optional/deferred items below or add new tasks here.)*
 
 ## Deferred / Optional (Only When Needed)
 

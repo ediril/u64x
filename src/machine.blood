@@ -34,10 +34,18 @@ pub fn C64Machine.hardware_reset(mut m: C64Machine) {
     m.int.trigger_reset()
 }
 
-/// Execute one 6510 instruction (plus any pending interrupt/alarm prologue).
+/// Execute one 6510 instruction (plus any pending interrupt/alarm prologue and REU DMA).
 @inline
 pub fn C64Machine.step(mut m: C64Machine) -> u64x.cpu.JamStatus {
-    u64x.cpu.execute(mut m.cpu, mut m.bus, mut m.int)
+    let st = u64x.cpu.execute(mut m.cpu, mut m.bus, mut m.int)
+    if m.bus.reu.dma_pending() {
+        m.service_reu_dma()
+    }
+    if m.bus.uci.reboot_requested {
+        m.bus.uci.reboot_requested = false
+        m.int.trigger_reset()
+    }
+    st
 }
 
 /// Advance the machine by at least `cycles` master clock cycles (stops early on JAM).
@@ -45,11 +53,18 @@ pub fn C64Machine.run_cycles(mut m: C64Machine, cycles: u64) -> u64x.cpu.JamStat
     let target = m.cpu.clk + cycles
     while m.cpu.clk < target {
         let st = u64x.cpu.execute(mut m.cpu, mut m.bus, mut m.int)
+        if m.bus.reu.dma_pending() {
+            m.service_reu_dma()
+        }
+        if m.bus.uci.reboot_requested {
+            m.bus.uci.reboot_requested = false
+            m.int.trigger_reset()
+        }
         if st == .Jammed {
             return .Jammed
         }
     }
-    m.bus.sid.catch_up(m.cpu.clk)
+    m.catch_up_audio()
     if m.bus.drive.enabled {
         m.bus.drive.catch_up(m.cpu.clk)
         m.bus.drive.update_activity()
@@ -58,21 +73,115 @@ pub fn C64Machine.run_cycles(mut m: C64Machine, cycles: u64) -> u64x.cpu.JamStat
 }
 
 /// Advance the machine until the VIC-II completes and publishes the next frame,
-/// catching SID PCM audio and any active 1541 drive up to the frame boundary.
+/// catching SID/Ultimate audio and any active 1541 drive up to the frame boundary.
 pub fn C64Machine.run_frame(mut m: C64Machine) -> u64x.cpu.JamStatus {
     let start_frame = m.bus.vic.frame
     while m.bus.vic.frame == start_frame {
         let st = u64x.cpu.execute(mut m.cpu, mut m.bus, mut m.int)
+        if m.bus.reu.dma_pending() {
+            m.service_reu_dma()
+        }
+        if m.bus.uci.reboot_requested {
+            m.bus.uci.reboot_requested = false
+            m.int.trigger_reset()
+        }
         if st == .Jammed {
             return .Jammed
         }
     }
-    m.bus.sid.catch_up(m.cpu.clk)
+    m.catch_up_audio()
     if m.bus.drive.enabled {
         m.bus.drive.catch_up(m.cpu.clk)
         m.bus.drive.update_activity()
     }
     .Ok
+}
+
+priv fn C64Machine.catch_up_audio(mut m: C64Machine) {
+    m.bus.sid.catch_up(m.cpu.clk)
+    if m.bus.sid2_base != 0u16 {
+        m.bus.sid2.catch_up(m.cpu.clk)
+    }
+    if m.bus.sampler.enabled {
+        m.bus.sampler.catch_up(m.cpu.clk, m.bus.reu)
+    }
+}
+
+priv fn C64Machine.clear_all_audio_pcm(mut m: C64Machine) {
+    m.bus.sid.clear_pcm()
+    m.bus.sid2.clear_pcm()
+    m.bus.sampler.clear_pcm()
+}
+
+impl u64x.reu.ReuHost for C64Machine {
+    fn dma_read(mut m: Self, addr: u16) -> u8 {
+        m.bus.read(addr)
+    }
+
+    fn dma_write(mut m: Self, addr: u16, value: u8) -> () {
+        m.bus.write(addr, value)
+    }
+
+    fn clk_inc(mut m: Self) -> () {
+        let clk = m.cpu.clk
+        m.bus.process_cia_alarms(clk)
+        for ev in m.bus.cia1.irq_events {
+            m.int.set_irq(u64x.cpu.INT_SRC_CIA1, ev.asserted, ev.clk)
+        }
+        m.bus.cia1.irq_events.clear()
+        for ev in m.bus.cia2.irq_events {
+            m.int.set_nmi(u64x.cpu.INT_SRC_CIA2, ev.asserted, ev.clk)
+        }
+        m.bus.cia2.irq_events.clear()
+        m.int.set_irq(u64x.cpu.INT_SRC_VIC, m.bus.vic.irq_line, clk)
+        if m.int.irq_clk <= clk {
+            m.int.irq_delay_cycles += 1u64
+        }
+        if m.int.nmi_clk <= clk {
+            m.int.nmi_delay_cycles += 1u64
+        }
+        m.cpu.clk += 1u64
+        let vbank = m.bus.vic_bank_base()
+        if m.bus.cart.has_ultimax_romh() {
+            let romh_off = m.bus.cart.current_romh_offset()
+            let _ = m.bus.vic.tick_with_romh(m.bus.ram, m.bus.char_rom, m.bus.cart.romh, romh_off, true, m.bus.color_ram, vbank)
+        } else {
+            let _ = m.bus.vic.tick(m.bus.ram, m.bus.char_rom, m.bus.color_ram, vbank)
+        }
+        m.bus.clk = m.cpu.clk
+        m.bus.cia1.clk = m.cpu.clk
+        m.bus.cia2.clk = m.cpu.clk
+    }
+
+    fn ba_low(m: Self) -> bool {
+        m.bus.vic.ba_low_flag
+    }
+
+    fn steal(mut m: Self) -> () {
+        let vbank = m.bus.vic_bank_base()
+        let stolen = if m.bus.cart.has_ultimax_romh() {
+            let romh_off = m.bus.cart.current_romh_offset()
+            m.bus.vic.steal_cycles_with_romh(m.bus.ram, m.bus.char_rom, m.bus.cart.romh, romh_off, true, m.bus.color_ram, vbank)
+        } else {
+            m.bus.vic.steal_cycles(m.bus.ram, m.bus.char_rom, m.bus.color_ram, vbank)
+        }
+        if stolen != 0u64 {
+            m.cpu.clk += stolen
+            m.bus.clk = m.cpu.clk
+            m.bus.cia1.clk = m.cpu.clk
+            m.bus.cia2.clk = m.cpu.clk
+            m.bus.process_cia_alarms(m.cpu.clk)
+        }
+    }
+}
+
+priv fn C64Machine.service_reu_dma(mut m: C64Machine) {
+    let reu = std.mem.replace(mut m.bus.reu, u64x.reu.Reu.disabled())
+    m.bus.reu_dma_active = true
+    reu.run_dma(mut m)
+    m.bus.reu_dma_active = false
+    m.bus.reu = move reu
+    m.int.set_irq(u64x.cpu.INT_SRC_EXPANSION, m.bus.reu.irq, m.cpu.clk)
 }
 
 /// Cold-boot and run frames until `READY.` appears in screen RAM (up to `max_frames`).
@@ -83,14 +192,14 @@ pub fn C64Machine.boot_to_ready(mut m: C64Machine, max_frames: u64) -> bool {
         if m.run_frame() == .Jammed {
             return false
         }
-        m.bus.sid.clear_pcm()
+        m.clear_all_audio_pcm()
         if u64x.prg.screen_contains_ready(m.bus.ram) {
             // Let KERNAL settle 4 frames into the idle keyboard scan loop
             for _ in 0..4u64 {
                 if m.run_frame() == .Jammed {
                     return false
                 }
-                m.bus.sid.clear_pcm()
+                m.clear_all_audio_pcm()
             }
             return true
         }
@@ -135,7 +244,61 @@ pub fn C64Machine.render_rgba(m: C64Machine, mut out: [u8]) {
     m.bus.vic.render_rgba(mut out)
 }
 
-/// Drain generated mono 16-bit PCM SID samples from the last frame(s) into `out`.
+/// Drain generated mono 16-bit PCM SID 1 samples from the last frame(s) into `out`.
 pub fn C64Machine.drain_audio(mut m: C64Machine, mut out: Vec<i16>) -> u64 {
     m.bus.sid.drain_pcm(mut out)
+}
+
+@inline
+priv fn clamp_mix_i16(v: i64) -> i16 {
+    if v > 32767i64 {
+        32767i16
+    } else if v < -32768i64 {
+        -32768i16
+    } else {
+        v.to_i16()
+    }
+}
+
+/// Drain mixed stereo interleaved 16-bit PCM (`[L0, R0, L1, R1, ...]`) across
+/// SID 1, optional Dual SID 2 (warm stereo panning), and optional Ultimate Audio sampler.
+/// Returns total `i16` sample count pushed (`2 * stereo_frames`).
+pub fn C64Machine.drain_audio_stereo(mut m: C64Machine, mut out: Vec<i16>) -> u64 {
+    let n1 = m.bus.sid.pcm.len()
+    let has_sid2 = m.bus.sid2_base != 0u16
+    let n2 = if has_sid2 { m.bus.sid2.pcm.len() } else { 0u64 }
+    let has_smp = m.bus.sampler.enabled
+    let ns = if has_smp { m.bus.sampler.pcm_l.len() } else { 0u64 }
+
+    let frames = n1
+    if n2 > frames { frames = n2 }
+    if ns > frames { frames = ns }
+
+    for i in 0..frames {
+        let s1: i64 = if i < n1 { m.bus.sid.pcm[i].to_i64() } else { 0i64 }
+        let l: i64 = s1
+        let r: i64 = s1
+        if has_sid2 {
+            let s2: i64 = if i < n2 { m.bus.sid2.pcm[i].to_i64() } else { 0i64 }
+            // Warm stereo separation (75/25 L/R for SID 1, 25/75 L/R for SID 2)
+            l = (s1 * 3i64 + s2) / 4i64
+            r = (s1 + s2 * 3i64) / 4i64
+        }
+        if has_smp && i < ns {
+            l += m.bus.sampler.pcm_l[i].to_i64()
+            r += m.bus.sampler.pcm_r[i].to_i64()
+        }
+        out.push(clamp_mix_i16(l))
+        out.push(clamp_mix_i16(r))
+    }
+
+    m.bus.sid.pcm.clear()
+    if has_sid2 {
+        m.bus.sid2.pcm.clear()
+    }
+    if has_smp {
+        m.bus.sampler.pcm_l.clear()
+        m.bus.sampler.pcm_r.clear()
+    }
+    frames * 2u64
 }

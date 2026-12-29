@@ -12,7 +12,7 @@ A cycle-accurate Commodore 64 and C64 Ultimate emulator in [Blood](https://githu
 
 ## Status
 
-Milestone 4 complete: playable cycle-accurate PAL Commodore 64 with 6510 CPU (`u64x.cpu`), dual 6526/6526A CIAs (`u64x.cia`), single-cycle VIC-II `viciisc` (`u64x.vic`), pure-Blood 44.1 kHz SID audio (`u64x.sid`), bidirectional keyboard matrix + joysticks + `RESTORE` NMI (`u64x.input`), `.prg` loader (`u64x.prg`), `.crt` cartridges (`u64x.cart`: Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash), cycle-accurate 1541 disk drive with `.d64` support (`u64x.iec`, `u64x.via`, `u64x.gcr`, `u64x.drive`), and the `u64x` headless + macOS SDL2 CLI. Next up: C64 Ultimate hardware extensions in Milestone 5 (`TODO.md`).
+Milestone 5 complete: playable cycle-accurate PAL Commodore 64 and C64 Ultimate emulator with 6510 CPU (`u64x.cpu`), dual 6526/6526A CIAs (`u64x.cia`), single-cycle VIC-II `viciisc` (`u64x.vic`), pure-Blood 44.1 kHz SID stereo audio (`u64x.sid`), bidirectional keyboard matrix + joysticks + `RESTORE` NMI (`u64x.input`), `.prg` loader (`u64x.prg`), `.crt` cartridges (`u64x.cart`: Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash), cycle-accurate 1541 disk drive with `.d64` support (`u64x.iec`, `u64x.via`, `u64x.gcr`, `u64x.drive`), and C64 Ultimate hardware extensions (`--ultimate`: runtime-programmable 16-color RGB palette + `.vpl` loader, turbo CPU up to 64 MHz preserving real-time PHI2, 128 KB–16 MB REU in `u64x.reu`, UCI `$DF1C`/`$DE1C` with DOS & Control target handlers in `u64x.uci`, Dual SID stereo at `$D420`, and Ultimate Audio 8-voice DMA PCM sampler in `u64x.sampler`). See `TODO.md` for deferred optional work (X mode, additional drive formats, MCP, WebAssembly).
 
 ## Building & Running (macOS)
 
@@ -23,6 +23,12 @@ blood build --release -o u64x
 
 # Interactive macOS window + live SID audio (boots BASIC, .prg, .crt, or .d64)
 ./u64x --rom-dir /path/to/c64/roms [program.prg | cart.crt | disk.d64]
+
+# Enable C64 Ultimate hardware extensions (64 MHz turbo regs, 16 MB REU, UCI, Dual SID $D420, Ultimate Audio)
+./u64x --ultimate --rom-dir /path/to/c64/roms [program.prg | cart.crt | disk.d64]
+
+# Granular Ultimate overrides (or custom .vpl palette)
+./u64x --reu 512 --sid2 D420 --turbo 16 --palette custom.vpl [program.prg]
 
 # Headless deterministic run with typed input, screen dump, screenshot, and WAV
 ./u64x --headless --rom-dir /path/to/c64/roms \

@@ -1,0 +1,366 @@
+// C64 Ultimate Audio 8-voice DMA PCM sampler ($DF20-$DFFF, voices 0..6 on C64 bus).
+//
+// Ported from GideonZ/1541ultimate fpga/io/sampler/vhdl_source/
+// (sampler_pkg.vhd, sampler_regs.vhd, sampler2.vhd; GPL-3.0-or-later) and
+// TRX64-Ultimate ADR-0069 (status byte = pending IRQ mask of all visible voices).
+
+namespace u64x.sampler
+
+// Sampler constants: 6.25 MHz voice divider clock (50 MHz / 8 voices in sampler2.vhd)
+pub const SAMPLER_CLOCK_HZ: u64 = 6250000u64
+pub const PAL_CLOCK_HZ: u64 = 985248u64
+pub const DEFAULT_SAMPLE_RATE: u32 = 44100u32
+pub const PCM_FRAME_CAP: u64 = 4096u64
+pub const NUM_VOICES: u64 = 8u64
+
+// Register offsets inside each 32-byte voice window (sampler_pkg.vhd:57-75)
+pub const REG_CONTROL: u16 = 0x00u16
+pub const REG_VOLUME: u16 = 0x01u16
+pub const REG_PAN: u16 = 0x02u16
+pub const REG_START_ADDR_H: u16 = 0x04u16
+pub const REG_START_ADDR_MH: u16 = 0x05u16
+pub const REG_START_ADDR_ML: u16 = 0x06u16
+pub const REG_START_ADDR_L: u16 = 0x07u16
+pub const REG_LENGTH_H: u16 = 0x09u16
+pub const REG_LENGTH_M: u16 = 0x0Au16
+pub const REG_LENGTH_L: u16 = 0x0Bu16
+pub const REG_RATE_H: u16 = 0x0Eu16
+pub const REG_RATE_L: u16 = 0x0Fu16
+pub const REG_REP_A_H: u16 = 0x11u16
+pub const REG_REP_A_M: u16 = 0x12u16
+pub const REG_REP_A_L: u16 = 0x13u16
+pub const REG_REP_B_H: u16 = 0x15u16
+pub const REG_REP_B_M: u16 = 0x16u16
+pub const REG_REP_B_L: u16 = 0x17u16
+pub const REG_CLEAR_IRQ: u16 = 0x1Fu16
+
+// Sampler version byte returned on odd register reads (sampler_regs.vhd:82)
+pub const SAMPLER_VERSION: u8 = 0x10u8
+
+// Voice playback states
+const STATE_IDLE: u8 = 0u8
+const STATE_PLAYING: u8 = 1u8
+const STATE_FINISHED: u8 = 2u8
+
+/// Single Ultimate Audio DMA voice state.
+@derive(Copy)
+pub struct SamplerVoice {
+    pub enable: bool,
+    pub repeat: bool,
+    pub interrupt: bool,
+    pub interleave: bool,
+    pub is_16bit: bool,
+    pub volume: u8,       // 6-bit (0..63), reset 32
+    pub pan: u8,          // 4-bit (0=full left .. 15=full right), reset 8
+    pub start_addr: u32,  // 26-bit byte address in REU RAM
+    pub length: u32,      // 24-bit byte length
+    pub repeat_a: u32,    // 24-bit loop start offset
+    pub repeat_b: u32,    // 24-bit loop end offset
+    pub rate: u16,        // 16-bit divider (sample_hz = 6,250,000 / (rate + 1))
+    pub state: u8,
+    pub position: u32,
+    pub divider_rem: u32,
+    pub sample_out: i16,
+}
+
+pub fn SamplerVoice.new() -> SamplerVoice {
+    SamplerVoice {
+        enable: false,
+        repeat: false,
+        interrupt: false,
+        interleave: false,
+        is_16bit: false,
+        volume: 32u8,
+        pan: 8u8,
+        start_addr: 0u32,
+        length: 0u32,
+        repeat_a: 0u32,
+        repeat_b: 0u32,
+        rate: 0u16,
+        state: STATE_IDLE,
+        position: 0u32,
+        divider_rem: 0u32,
+        sample_out: 0i16,
+    }
+}
+
+/// C64 Ultimate Audio 8-voice DMA PCM sampler (C64 window `$DF20-$DFFF`, voices 0..6).
+pub struct UltimateSampler {
+    pub enabled: bool,
+    pub voices: [SamplerVoice; 8],
+    pub irq_status: u8,
+    pub last_clk: u64,
+    pub clock_hz: u64,
+    pub sample_rate: u32,
+    priv sample_accum: u64,
+    priv tick_frac: u64,
+    pub pcm_l: Vec<i16>,
+    pub pcm_r: Vec<i16>,
+}
+
+/// Construct a disabled zero-allocation Ultimate Audio sampler (stock C64 default).
+pub fn UltimateSampler.disabled() -> UltimateSampler {
+    UltimateSampler {
+        enabled: false,
+        voices: [SamplerVoice.new(); 8],
+        irq_status: 0u8,
+        last_clk: 0u64,
+        clock_hz: PAL_CLOCK_HZ,
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        sample_accum: 0u64,
+        tick_frac: 0u64,
+        pcm_l: [],
+        pcm_r: [],
+    }
+}
+
+/// Construct an enabled Ultimate Audio sampler mapped at `$DF20-$DFFF`.
+pub fn UltimateSampler.new() -> UltimateSampler {
+    UltimateSampler {
+        enabled: true,
+        voices: [SamplerVoice.new(); 8],
+        irq_status: 0u8,
+        last_clk: 0u64,
+        clock_hz: PAL_CLOCK_HZ,
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        sample_accum: 0u64,
+        tick_frac: 0u64,
+        pcm_l: Vec.with_capacity<i16>(PCM_FRAME_CAP),
+        pcm_r: Vec.with_capacity<i16>(PCM_FRAME_CAP),
+    }
+}
+
+/// Reset playback state and voice registers while preserving enabled flag.
+pub fn UltimateSampler.reset(mut u: UltimateSampler) {
+    for i in 0..NUM_VOICES {
+        u.voices[i] = SamplerVoice.new()
+    }
+    u.irq_status = 0u8
+    u.last_clk = 0u64
+    u.sample_accum = 0u64
+    u.tick_frac = 0u64
+    u.pcm_l.clear()
+    u.pcm_r.clear()
+}
+
+/// True when any visible sampler voice has an unacknowledged end-of-sample IRQ.
+@inline
+pub fn UltimateSampler.irq_active(u: UltimateSampler) -> bool {
+    u.enabled && (u.irq_status & 0x7Fu8) != 0u8
+}
+
+/// True if `addr` falls in the C64 Ultimate Audio window (`$DF20-$DFFF`).
+@inline
+pub fn UltimateSampler.matches_addr(u: UltimateSampler, addr: u16) -> bool {
+    u.enabled && addr >= 0xDF20u16 && addr <= 0xDFFFu16
+}
+
+/// Read an Ultimate Audio register at `$DF20-$DFFF`:
+/// even offsets return the pending IRQ mask across voices 0..6 (ADR-0069),
+/// odd offsets return version `$10` (sampler_regs.vhd:82).
+@inline
+pub fn UltimateSampler.io_read(u: UltimateSampler, addr: u16) -> u8 {
+    if (addr & 1u16) == 0u16 {
+        u.irq_status & 0x7Fu8
+    } else {
+        SAMPLER_VERSION
+    }
+}
+
+@inline
+priv fn fetch_voice_sample(v: SamplerVoice, reu: u64x.reu.Reu) -> (i16, u32) {
+    let addr = (v.start_addr + v.position) & 0x03FF_FFFFu32
+    if !v.is_16bit {
+        let b = reu.read_ram_byte(addr)
+        let signed8: i32 = if b >= 128u8 { b.to_i32() - 256i32 } else { b.to_i32() }
+        let sample = (signed8 << 8i32).to_i16()
+        let step: u32 = if v.interleave { 2u32 } else { 1u32 }
+        (sample, (v.position + step) & 0x00FF_FFFFu32)
+    } else {
+        let lo = reu.read_ram_byte(addr).to_u32()
+        let hi = reu.read_ram_byte((addr + 1u32) & 0x03FF_FFFFu32).to_u32()
+        let raw16 = lo | (hi << 8u32)
+        let signed16: i32 = if raw16 >= 32768u32 { raw16.to_i32() - 65536i32 } else { raw16.to_i32() }
+        let step: u32 = if v.interleave { 4u32 } else { 2u32 }
+        (signed16.to_i16(), (v.position + step) & 0x00FF_FFFFu32)
+    }
+}
+
+/// Write an Ultimate Audio voice register at `$DF20-$DFFF` after catching up to `clk`.
+pub fn UltimateSampler.io_write(
+    mut u: UltimateSampler,
+    addr: u16,
+    value: u8,
+    clk: u64,
+    reu: u64x.reu.Reu,
+) {
+    if !u.matches_addr(addr) {
+        return
+    }
+    u.catch_up(clk, reu)
+    let voice_idx = (((addr >> 5u16) & 0x07u16) - 1u16).to_u64()
+    if voice_idx >= 7u64 {
+        return
+    }
+    let reg = addr & 0x1Fu16
+    let v = u.voices[voice_idx]
+
+    match reg {
+        0x00u16 => {
+            v.enable = (value & 0x01u8) != 0u8
+            v.repeat = (value & 0x02u8) != 0u8
+            v.interrupt = (value & 0x04u8) != 0u8
+            v.is_16bit = (value & 0x30u8) != 0u8
+            v.interleave = (value & 0x40u8) != 0u8
+            if v.state == STATE_IDLE && v.enable {
+                v.state = STATE_PLAYING
+                v.position = 0u32
+                v.divider_rem = v.rate.to_u32()
+                let (s, next_pos) = fetch_voice_sample(v, reu)
+                v.sample_out = s
+                v.position = next_pos
+            } else if v.state == STATE_PLAYING && !v.enable && !v.repeat {
+                v.state = STATE_IDLE
+                v.sample_out = 0i16
+            } else if v.state == STATE_FINISHED && !v.enable {
+                v.state = STATE_IDLE
+                v.sample_out = 0i16
+            }
+        }
+        0x01u16 => v.volume = value & 0x3Fu8
+        0x02u16 => v.pan = value & 0x0Fu8
+        0x04u16 => v.start_addr = (v.start_addr & 0x00FF_FFFFu32) | ((value & 0x03u8).to_u32() << 24u32)
+        0x05u16 => v.start_addr = (v.start_addr & 0x0300_FFFFu32) | (value.to_u32() << 16u32)
+        0x06u16 => v.start_addr = (v.start_addr & 0x03FF_00FFu32) | (value.to_u32() << 8u32)
+        0x07u16 => v.start_addr = (v.start_addr & 0x03FF_FF00u32) | value.to_u32()
+        0x09u16 => v.length = (v.length & 0x0000_FFFFu32) | (value.to_u32() << 16u32)
+        0x0Au16 => v.length = (v.length & 0x00FF_00FFu32) | (value.to_u32() << 8u32)
+        0x0Bu16 => v.length = (v.length & 0x00FF_FF00u32) | value.to_u32()
+        0x0Eu16 => v.rate = (v.rate & 0x00FFu16) | (value.to_u16() << 8u16)
+        0x0Fu16 => v.rate = (v.rate & 0xFF00u16) | value.to_u16()
+        0x11u16 => v.repeat_a = (v.repeat_a & 0x0000_FFFFu32) | (value.to_u32() << 16u32)
+        0x12u16 => v.repeat_a = (v.repeat_a & 0x00FF_00FFu32) | (value.to_u32() << 8u32)
+        0x13u16 => v.repeat_a = (v.repeat_a & 0x00FF_FF00u32) | value.to_u32()
+        0x15u16 => v.repeat_b = (v.repeat_b & 0x0000_FFFFu32) | (value.to_u32() << 16u32)
+        0x16u16 => v.repeat_b = (v.repeat_b & 0x00FF_00FFu32) | (value.to_u32() << 8u32)
+        0x17u16 => v.repeat_b = (v.repeat_b & 0x00FF_FF00u32) | value.to_u32()
+        0x1Fu16 => {
+            if value == 0xFFu8 {
+                u.irq_status = 0u8
+            } else if (value & 0x01u8) != 0u8 {
+                u.irq_status &= ~(1u8 << voice_idx.to_u8())
+            }
+        }
+        _ => {}
+    }
+    u.voices[voice_idx] = v
+}
+
+priv fn UltimateSampler.step_voices(mut u: UltimateSampler, sampler_ticks: u32, reu: u64x.reu.Reu) {
+    if sampler_ticks == 0u32 {
+        return
+    }
+    for i in 0..7u64 {
+        let v = u.voices[i]
+        if v.state != STATE_PLAYING {
+            continue
+        }
+        let rem = sampler_ticks
+        while rem > 0u32 && v.state == STATE_PLAYING {
+            if rem <= v.divider_rem {
+                v.divider_rem -= rem
+                rem = 0u32
+            } else {
+                rem -= v.divider_rem + 1u32
+                v.divider_rem = v.rate.to_u32()
+                if v.repeat && v.enable && v.position >= v.repeat_b && v.repeat_b > 0u32 {
+                    v.position = v.repeat_a
+                } else if v.position >= v.length && v.length > 0u32 {
+                    v.state = STATE_FINISHED
+                    v.sample_out = 0i16
+                    if v.interrupt {
+                        u.irq_status |= 1u8 << i.to_u8()
+                    }
+                    break
+                }
+                let (s, next_pos) = fetch_voice_sample(v, reu)
+                v.sample_out = s
+                v.position = next_pos
+            }
+        }
+        u.voices[i] = v
+    }
+}
+
+@inline
+priv fn clamp_i16(v: i64) -> i16 {
+    if v > 32767i64 {
+        32767i16
+    } else if v < -32768i64 {
+        -32768i16
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn UltimateSampler.mix_stereo_sample(u: UltimateSampler) -> (i16, i16) {
+    let acc_l: i64 = 0i64
+    let acc_r: i64 = 0i64
+    for i in 0..7u64 {
+        let v = u.voices[i]
+        if v.state != STATE_PLAYING || v.volume == 0u8 {
+            continue
+        }
+        let s = v.sample_out.to_i64() * v.volume.to_i64()
+        let pan_r = v.pan.to_i64()       // 0..15
+        let pan_l = 15i64 - pan_r        // 15..0
+        // Scale down by (64 * 15 * 4) so multiple full-volume voices mix cleanly with SID
+        acc_l += (s * pan_l) / 3840i64
+        acc_r += (s * pan_r) / 3840i64
+    }
+    (clamp_i16(acc_l), clamp_i16(acc_r))
+}
+
+/// Catch the sampler up to master clock `clk`, generating stereo 44.1 kHz PCM samples.
+pub fn UltimateSampler.catch_up(mut u: UltimateSampler, clk: u64, reu: u64x.reu.Reu) {
+    if !u.enabled || clk <= u.last_clk {
+        return
+    }
+    let remaining = clk - u.last_clk
+    u.last_clk = clk
+    let sr = u.sample_rate.to_u64()
+    let clk_hz = u.clock_hz
+
+    while remaining > 0u64 {
+        let need = clk_hz - u.sample_accum
+        let step = (need + sr - 1u64) / sr
+        if step == 0u64 {
+            step = 1u64
+        }
+        if step > remaining {
+            step = remaining
+        }
+        // Advance 6.25 MHz voice divider clock proportionally to C64 PHI2 cycles
+        let num = u.tick_frac + step * SAMPLER_CLOCK_HZ
+        let st = (num / clk_hz).to_u32()
+        u.tick_frac = num % clk_hz
+        u.step_voices(st, reu)
+
+        u.sample_accum += step * sr
+        remaining -= step
+        while u.sample_accum >= clk_hz {
+            u.sample_accum -= clk_hz
+            let (sl, sr_val) = u.mix_stereo_sample()
+            if u.pcm_l.len() < PCM_FRAME_CAP {
+                u.pcm_l.push(sl)
+                u.pcm_r.push(sr_val)
+            }
+        }
+    }
+}
+
+/// Discard buffered stereo PCM samples.
+pub fn UltimateSampler.clear_pcm(mut u: UltimateSampler) {
+    u.pcm_l.clear()
+    u.pcm_r.clear()
+}

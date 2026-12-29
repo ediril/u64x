@@ -150,12 +150,22 @@ impl u64x.bus.CpuBus for FlatTestBus {
         b.vic_irq
     }
 
+    fn expansion_irq_line(_b: Self) -> bool {
+        false
+    }
+
     fn restore_nmi_press(mut _b: Self, _clk: u64) -> bool {
         false
     }
     fn poll_set_overflow(mut _b: Self, _clk: u64) -> bool {
         false
     }
+
+    fn sync_turbo(_b: Self) -> u32 {
+        0x101u32
+    }
+
+    fn set_turbo_phase(mut _b: Self, _phase: u32, _div: u32) -> () {}
 
     fn cpu_reset(mut b: Self) -> () {
         b.reset_calls += 1u64

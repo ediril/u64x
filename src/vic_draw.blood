@@ -346,10 +346,21 @@ priv fn draw_border8(mut v: VicII) {
 }
 
 @inline
+priv fn resolve_color_token(v: VicII, token: u64, px: u64) -> u8 {
+    if v.subcycle_mask != 0u16 && token >= 0x20u64 && token <= 0x2Eu64 {
+        let r = token - 0x20u64
+        if (v.subcycle_mask & (1u16 << r.to_u16())) != 0u16 {
+            return v.subcycle_slots[r * 8u64 + px]
+        }
+    }
+    v.cregs[token]
+}
+
+@inline
 priv fn draw_colors_6569(mut v: VicII, base: u64, i: u64) {
     let lookup_index = (i + 1u64) & 7u64
     let token = v.pixel_buffer[lookup_index].to_u64()
-    v.pixel_buffer[lookup_index] = v.cregs[token]
+    v.pixel_buffer[lookup_index] = resolve_color_token(v, token, lookup_index)
     let pos = base + i
     if pos < FB_LEN {
         v.dbuf[pos] = v.pixel_buffer[i]
@@ -363,7 +374,7 @@ priv fn draw_colors_8565(mut v: VicII, base: u64, i: u64) {
         v.pixel_buffer[0u64] = 0x0Fu8
     } else {
         let token = v.pixel_buffer[i].to_u64()
-        v.pixel_buffer[i] = v.cregs[token]
+        v.pixel_buffer[i] = resolve_color_token(v, token, i)
     }
     let pos = base + i
     if pos < FB_LEN {
@@ -390,6 +401,16 @@ priv fn draw_colors8(mut v: VicII) {
         for i in 0..8u64 { draw_colors_8565(mut v, base, i) }
     }
     v.dbuf_offset += 8u64
+
+    if v.subcycle_mask != 0u16 {
+        let m = v.subcycle_mask
+        for r in 0..15u64 {
+            if (m & (1u16 << r.to_u16())) != 0u16 {
+                v.cregs[0x20u64 + r] = v.subcycle_slots[r * 8u64 + 7u64]
+            }
+        }
+        v.subcycle_mask = 0u16
+    }
 
     v.draw_last_color_reg = v.last_color_reg
     v.draw_last_color_value = v.last_color_value

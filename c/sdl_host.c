@@ -481,7 +481,7 @@ int32_t u64x_sdl_init(const char *title, int32_t width, int32_t height, int32_t 
     SDL_zero(want);
     want.freq = g_sample_rate;
     want.format = AUDIO_S16LSB;
-    want.channels = 1;
+    want.channels = 2; // stereo interleaved (SID 1 + Dual SID 2 + Ultimate Audio sampler)
     want.samples = 512;
     want.callback = NULL; // push model via SDL_QueueAudio
 
@@ -555,7 +555,7 @@ void u64x_sdl_present(const uint8_t *rgba, int32_t pitch) {
 #endif
     // When unfocused, prioritize keeping the audio queue healthy over presenting every frame
     if (!(flags & SDL_WINDOW_INPUT_FOCUS) && g_audio_dev != 0) {
-        uint32_t low_water = (uint32_t)(g_sample_rate * 2 / 20); // ~50 ms
+        uint32_t low_water = (uint32_t)(g_sample_rate * 4 / 20); // ~50 ms stereo s16le
         if (SDL_GetQueuedAudioSize(g_audio_dev) < low_water) {
             return;
         }
@@ -572,7 +572,7 @@ void u64x_sdl_queue_audio(const int16_t *samples, int32_t count) {
         return;
     }
     // Bound queued latency to ~250 ms so long OS suspends never accumulate unbounded lag
-    uint32_t max_bytes = (uint32_t)(g_sample_rate * 2 / 4);
+    uint32_t max_bytes = (uint32_t)(g_sample_rate * 4 / 4); // ~250 ms stereo s16le
     if (SDL_GetQueuedAudioSize(g_audio_dev) > max_bytes) {
         SDL_ClearQueuedAudio(g_audio_dev);
     }

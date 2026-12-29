@@ -1,0 +1,598 @@
+// Commodore 17xx / Ultimate RAM Expansion Unit (REU: 128 KB .. 16 MB at $DF00-$DF0A).
+//
+// 1:1 port of TRX64 crates/trx64-core/src/reu.rs (GPL-3.0-or-later), itself a
+// 1:1 port of VICE src/c64/cart/reu.c (GPL-2.0-or-later):
+// - REC register file + Half-Autoload shadow registers
+// - 1700 (128K), 1764 (256K), 1750 (512K), and Ultimate 1M..16M sizes with
+//   hardware 512K REC wraparound semantics and unbacked-DRAM floating-bus latch
+// - Immediate and $FF00-triggered DMA across STASH, FETCH, SWAP, and VERIFY
+//   (including all three documented 17xx verify-error edge cases)
+// - Real C64 cycle stealing via `ReuHost` and expansion IRQ generation
+
+namespace u64x.reu
+
+// REC register offsets ($DF00-$DF0A)
+pub const REG_STATUS: u16 = 0x00u16
+pub const REG_COMMAND: u16 = 0x01u16
+pub const REG_BASEADDR_LOW: u16 = 0x02u16
+pub const REG_BASEADDR_HIGH: u16 = 0x03u16
+pub const REG_RAMADDR_LOW: u16 = 0x04u16
+pub const REG_RAMADDR_HIGH: u16 = 0x05u16
+pub const REG_BANK: u16 = 0x06u16
+pub const REG_BLOCKLEN_LOW: u16 = 0x07u16
+pub const REG_BLOCKLEN_HIGH: u16 = 0x08u16
+pub const REG_INTERRUPT: u16 = 0x09u16
+pub const REG_ADDR_CONTROL: u16 = 0x0Au16
+pub const REG_FIRST_UNUSED: u16 = 0x0Bu16
+
+// Status register bits ($DF00)
+pub const STATUS_256K_CHIPS: u8 = 0x10u8
+pub const STATUS_VERIFY_ERROR: u8 = 0x20u8
+pub const STATUS_END_OF_BLOCK: u8 = 0x40u8
+pub const STATUS_INTERRUPT_PENDING: u8 = 0x80u8
+
+// Command register bits ($DF01)
+pub const CMD_TRANSFER_TYPE_MASK: u8 = 0x03u8
+pub const CMD_TYPE_TO_REU: u8 = 0x00u8
+pub const CMD_TYPE_FROM_REU: u8 = 0x01u8
+pub const CMD_TYPE_SWAP: u8 = 0x02u8
+pub const CMD_TYPE_VERIFY: u8 = 0x03u8
+pub const CMD_FF00_TRIGGER_DISABLED: u8 = 0x10u8
+pub const CMD_AUTOLOAD: u8 = 0x20u8
+pub const CMD_EXECUTE: u8 = 0x80u8
+
+// Bank, interrupt mask, and address control masks
+const BANK_UNUSED: u8 = 0xF8u8
+pub const INT_UNUSED_MASK: u8 = 0x1Fu8
+pub const INT_VERIFY_ENABLED: u8 = 0x20u8
+pub const INT_END_OF_BLOCK_ENABLED: u8 = 0x40u8
+pub const INT_INTERRUPTS_ENABLED: u8 = 0x80u8
+
+pub const ADDR_CONTROL_UNUSED_MASK: u8 = 0x3Fu8
+pub const ADDR_CONTROL_FIX_REC: u8 = 0x40u8
+pub const ADDR_CONTROL_FIX_C64: u8 = 0x80u8
+
+// Pending transfer states
+const PENDING_NONE: u8 = 0u8
+const PENDING_IMMEDIATE: u8 = 1u8
+const PENDING_ARMED_FF00: u8 = 2u8
+
+/// Host bus surface driven by REU DMA transfers (VICE `reu_ba` + C64 bus R/W).
+pub trait ReuHost {
+    fn dma_read(mut h: Self, addr: u16) -> u8;
+    fn dma_write(mut h: Self, addr: u16, value: u8) -> ();
+    fn clk_inc(mut h: Self) -> ();
+    fn ba_low(h: Self) -> bool;
+    fn steal(mut h: Self) -> ();
+}
+
+/// Per-model DRAM/REC geometry (`rec_options_s`, VICE reu.c:387-432).
+@derive(Copy, Eq)
+priv struct RecOptions {
+    wrap_around: u32,
+    dram_wrap_around: u32,
+    not_backedup_addresses: u32,
+    wrap_around_mask_when_storing: u32,
+    reg_bank_unused: u8,
+    status_preset: u8,
+}
+
+priv fn rec_options_for_size(size_kb: u32) -> Option<RecOptions> {
+    let o = RecOptions {
+        wrap_around: 0x80000u32,
+        dram_wrap_around: 0x80000u32,
+        not_backedup_addresses: size_kb << 10u32,
+        wrap_around_mask_when_storing: 0x7FFFFu32,
+        reg_bank_unused: BANK_UNUSED,
+        status_preset: STATUS_256K_CHIPS,
+    }
+    if size_kb == 128u32 {
+        o.status_preset = 0u8
+        o.wrap_around = 0x20000u32
+        o.dram_wrap_around = 0x20000u32
+        .Some(o)
+    } else if size_kb == 256u32 || size_kb == 512u32 {
+        .Some(o)
+    } else if size_kb == 1024u32 || size_kb == 2048u32 || size_kb == 4096u32
+        || size_kb == 8192u32 || size_kb == 16384u32
+    {
+        o.reg_bank_unused = 0u8
+        o.dram_wrap_around = size_kb * 1024u32
+        o.wrap_around_mask_when_storing = (size_kb * 1024u32) - 1u32
+        .Some(o)
+    } else {
+        .None
+    }
+}
+
+/// REC register file including Half-Autoload shadow latches (VICE reu.c:189-215).
+@derive(Copy, Eq)
+priv struct Rec {
+    status: u8,
+    command: u8,
+    base_computer: u16,
+    base_reu: u16,
+    bank_reu: u8,
+    transfer_length: u16,
+    int_mask_reg: u8,
+    address_control_reg: u8,
+    base_computer_shadow: u16,
+    base_reu_shadow: u16,
+    bank_reu_shadow: u8,
+    transfer_length_shadow: u16,
+}
+
+priv fn rec_zero() -> Rec {
+    Rec {
+        status: 0u8,
+        command: 0u8,
+        base_computer: 0u16,
+        base_reu: 0u16,
+        bank_reu: 0u8,
+        transfer_length: 0u16,
+        int_mask_reg: 0u8,
+        address_control_reg: 0u8,
+        base_computer_shadow: 0u16,
+        base_reu_shadow: 0u16,
+        bank_reu_shadow: 0u8,
+        transfer_length_shadow: 0u16,
+    }
+}
+
+/// Commodore 17xx / Ultimate RAM Expansion Unit.
+pub struct Reu {
+    pub enabled: bool,
+    pub size_kb: u32,
+    priv opt: RecOptions,
+    priv rec: Rec,
+    pub ram: Vec<u8>,
+    pub floating_bus: u8,
+    pub irq: bool,
+    priv pending: u8,
+    pub dma_active: bool,
+    priv ba_delay: u32,
+    priv ba_last_cycle: bool,
+}
+
+/// Disabled zero-allocation REU placeholder (stock C64 mode).
+pub fn Reu.disabled() -> Reu {
+    Reu {
+        enabled: false,
+        size_kb: 0u32,
+        opt: RecOptions {
+            wrap_around: 0x80000u32,
+            dram_wrap_around: 0x80000u32,
+            not_backedup_addresses: 0u32,
+            wrap_around_mask_when_storing: 0x7FFFFu32,
+            reg_bank_unused: BANK_UNUSED,
+            status_preset: 0u8,
+        },
+        rec: rec_zero(),
+        ram: [],
+        floating_bus: 0xFFu8,
+        irq: false,
+        pending: PENDING_NONE,
+        dma_active: false,
+        ba_delay: 0u32,
+        ba_last_cycle: false,
+    }
+}
+
+/// Construct an enabled REU of `size_kb` KiB (128, 256, 512, 1024, 2048, 4096, 8192, or 16384).
+/// Returns `.None` for unsupported sizes (matching VICE / TRX64).
+pub fn Reu.new(size_kb: u32) -> Option<Reu> {
+    let opt = match rec_options_for_size(size_kb) {
+        .Some(o) => o
+        .None => return .None
+    }
+    let byte_len = size_kb.to_u64() << 10u64
+    let r = Reu {
+        enabled: true,
+        size_kb,
+        opt,
+        rec: rec_zero(),
+        ram: Vec.filled<u8>(byte_len, 0u8),
+        floating_bus: 0xFFu8,
+        irq: false,
+        pending: PENDING_NONE,
+        dma_active: false,
+        ba_delay: 0u32,
+        ba_last_cycle: false,
+    }
+    r.reset()
+    .Some(r)
+}
+
+/// Reset REC registers to power-on state while preserving DRAM contents (VICE reu.c:602).
+pub fn Reu.reset(mut r: Reu) {
+    if !r.enabled {
+        return
+    }
+    r.rec = rec_zero()
+    r.rec.status = r.opt.status_preset
+    r.rec.command = CMD_FF00_TRIGGER_DISABLED
+    r.rec.transfer_length = 0xFFFFu16
+    r.rec.transfer_length_shadow = 0xFFFFu16
+    r.rec.bank_reu = r.opt.reg_bank_unused
+    r.rec.bank_reu_shadow = r.opt.reg_bank_unused
+    r.rec.int_mask_reg = INT_UNUSED_MASK
+    r.rec.address_control_reg = ADDR_CONTROL_UNUSED_MASK
+    r.irq = false
+    r.pending = PENDING_NONE
+    r.dma_active = false
+    r.ba_delay = 0u32
+    r.ba_last_cycle = false
+}
+
+/// True when an immediate (or $FF00-triggered) DMA transfer is ready to execute.
+@inline
+pub fn Reu.dma_pending(r: Reu) -> bool {
+    r.enabled && r.pending == PENDING_IMMEDIATE
+}
+
+/// Snoop a C64 bus write to `$FF00` (triggers an armed transfer on the next boundary).
+@inline
+pub fn Reu.snoop_ff00(mut r: Reu) {
+    if r.enabled && r.pending == PENDING_ARMED_FF00 {
+        r.pending = PENDING_IMMEDIATE
+    }
+}
+
+/// Direct read of REU DRAM byte (used by Ultimate Audio sampler & tests).
+@overflow(wrap)
+@inline
+pub fn Reu.read_ram_byte(r: Reu, addr: u32) -> u8 {
+    if !r.enabled || r.ram.len() == 0u64 {
+        return r.floating_bus
+    }
+    let a = addr & (r.opt.dram_wrap_around - 1u32)
+    if a < r.opt.not_backedup_addresses && a.to_u64() < r.ram.len() {
+        r.ram[a.to_u64()]
+    } else {
+        r.floating_bus
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn Reu.store_to_reu(mut r: Reu, reu_addr: u32, value: u8) {
+    let a = reu_addr & (r.opt.dram_wrap_around - 1u32)
+    if a < r.opt.not_backedup_addresses && a.to_u64() < r.ram.len() {
+        r.ram[a.to_u64()] = value
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn Reu.increment_reu(r: Reu, reu_addr: u32, step: u32) -> u32 {
+    let next = (reu_addr & 0x0007_FFFFu32) + step
+    if next == r.opt.wrap_around {
+        next = 0u32
+    }
+    (reu_addr & 0x00F8_0000u32) | next
+}
+
+/// Side-effect-free register peek (`reg` is `$DF00`-relative, masked to `0..31`).
+pub fn Reu.peek(r: Reu, reg: u16) -> u8 {
+    let a = reg & 0x1Fu16
+    match a {
+        0x00u16 => r.rec.status
+        0x01u16 => r.rec.command
+        0x02u16 => (r.rec.base_computer & 0xFFu16).to_u8()
+        0x03u16 => (r.rec.base_computer >> 8u16).to_u8()
+        0x04u16 => (r.rec.base_reu & 0xFFu16).to_u8()
+        0x05u16 => (r.rec.base_reu >> 8u16).to_u8()
+        0x06u16 => r.rec.bank_reu | r.opt.reg_bank_unused
+        0x07u16 => (r.rec.transfer_length & 0xFFu16).to_u8()
+        0x08u16 => (r.rec.transfer_length >> 8u16).to_u8()
+        0x09u16 => r.rec.int_mask_reg
+        0x0Au16 => r.rec.address_control_reg
+        _ => 0xFFu8
+    }
+}
+
+priv fn Reu.store_without_sideeffects(mut r: Reu, reg: u16, byte: u8) {
+    match reg {
+        0x00u16 => {} // status is read-only
+        0x01u16 => r.rec.command = byte
+        0x02u16 => {
+            r.rec.base_computer_shadow = (r.rec.base_computer_shadow & 0xFF00u16) | byte.to_u16()
+            r.rec.base_computer = r.rec.base_computer_shadow
+        }
+        0x03u16 => {
+            r.rec.base_computer_shadow = (r.rec.base_computer_shadow & 0x00FFu16) | (byte.to_u16() << 8u16)
+            r.rec.base_computer = r.rec.base_computer_shadow
+        }
+        0x04u16 => {
+            r.rec.base_reu_shadow = (r.rec.base_reu_shadow & 0xFF00u16) | byte.to_u16()
+            r.rec.base_reu = r.rec.base_reu_shadow
+        }
+        0x05u16 => {
+            r.rec.base_reu_shadow = (r.rec.base_reu_shadow & 0x00FFu16) | (byte.to_u16() << 8u16)
+            r.rec.base_reu = r.rec.base_reu_shadow
+        }
+        0x06u16 => {
+            r.rec.bank_reu_shadow = byte & ~r.opt.reg_bank_unused
+            r.rec.bank_reu = r.rec.bank_reu_shadow
+        }
+        0x07u16 => {
+            r.rec.transfer_length_shadow = (r.rec.transfer_length_shadow & 0xFF00u16) | byte.to_u16()
+            r.rec.transfer_length = r.rec.transfer_length_shadow
+        }
+        0x08u16 => {
+            r.rec.transfer_length_shadow = (r.rec.transfer_length_shadow & 0x00FFu16) | (byte.to_u16() << 8u16)
+            r.rec.transfer_length = r.rec.transfer_length_shadow
+        }
+        0x09u16 => r.rec.int_mask_reg = byte | INT_UNUSED_MASK
+        0x0Au16 => r.rec.address_control_reg = byte | ADDR_CONTROL_UNUSED_MASK
+        _ => {}
+    }
+}
+
+/// Live C64 I/O read (`$DF00-$DF1F` offset). Reading `$DF00` clears status flags & IRQ.
+pub fn Reu.io_read(mut r: Reu, reg: u16) -> u8 {
+    if r.dma_active {
+        return 0u8
+    }
+    let a = reg & 0x1Fu16
+    if a >= REG_FIRST_UNUSED {
+        return 0xFFu8
+    }
+    let v = r.peek(a)
+    if a == REG_STATUS {
+        r.rec.status &= ~(STATUS_VERIFY_ERROR | STATUS_END_OF_BLOCK | STATUS_INTERRUPT_PENDING)
+        r.irq = false
+    } else if a == REG_BANK {
+        // Upper bank bits cannot be read back on real modded REU hardware (VICE reu.c:1006)
+        v |= 0xF8u8
+    }
+    v
+}
+
+/// Live C64 I/O write (`$DF00-$DF1F` offset).
+pub fn Reu.io_write(mut r: Reu, reg: u16, byte: u8) {
+    let a = reg & 0x1Fu16
+    if r.dma_active || a >= REG_FIRST_UNUSED {
+        return
+    }
+    r.store_without_sideeffects(a, byte)
+    if a == REG_COMMAND {
+        if (r.rec.command & CMD_EXECUTE) != 0u8 {
+            r.pending = if (r.rec.command & CMD_FF00_TRIGGER_DISABLED) != 0u8 {
+                PENDING_IMMEDIATE
+            } else {
+                PENDING_ARMED_FF00
+            }
+        }
+    } else if a == REG_INTERRUPT {
+        let m = r.rec.int_mask_reg
+        let eob_en = (m & (INT_END_OF_BLOCK_ENABLED | INT_INTERRUPTS_ENABLED))
+            == (INT_END_OF_BLOCK_ENABLED | INT_INTERRUPTS_ENABLED)
+        let ver_en = (m & (INT_VERIFY_ENABLED | INT_INTERRUPTS_ENABLED))
+            == (INT_VERIFY_ENABLED | INT_INTERRUPTS_ENABLED)
+        if (eob_en && (r.rec.status & STATUS_END_OF_BLOCK) != 0u8)
+            || (ver_en && (r.rec.status & STATUS_VERIFY_ERROR) != 0u8)
+        {
+            r.rec.status |= STATUS_INTERRUPT_PENDING
+            r.irq = true
+        }
+    }
+}
+
+priv fn Reu.clk_inc_post_read<H: ReuHost>(mut _r: Reu, mut host: H) {
+    host.clk_inc()
+    if host.ba_low() {
+        host.steal()
+    }
+}
+
+priv fn Reu.clk_inc_post_write<H: ReuHost>(mut r: Reu, mut host: H) {
+    host.clk_inc()
+    if host.ba_low() {
+        r.ba_delay += 1u32
+    } else {
+        r.ba_delay = 0u32
+    }
+    r.ba_last_cycle = r.ba_delay > 1u32
+    if r.ba_last_cycle {
+        host.steal()
+        r.ba_delay = 0u32
+    }
+}
+
+priv fn Reu.update_regs(mut r: Reu, host_addr: u16, reu_addr_raw: u32, len: u32, new_status: u8) {
+    let reu_addr = reu_addr_raw & r.opt.wrap_around_mask_when_storing
+    r.rec.status |= new_status
+
+    if (r.rec.command & CMD_AUTOLOAD) == 0u8 {
+        if (r.rec.address_control_reg & ADDR_CONTROL_FIX_C64) == 0u8 {
+            r.rec.base_computer = host_addr
+        }
+        if (r.rec.address_control_reg & ADDR_CONTROL_FIX_REC) == 0u8 {
+            r.rec.base_reu = (reu_addr & 0xFFFFu32).to_u16()
+            r.rec.bank_reu = ((reu_addr >> 16u32) & 0xFFu32).to_u8()
+        }
+        r.rec.transfer_length = (len & 0xFFFFu32).to_u16()
+    } else {
+        r.rec.base_computer = r.rec.base_computer_shadow
+        r.rec.base_reu = r.rec.base_reu_shadow
+        r.rec.bank_reu = r.rec.bank_reu_shadow
+        r.rec.transfer_length = r.rec.transfer_length_shadow
+    }
+
+    let m = r.rec.int_mask_reg
+    if (new_status & STATUS_END_OF_BLOCK) != 0u8
+        && (m & (INT_END_OF_BLOCK_ENABLED | INT_INTERRUPTS_ENABLED))
+            == (INT_END_OF_BLOCK_ENABLED | INT_INTERRUPTS_ENABLED)
+    {
+        r.rec.status |= STATUS_INTERRUPT_PENDING
+        r.irq = true
+    }
+    if (new_status & STATUS_VERIFY_ERROR) != 0u8
+        && (m & (INT_VERIFY_ENABLED | INT_INTERRUPTS_ENABLED))
+            == (INT_VERIFY_ENABLED | INT_INTERRUPTS_ENABLED)
+    {
+        r.rec.status |= STATUS_INTERRUPT_PENDING
+        r.irq = true
+    }
+}
+
+@overflow(wrap)
+priv fn Reu.dma_host_to_reu<H: ReuHost>(
+    mut r: Reu,
+    mut host: H,
+    host_addr_in: u16,
+    reu_addr_in: u32,
+    host_step: u16,
+    reu_step: u32,
+    len_in: u32,
+) {
+    let host_addr = host_addr_in
+    let reu_addr = reu_addr_in
+    let len = len_in
+    let value = 0u8
+    while len != 0u32 {
+        value = host.dma_read(host_addr)
+        r.clk_inc_post_read(mut host)
+        r.store_to_reu(reu_addr, value)
+        host_addr = host_addr + host_step
+        reu_addr = r.increment_reu(reu_addr, reu_step)
+        len -= 1u32
+    }
+    r.update_regs(host_addr, reu_addr, len + 1u32, STATUS_END_OF_BLOCK)
+    r.floating_bus = value
+}
+
+@overflow(wrap)
+priv fn Reu.dma_reu_to_host<H: ReuHost>(
+    mut r: Reu,
+    mut host: H,
+    host_addr_in: u16,
+    reu_addr_in: u32,
+    host_step: u16,
+    reu_step: u32,
+    len_in: u32,
+) {
+    let host_addr = host_addr_in
+    let reu_addr = reu_addr_in
+    let len = len_in
+    while len != 0u32 {
+        let value = r.read_ram_byte(reu_addr)
+        r.floating_bus = value
+        host.dma_write(host_addr, value)
+        r.clk_inc_post_write(mut host)
+        host_addr = host_addr + host_step
+        reu_addr = r.increment_reu(reu_addr, reu_step)
+        len -= 1u32
+    }
+    if r.ba_last_cycle {
+        r.clk_inc_post_read(mut host)
+    }
+    r.update_regs(host_addr, reu_addr, len + 1u32, STATUS_END_OF_BLOCK)
+    r.floating_bus = r.read_ram_byte(reu_addr)
+}
+
+@overflow(wrap)
+priv fn Reu.dma_swap<H: ReuHost>(
+    mut r: Reu,
+    mut host: H,
+    host_addr_in: u16,
+    reu_addr_in: u32,
+    host_step: u16,
+    reu_step: u32,
+    len_in: u32,
+) {
+    let host_addr = host_addr_in
+    let reu_addr = reu_addr_in
+    let len = len_in
+    while len != 0u32 {
+        let from_reu = r.read_ram_byte(reu_addr)
+        let from_c64 = host.dma_read(host_addr)
+        r.clk_inc_post_read(mut host)
+        r.store_to_reu(reu_addr, from_c64)
+        host.dma_write(host_addr, from_reu)
+        r.clk_inc_post_write(mut host)
+        host_addr = host_addr + host_step
+        reu_addr = r.increment_reu(reu_addr, reu_step)
+        len -= 1u32
+    }
+    if r.ba_last_cycle {
+        r.clk_inc_post_read(mut host)
+    }
+    r.update_regs(host_addr, reu_addr, len + 1u32, STATUS_END_OF_BLOCK)
+}
+
+@overflow(wrap)
+priv fn Reu.dma_compare<H: ReuHost>(
+    mut r: Reu,
+    mut host: H,
+    host_addr_in: u16,
+    reu_addr_in: u32,
+    host_step: u16,
+    reu_step: u32,
+    len_in: u32,
+) {
+    let host_addr = host_addr_in
+    let reu_addr = reu_addr_in
+    let len = len_in
+    let new_status = 0u8
+    while len != 0u32 {
+        let from_reu = r.read_ram_byte(reu_addr)
+        let from_c64 = host.dma_read(host_addr)
+        r.clk_inc_post_read(mut host)
+        reu_addr = r.increment_reu(reu_addr, reu_step)
+        host_addr = host_addr + host_step
+        len -= 1u32
+
+        if from_reu != from_c64 {
+            new_status |= STATUS_VERIFY_ERROR
+            if len >= 1u32 {
+                r.clk_inc_post_read(mut host)
+            }
+            break
+        }
+    }
+
+    if len == 0u32 {
+        len += 1u32
+        new_status |= STATUS_END_OF_BLOCK
+    } else if len == 1u32 {
+        let from_reu = r.read_ram_byte(reu_addr)
+        let from_c64 = host.dma_read(host_addr)
+        if from_reu == from_c64 {
+            new_status |= STATUS_END_OF_BLOCK
+        }
+    }
+
+    r.update_regs(host_addr, reu_addr, len, new_status)
+}
+
+/// Execute the pending DMA transfer (`reu_dma_start`, VICE reu.c:1524-1560).
+pub fn Reu.run_dma<H: ReuHost>(mut r: Reu, mut host: H) {
+    if !r.enabled || r.pending != PENDING_IMMEDIATE {
+        return
+    }
+    r.pending = PENDING_NONE
+
+    let host_addr = r.rec.base_computer
+    let reu_addr = r.rec.base_reu.to_u32() | (r.rec.bank_reu.to_u32() << 16u32)
+    let len: u32 = if r.rec.transfer_length == 0u16 { 0x10000u32 } else { r.rec.transfer_length.to_u32() }
+    let host_step: u16 = if (r.rec.address_control_reg & ADDR_CONTROL_FIX_C64) != 0u8 { 0u16 } else { 1u16 }
+    let reu_step: u32 = if (r.rec.address_control_reg & ADDR_CONTROL_FIX_REC) != 0u8 { 0u32 } else { 1u32 }
+
+    r.dma_active = true
+    r.ba_delay = 0u32
+    r.ba_last_cycle = false
+    let xfer = r.rec.command & CMD_TRANSFER_TYPE_MASK
+    if xfer == CMD_TYPE_TO_REU {
+        r.dma_host_to_reu(mut host, host_addr, reu_addr, host_step, reu_step, len)
+    } else if xfer == CMD_TYPE_FROM_REU {
+        r.dma_reu_to_host(mut host, host_addr, reu_addr, host_step, reu_step, len)
+    } else if xfer == CMD_TYPE_SWAP {
+        r.dma_swap(mut host, host_addr, reu_addr, host_step, reu_step, len)
+    } else {
+        r.dma_compare(mut host, host_addr, reu_addr, host_step, reu_step, len)
+    }
+    r.dma_active = false
+    r.rec.command = (r.rec.command & ~CMD_EXECUTE) | CMD_FF00_TRIGGER_DISABLED
+}

@@ -1,0 +1,176 @@
+// Behavior tests for C64 Ultimate turbo CPU registers ($D030, $D031, $D07A/$D07B, $D0BC),
+// real-time PHI2 preservation (VIC/CIA), badline stall suppression, and sub-cycle color writes.
+
+namespace u64x.turbo_tests
+
+priv fn make_loop_machine() -> u64x.C64Machine {
+    let m = u64x.C64Machine.new()
+    // Minimal 6510 program at $0400: increment 24-bit counter at $FB/$FC/$FD in a tight loop
+    //   $0400: INC $FB      (E6 FB)     5 cycles
+    //   $0402: BNE $0400    (D0 FC)     3 cycles (2 on wrap)
+    //   $0404: INC $FC      (E6 FC)     5 cycles
+    //   $0406: BNE $0400    (D0 F8)     3 cycles
+    //   $0408: INC $FD      (E6 FD)     5 cycles
+    //   $040A: JMP $0400    (4C 00 04)  3 cycles
+    let code: [u8; 13] = [
+        0xE6u8, 0xFBu8,
+        0xD0u8, 0xFCu8,
+        0xE6u8, 0xFCu8,
+        0xD0u8, 0xF8u8,
+        0xE6u8, 0xFDu8,
+        0x4Cu8, 0x00u8, 0x04u8,
+    ]
+    for i in 0..13u64 {
+        m.bus.ram[0x0400u64 + i] = code[i]
+    }
+    // Reset vector -> $0400 (with KERNAL banked out via $01 = $35 so RAM $E000-$FFFF is visible,
+    // or directly via reset_to after setting I/O mapped with $01 = $35).
+    m.bus.port_dir = 0x2Fu8
+    m.bus.port_data = 0x35u8 // I/O visible at $D000-$DFFF, RAM elsewhere
+    m.bus.pla_config_changed()
+    m.cpu.reset_to(0x0400u16)
+    m
+}
+
+priv fn read_counter24(m: u64x.C64Machine) -> u64 {
+    m.bus.ram[0xFBu64].to_u64()
+        | (m.bus.ram[0xFCu64].to_u64() << 8u64)
+        | (m.bus.ram[0xFDu64].to_u64() << 16u64)
+}
+
+test "stock C64 mode keeps turbo registers open-bus and runs at 1 MHz" {
+    let m = make_loop_machine()
+    assert m.bus.read(0xD030u16) == 0xFFu8
+    assert m.bus.read(0xD031u16) == 0xFFu8
+    assert m.bus.read(0xD0BCu16) == 0xFFu8
+
+    // Writing $D031 in stock mode must have no effect
+    m.bus.write(0xD031u16, 0x8Fu8)
+    assert m.bus.read(0xD031u16) == 0xFFu8
+    assert m.bus.vic.u64_speed_packed() == 0x101u32
+
+    let _ = m.run_frame()
+    let c1 = read_counter24(m)
+    // 19,656 PHI2 cycles / ~8 cycles per loop = ~2,450 iterations
+    assert c1 > 2000u64 && c1 < 2600u64
+    assert m.cpu.clk >= 19656u64 && m.cpu.clk <= 19670u64
+}
+
+test "ultimate 64 MHz turbo multiplies CPU work while preserving real-time VIC frame and CIA1 timer" {
+    let m = make_loop_machine()
+    let en = u64x.vic.U64_TURBO_EN_D031 | u64x.vic.U64_TURBO_EN_SCPU | u64x.vic.U64_TURBO_EN_D030
+    // Enable Ultimate registers, preferred 1 MHz with badlines on ($80)
+    m.bus.vic.configure_u64_turbo(true, en, 0x80u8)
+    // Program writes $8F to $D031 (index 15 = 64 MHz, bit 7 = badline stalls off)
+    m.bus.write(0xD031u16, 0x8Fu8)
+    assert m.bus.read(0xD031u16) == 0x8Fu8
+
+    // Arm CIA1 Timer A for 10,000 PHI2 cycles (continuous mode)
+    m.bus.write(0xDC04u16, 0x10u8) // lo = $2710 = 10000
+    m.bus.write(0xDC05u16, 0x27u8)
+    m.bus.write(0xDC0Eu16, 0x11u8) // force load + start
+
+    let _ = m.run_frame()
+    let c64 = read_counter24(m)
+
+    // VIC frame is still ~19,656 PHI2 cycles
+    assert m.cpu.clk >= 19656u64 && m.cpu.clk <= 19670u64
+    // CPU executed ~64x more work (~157,000 loop iterations in one PAL frame!)
+    assert c64 > 140000u64 && c64 < 170000u64
+    // CIA1 Timer A underflowed in real-time PHI2 (~19,656 / 10,000 -> underflowed once, ICR bit 0 set)
+    let icr = m.bus.read(0xDC0Du16)
+    assert (icr & 0x01u8) == 0x01u8
+}
+
+test "ultimate D031 bit 7 suppresses badline CPU stalls when DEN=1" {
+    // Compare 8 MHz with badlines ON ($05) vs badlines OFF ($85) during an active screen (DEN=1)
+    let m_on = make_loop_machine()
+    m_on.bus.vic.configure_u64_turbo(true, u64x.vic.U64_TURBO_EN_D031, 0x80u8)
+    m_on.bus.write(0xD011u16, 0x1Bu8) // DEN=1 -> 25 badlines per frame
+    m_on.bus.write(0xD031u16, 0x05u8) // 8 MHz, badlines ON
+    let _ = m_on.run_frame()
+    let iters_on = read_counter24(m_on)
+
+    let m_off = make_loop_machine()
+    m_off.bus.vic.configure_u64_turbo(true, u64x.vic.U64_TURBO_EN_D031, 0x80u8)
+    m_off.bus.write(0xD011u16, 0x1Bu8) // DEN=1
+    m_off.bus.write(0xD031u16, 0x85u8) // 8 MHz, badlines OFF
+    let _ = m_off.run_frame()
+    let iters_off = read_counter24(m_off)
+
+    // With 25 badlines * ~43 cycles (~5.5% of frame) suppressed, badlines-off does measurably more work
+    assert iters_off > iters_on + 500u64
+}
+
+test "ultimate D030 TurboEnable, D07A/D07B SuperCPU switches, and D0BC detect follow hardware rules" {
+    let m = make_loop_machine()
+    let en = u64x.vic.U64_TURBO_EN_D031 | u64x.vic.U64_TURBO_EN_SCPU | u64x.vic.U64_TURBO_EN_D030
+    // Menu preferred speed: index 15 (64 MHz) with badlines OFF (prefer bit 7 = 0 -> $0F)
+    m.bus.vic.configure_u64_turbo(true, en, 0x0Fu8)
+
+    // SuperCPU detect at $D0BC (and mirror $D07C) returns $01; $D0BD stays $FF
+    assert m.bus.read(0xD0BCu16) == 0x01u8
+    assert m.bus.read(0xD07Cu16) == 0x01u8
+    assert m.bus.read(0xD0BDu16) == 0xFFu8
+
+    // $D030 = 0 drops to 1 MHz with stalls ($00); readback is $FE
+    m.bus.write(0xD030u16, 0x00u8)
+    assert m.bus.read(0xD030u16) == 0xFEu8
+    assert m.bus.read(0xD031u16) == 0x00u8
+    assert m.bus.vic.u64_speed_packed() == 0x101u32
+
+    // $D030 = 1 loads menu speed (64 MHz, badlines off -> $D031 = $8F); readback is $FF
+    m.bus.write(0xD030u16, 0x01u8)
+    assert m.bus.read(0xD030u16) == 0xFFu8
+    assert m.bus.read(0xD031u16) == 0x8Fu8
+    assert m.bus.vic.u64_speed_packed() == 64u32
+
+    // $D07A switches back to 1 MHz ($00); $D07B reloads menu speed ($8F)
+    m.bus.write(0xD07Au16, 0x00u8)
+    assert m.bus.read(0xD031u16) == 0x00u8
+    m.bus.write(0xD07Bu16, 0x00u8)
+    assert m.bus.read(0xD031u16) == 0x8Fu8
+}
+
+test "ultimate sub-cycle VIC color writes paint multiple colors within one PHI2 cycle" {
+    let v = u64x.vic.VicII.new()
+    v.configure_u64_turbo(true, u64x.vic.U64_TURBO_EN_D031, 0x0Fu8)
+    let ram = Vec.filled<u8>(65536u64, 0u8)
+    let char_rom = Vec.filled<u8>(4096u64, 0u8)
+    let color_ram = Vec.filled<u8>(1024u64, 0u8)
+
+    // All-border frame initially black (0)
+    v.write_reg(u64x.vic.R_CTRL1.to_u8(), 0x0Bu8)
+    v.write_reg(0x20u8, 0x00u8)
+
+    // Advance into the visible border region (raster line 100, cycle 25)
+    while !(v.raster_line == 100u16 && v.raster_cycle == 25u16) {
+        let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    }
+
+    // Simulate 64 MHz CPU writing red (2) at pixel 0 and yellow (7) at pixel 4 in the same PHI2 cycle
+    v.turbo_div = 64u32
+    v.turbo_phase = 2u32
+    v.write_reg(0x20u8, 0x02u8)
+    v.turbo_phase = 34u32
+    v.write_reg(0x20u8, 0x07u8)
+
+    // Complete the frame so `displayed` publishes
+    let f0 = v.frame
+    v.turbo_div = 1u32
+    while v.frame == f0 {
+        let _ = v.tick(ram, char_rom, color_ram, 0u16)
+    }
+
+    // Scan raster line 100 in `displayed`: both red (2) and yellow (7) must appear on that line
+    let saw_red = false
+    let saw_yellow = false
+    let row = 100u64 * u64x.vic.FB_W
+    for x in 0..u64x.vic.FB_W {
+        let c = v.displayed[row + x] & 0x0Fu8
+        if c == 0x02u8 { saw_red = true }
+        if c == 0x07u8 { saw_yellow = true }
+    }
+    assert saw_red
+    assert saw_yellow
+}

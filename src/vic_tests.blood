@@ -205,3 +205,66 @@ test "vic sprite-sprite and sprite-background collisions latch, fire IRQ, and cl
     assert v.irq_line
     assert (v.read_reg(R_IRQ_STATUS.to_u8()) & (IRQ_SSCOLL | IRQ_SBCOLL)) == (IRQ_SSCOLL | IRQ_SBCOLL)
 }
+
+test "vic runtime programmable palette updates rendered RGBA, survives reset, and restores Colodore" {
+    let v = VicII.new()
+    let ram = Vec.filled<u8>(65536u64, 0u8)
+    let char_rom = Vec.filled<u8>(4096u64, 0u8)
+    let color_ram = Vec.filled<u8>(1024u64, 0u8)
+
+    // Solid border color 6 (default Colodore blue #2724C4)
+    v.write_reg(R_CTRL1.to_u8(), 0x0Bu8)
+    v.write_reg(0x20u8, 0x06u8)
+    run_vic_cycles(mut v, ram, char_rom, color_ram, 19657u64)
+
+    let rgba = Vec.filled<u8>(PAL_RGBA_LEN, 0u8)
+    v.render_rgba(mut rgba)
+    assert rgba[0u64] == 0x27u8 && rgba[1u64] == 0x24u8 && rgba[2u64] == 0xC4u8
+
+    // Program single entry 6 to emerald green (#12, #AB, #34) and reject out-of-range index
+    assert !v.set_palette_color(16u8, 1u8, 2u8, 3u8)
+    assert v.set_palette_color(6u8, 0x12u8, 0xABu8, 0x34u8)
+    v.render_rgba(mut rgba)
+    assert rgba[0u64] == 0x12u8 && rgba[1u64] == 0xABu8 && rgba[2u64] == 0x34u8
+
+    // Hardware VIC reset preserves the programmed Ultimate palette
+    v.reset()
+    v.write_reg(R_CTRL1.to_u8(), 0x0Bu8)
+    v.write_reg(0x20u8, 0x06u8)
+    run_vic_cycles(mut v, ram, char_rom, color_ram, 19657u64)
+    v.render_rgba(mut rgba)
+    assert rgba[0u64] == 0x12u8 && rgba[1u64] == 0xABu8 && rgba[2u64] == 0x34u8
+
+    // Full 48-byte replace validates length and applies immediately
+    let short_pal = Vec.filled<u8>(47u64, 0u8)
+    assert !v.set_palette_rgb(short_pal)
+    let custom = Vec.filled<u8>(48u64, 0x55u8)
+    custom[6u64 * 3u64] = 0xFEu8
+    custom[6u64 * 3u64 + 1u64] = 0x10u8
+    custom[6u64 * 3u64 + 2u64] = 0x99u8
+    assert v.set_palette_rgb(custom)
+    v.render_rgba(mut rgba)
+    assert rgba[0u64] == 0xFEu8 && rgba[1u64] == 0x10u8 && rgba[2u64] == 0x99u8
+
+    // Resetting palette restores default Colodore blue
+    v.reset_palette()
+    v.render_rgba(mut rgba)
+    assert rgba[0u64] == 0x27u8 && rgba[1u64] == 0x24u8 && rgba[2u64] == 0xC4u8
+}
+
+test "vic parses standard 3-column and 4-column VICE VPL palettes and rejects invalid input" {
+    let vpl = "# Custom test palette\n\n00 00 00 0\nFF ff FF F\n11 22 33\n44 55 66 2\n77 88 99\nAA BB CC 0\n01 02 03\n04 05 06\n07 08 09\n0A 0B 0C\n0D 0E 0F\n10 20 30\n40 50 60\n70 80 90\nA0 B0 C0\nD0 E0 F0 1\n"
+    match parse_vpl(vpl) {
+        .Some(pal) => {
+            assert pal[0u64] == 0x00u8 && pal[1u64] == 0x00u8 && pal[2u64] == 0x00u8
+            assert pal[3u64] == 0xFFu8 && pal[4u64] == 0xFFu8 && pal[5u64] == 0xFFu8
+            assert pal[6u64] == 0x11u8 && pal[7u64] == 0x22u8 && pal[8u64] == 0x33u8
+            assert pal[45u64] == 0xD0u8 && pal[46u64] == 0xE0u8 && pal[47u64] == 0xF0u8
+        }
+        .None => assert false
+    }
+
+    // Fewer than 16 colors or invalid hex must fail cleanly
+    assert parse_vpl("00 00 00\nFF FF FF\n") is .None
+    assert parse_vpl("ZZ 00 00\n") is .None
+}

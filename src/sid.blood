@@ -614,3 +614,33 @@ pub fn build_wav(mono: [i16], sample_rate: u32, channels_in: u16) -> Vec<u8> {
     }
     out
 }
+
+/// Encode interleaved stereo 16-bit PCM (`[L0, R0, L1, R1, ...]`) as a standard 2-channel RIFF/WAVE file.
+pub fn build_wav_stereo(interleaved: [i16], sample_rate: u32) -> Vec<u8> {
+    let channels: u16 = 2u16
+    let bits_per_sample: u16 = 16u16
+    let data_bytes = (interleaved.len() * 2u64).to_u32()
+    let byte_rate = sample_rate * 4u32
+    let block_align: u16 = 4u16
+    let file_size = 36u32 + data_bytes
+
+    let out = Vec.with_capacity<u8>(44u64 + data_bytes.to_u64())
+    out.push(0x52u8); out.push(0x49u8); out.push(0x46u8); out.push(0x46u8)
+    push_u32_le(mut out, file_size)
+    out.push(0x57u8); out.push(0x41u8); out.push(0x56u8); out.push(0x45u8)
+    out.push(0x66u8); out.push(0x6Du8); out.push(0x74u8); out.push(0x20u8)
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, channels)
+    push_u32_le(mut out, sample_rate)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, bits_per_sample)
+    out.push(0x64u8); out.push(0x61u8); out.push(0x74u8); out.push(0x61u8)
+    push_u32_le(mut out, data_bytes)
+
+    for i in 0..interleaved.len() {
+        push_u16_le(mut out, interleaved[i].to_u16())
+    }
+    out
+}

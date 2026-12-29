@@ -1,0 +1,127 @@
+// Behavior tests for C64 Ultimate Dual SID stereo ($D400 + $D420/$DE00) and
+// Ultimate Audio 8-voice DMA PCM sampler ($DF20-$DFFF reading REU RAM).
+
+namespace u64x.ultimate_audio_tests
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+test "dual SID at $D420 produces distinct left/right stereo channels while stock C64 mirrors $D420 to SID 1" {
+    // Stock C64: writing $D420 mirrors to SID 1
+    let stock = u64x.C64Machine.new()
+    stock.bus.port_dir = 0x2Fu8
+    stock.bus.port_data = 0x35u8
+    stock.bus.pla_config_changed()
+    stock.bus.write(0xD438u16, 0x0Fu8) // $D420 + $18 -> mirrored to SID 1 volume
+    assert stock.bus.sid.regs[0x18u64] == 0x0Fu8
+
+    // Ultimate Dual SID at $D420: play tone ONLY on SID 2 -> right channel must be louder than left
+    let m = u64x.C64Machine.new()
+    m.bus.port_dir = 0x2Fu8
+    m.bus.port_data = 0x35u8
+    m.bus.pla_config_changed()
+    m.bus.configure_sid2(0xD420u16)
+
+    // SID 2 voice 1: sawtooth A4 (~440 Hz), fast attack, max sustain, full volume
+    m.bus.write(0xD420u16, 0x1Cu8) // freq lo
+    m.bus.write(0xD421u16, 0x1Du8) // freq hi
+    m.bus.write(0xD425u16, 0x00u8) // A=0, D=0
+    m.bus.write(0xD426u16, 0xF0u8) // S=15, R=0
+    m.bus.write(0xD438u16, 0x0Fu8) // master volume 15
+    m.bus.write(0xD424u16, 0x21u8) // sawtooth + gate on
+
+    // Keep SID 1 silent
+    assert m.bus.sid.regs[0x18u64] == 0u8
+    assert m.bus.sid2.regs[0x18u64] == 0x0Fu8
+
+    let _ = m.run_cycles(20000u64)
+    let stereo = Vec.with_capacity<i16>(4096u64)
+    let n = m.drain_audio_stereo(mut stereo)
+    assert n >= 1600u64 && (n & 1u64) == 0u64
+
+    let sum_l: i64 = 0i64
+    let sum_r: i64 = 0i64
+    let frames = n / 2u64
+    for i in 0..frames {
+        sum_l += abs_i64(stereo[i * 2u64].to_i64())
+        sum_r += abs_i64(stereo[i * 2u64 + 1u64].to_i64())
+    }
+    // Right channel (75% of SID 2) must be ~3x louder than left channel (25% of SID 2)
+    assert sum_r > 100000i64
+    assert sum_r > sum_l * 2i64
+
+    // Stereo WAV header encodes 2 channels and exact data length
+    let wav = u64x.sid.build_wav_stereo(stereo, u64x.sid.DEFAULT_SAMPLE_RATE)
+    assert wav[22u64] == 2u8 && wav[23u64] == 0u8
+    assert wav.len() == 44u64 + n * 2u64
+}
+
+test "ultimate audio sampler plays 8-bit REU PCM with stereo panning and fires multi-voice IRQ mask" {
+    let m = u64x.C64Machine.new()
+    m.bus.port_dir = 0x2Fu8
+    m.bus.port_data = 0x35u8
+    m.bus.pla_config_changed()
+    assert m.bus.configure_reu(512u32)
+    m.bus.configure_sampler(true)
+
+    // Odd register in voice 0 ($DF21) returns version $10; even ($DF20) returns IRQ mask 0
+    assert m.bus.read(0xDF21u16) == u64x.sampler.SAMPLER_VERSION
+    assert m.bus.read(0xDF20u16) == 0x00u8
+
+    // Load 64-byte signed 8-bit DC/square sample (+100) into REU address $000100
+    for i in 0..64u64 {
+        m.bus.reu.ram[0x0100u64 + i] = 100u8
+    }
+
+    // Program Voice 0 ($DF20-$DF3F): start=$000100, length=64, rate=100 (~61.9 kHz), vol=63, pan=0 (full LEFT), IRQ enabled
+    m.bus.write(0xDF21u16, 63u8)  // volume = max
+    m.bus.write(0xDF22u16, 0u8)   // pan = full left
+    m.bus.write(0xDF24u16, 0u8)   // start H
+    m.bus.write(0xDF25u16, 0u8)   // start MH
+    m.bus.write(0xDF26u16, 1u8)   // start ML ($0100)
+    m.bus.write(0xDF27u16, 0u8)   // start L
+    m.bus.write(0xDF29u16, 0u8)   // length H
+    m.bus.write(0xDF2Au16, 0u8)   // length M
+    m.bus.write(0xDF2Bu16, 64u8)  // length L
+    m.bus.write(0xDF2Eu16, 0u8)   // rate H
+    m.bus.write(0xDF2Fu16, 100u8) // rate L
+    m.bus.write(0xDF20u16, 0x05u8) // enable + IRQ (one-shot)
+
+    // Program Voice 1 ($DF40-$DF5F): short 16-byte sample with IRQ enabled -> tests ADR-0069 combined mask!
+    m.bus.write(0xDF41u16, 63u8)
+    m.bus.write(0xDF42u16, 15u8)  // pan = full right
+    m.bus.write(0xDF46u16, 1u8)   // start $0100
+    m.bus.write(0xDF4Bu16, 16u8)  // length 16
+    m.bus.write(0xDF4Fu16, 100u8)
+    m.bus.write(0xDF40u16, 0x05u8)
+
+    // Advance 5,000 C64 cycles (~5 ms): both voices play out and finish, asserting bits 0 and 1
+    let _ = m.run_cycles(5000u64)
+
+    let stereo = Vec.with_capacity<i16>(1024u64)
+    let n = m.drain_audio_stereo(mut stereo)
+    assert n > 100u64
+    let sum_l: i64 = 0i64
+    let sum_r: i64 = 0i64
+    for i in 0..(n / 2u64) {
+        sum_l += abs_i64(stereo[i * 2u64].to_i64())
+        sum_r += abs_i64(stereo[i * 2u64 + 1u64].to_i64())
+    }
+    // Voice 0 (64 bytes, full left) produced more total left energy than voice 1 (16 bytes, full right)
+    assert sum_l > 0i64 && sum_r > 0i64 && sum_l > sum_r * 2i64
+
+    // ADR-0069: status read on ANY voice window returns combined pending IRQ mask ($03 = voice 0 | voice 1)
+    assert m.bus.read(0xDF20u16) == 0x03u8
+    assert m.bus.read(0xDF40u16) == 0x03u8
+    assert m.bus.sampler.irq_active()
+
+    // Clear voice 0 via $DF3F = $01 -> only voice 1 ($02) remains
+    m.bus.write(0xDF3Fu16, 0x01u8)
+    assert m.bus.read(0xDF20u16) == 0x02u8
+
+    // Clear all via $DF3F = $FF -> IRQ deasserts
+    m.bus.write(0xDF3Fu16, 0xFFu8)
+    assert m.bus.read(0xDF20u16) == 0x00u8
+    assert !m.bus.sampler.irq_active()
+}

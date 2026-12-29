@@ -42,12 +42,23 @@ pub trait CpuBus {
     /// Current VIC-II IRQ line level, sampled each cycle in `clk_inc`.
     fn vic_irq_line(b: Self) -> bool;
 
+    /// Current expansion-port IRQ line level (REU / UCI / Ultimate Audio), sampled each cycle.
+    fn expansion_irq_line(b: Self) -> bool;
+
     /// True once per RESTORE key press edge at `clk`.
     fn restore_nmi_press(mut b: Self, clk: u64) -> bool;
 
     /// True when the CPU `/SO` (Set Overflow) pin latched a rising edge (1541 VIA2 byte-ready).
     /// Always `false` on the C64 main CPU (inlined out by LLVM).
     fn poll_set_overflow(mut b: Self, clk: u64) -> bool;
+
+    /// Effective turbo configuration sampled at each PHI2 edge:
+    /// low 8 bits = CPU cycles per PHI2 cycle (`1..=64`), bit 8 = badline stalls enabled.
+    /// Stock 1 MHz returns `0x101u32`.
+    fn sync_turbo(b: Self) -> u32;
+
+    /// Inform peripherals (VIC-II sub-cycle color registers) of the current sub-PHI2 phase.
+    fn set_turbo_phase(mut b: Self, phase: u32, div: u32) -> ();
 
     /// Host callback invoked during `IK_RESET` dispatch.
     fn cpu_reset(mut b: Self) -> ();

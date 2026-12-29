@@ -1,0 +1,204 @@
+// Behavior tests for the Commodore 17xx / Ultimate REU (128 KB .. 16 MB):
+// STASH, FETCH, SWAP, VERIFY (including 17xx verify edge cases), fixed-address fill,
+// Half-Autoload shadows, 512 KB REC wraparound, $FF00 trigger, and end-of-block IRQ.
+
+namespace u64x.reu_tests
+
+priv struct FlatReuHost {
+    mem: Vec<u8>,
+    cycles: u64,
+}
+
+priv fn FlatReuHost.new() -> FlatReuHost {
+    FlatReuHost { mem: Vec.filled<u8>(65536u64, 0u8), cycles: 0u64 }
+}
+
+impl u64x.reu.ReuHost for FlatReuHost {
+    fn dma_read(mut h: Self, addr: u16) -> u8 { h.mem[addr.to_u64()] }
+    fn dma_write(mut h: Self, addr: u16, value: u8) -> () { h.mem[addr.to_u64()] = value }
+    fn clk_inc(mut h: Self) -> () { h.cycles += 1u64 }
+    fn ba_low(_h: Self) -> bool { false }
+    fn steal(mut _h: Self) -> () {}
+}
+
+priv fn setup_xfer(
+    mut r: u64x.reu.Reu,
+    c64_addr: u16,
+    reu_addr: u16,
+    bank: u8,
+    len: u16,
+    ctrl: u8,
+) {
+    r.io_write(u64x.reu.REG_BASEADDR_LOW, (c64_addr & 0xFFu16).to_u8())
+    r.io_write(u64x.reu.REG_BASEADDR_HIGH, (c64_addr >> 8u16).to_u8())
+    r.io_write(u64x.reu.REG_RAMADDR_LOW, (reu_addr & 0xFFu16).to_u8())
+    r.io_write(u64x.reu.REG_RAMADDR_HIGH, (reu_addr >> 8u16).to_u8())
+    r.io_write(u64x.reu.REG_BANK, bank)
+    r.io_write(u64x.reu.REG_BLOCKLEN_LOW, (len & 0xFFu16).to_u8())
+    r.io_write(u64x.reu.REG_BLOCKLEN_HIGH, (len >> 8u16).to_u8())
+    r.io_write(u64x.reu.REG_ADDR_CONTROL, ctrl)
+}
+
+test "reu validates supported sizes and handles STASH, FETCH, SWAP, and fixed-address fill" {
+    assert u64x.reu.Reu.new(300u32) is .None
+    let r = match u64x.reu.Reu.new(16384u32) {
+        .Some(v) => v
+        .None => { assert false; u64x.reu.Reu.disabled() }
+    }
+    let h = FlatReuHost.new()
+
+    // Populate C64 $2000..$200F and stash into REU bank $7F (8 MB offset!) at $1234
+    for i in 0..16u64 {
+        h.mem[0x2000u64 + i] = (0xA0u64 + i).to_u8()
+    }
+    setup_xfer(mut r, 0x2000u16, 0x1234u16, 0x7Fu8, 16u16, 0x00u8)
+    r.io_write(u64x.reu.REG_COMMAND, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_TYPE_TO_REU)
+    assert r.dma_pending()
+    r.run_dma(mut h)
+    assert h.cycles == 16u64
+    assert (r.io_read(u64x.reu.REG_STATUS) & u64x.reu.STATUS_END_OF_BLOCK) != 0u8
+    // Status read clears EOB
+    assert (r.io_read(u64x.reu.REG_STATUS) & u64x.reu.STATUS_END_OF_BLOCK) == 0u8
+
+    // Fetch back from bank $7F into C64 $3000..$300F
+    setup_xfer(mut r, 0x3000u16, 0x1234u16, 0x7Fu8, 16u16, 0x00u8)
+    r.io_write(u64x.reu.REG_COMMAND, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_TYPE_FROM_REU)
+    r.run_dma(mut h)
+    for i in 0..16u64 {
+        assert h.mem[0x3000u64 + i] == (0xA0u64 + i).to_u8()
+    }
+
+    // Swap C64 $4000..$4003 ($55) with REU bank $7F $1234..$1237 ($A0..$A3)
+    for i in 0..4u64 { h.mem[0x4000u64 + i] = 0x55u8 }
+    setup_xfer(mut r, 0x4000u16, 0x1234u16, 0x7Fu8, 4u16, 0x00u8)
+    r.io_write(u64x.reu.REG_COMMAND, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_TYPE_SWAP)
+    r.run_dma(mut h)
+    for i in 0..4u64 {
+        assert h.mem[0x4000u64 + i] == (0xA0u64 + i).to_u8()
+        assert r.read_ram_byte(0x007F_1234u32 + i.to_u32()) == 0x55u8
+    }
+
+    // Fixed-REU-address fill: broadcast single byte $55 from REU $7F1234 into 8 C64 bytes at $5000
+    setup_xfer(mut r, 0x5000u16, 0x1234u16, 0x7Fu8, 8u16, u64x.reu.ADDR_CONTROL_FIX_REC)
+    r.io_write(u64x.reu.REG_COMMAND, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_TYPE_FROM_REU)
+    r.run_dma(mut h)
+    for i in 0..8u64 {
+        assert h.mem[0x5000u64 + i] == 0x55u8
+    }
+}
+
+test "reu verify sets EOB on match and reproduces 17xx verify-error edge cases" {
+    let r = match u64x.reu.Reu.new(512u32) {
+        .Some(v) => v
+        .None => { assert false; u64x.reu.Reu.disabled() }
+    }
+    let h = FlatReuHost.new()
+    for i in 0..4u64 { h.mem[0x1000u64 + i] = (i + 1u64).to_u8() }
+    setup_xfer(mut r, 0x1000u16, 0x0000u16, 0u8, 4u16, 0u8)
+    r.io_write(u64x.reu.REG_COMMAND, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_TYPE_TO_REU)
+    r.run_dma(mut h)
+    let _ = r.io_read(u64x.reu.REG_STATUS)
+
+    // Matching verify: EOB set, VERIFY_ERROR clear
+    setup_xfer(mut r, 0x1000u16, 0x0000u16, 0u8, 4u16, 0u8)
+    r.io_write(u64x.reu.REG_COMMAND, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_TYPE_VERIFY)
+    r.run_dma(mut h)
+    let st_ok = r.io_read(u64x.reu.REG_STATUS)
+    assert (st_ok & u64x.reu.STATUS_END_OF_BLOCK) != 0u8
+    assert (st_ok & u64x.reu.STATUS_VERIFY_ERROR) == 0u8
+
+    // Mismatch on next-to-last byte while last byte matches -> BOTH VERIFY_ERROR and EOB set (VICE weirdness 3)
+    h.mem[0x1002u64] = 0xFFu8
+    setup_xfer(mut r, 0x1000u16, 0x0000u16, 0u8, 4u16, 0u8)
+    r.io_write(u64x.reu.REG_COMMAND, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_TYPE_VERIFY)
+    r.run_dma(mut h)
+    let st_err = r.io_read(u64x.reu.REG_STATUS)
+    assert (st_err & u64x.reu.STATUS_VERIFY_ERROR) != 0u8
+    assert (st_err & u64x.reu.STATUS_END_OF_BLOCK) != 0u8
+}
+
+test "reu autoload restores shadows, respects 512K REC wraparound, and preserves DRAM on reset" {
+    let r = match u64x.reu.Reu.new(1024u32) {
+        .Some(v) => v
+        .None => { assert false; u64x.reu.Reu.disabled() }
+    }
+    let h = FlatReuHost.new()
+    h.mem[0x0800u64] = 0x42u8
+    h.mem[0x0801u64] = 0x43u8
+
+    // Start at last byte of first 512K block ($07FFFF): 2nd byte wraps to $000000 (not $080000)
+    setup_xfer(mut r, 0x0800u16, 0xFFFFu16, 0x07u8, 2u16, 0u8)
+    r.io_write(
+        u64x.reu.REG_COMMAND,
+        u64x.reu.CMD_EXECUTE | u64x.reu.CMD_FF00_TRIGGER_DISABLED | u64x.reu.CMD_AUTOLOAD | u64x.reu.CMD_TYPE_TO_REU,
+    )
+    r.run_dma(mut h)
+
+    assert r.read_ram_byte(0x07FFFFu32) == 0x42u8
+    assert r.read_ram_byte(0x000000u32) == 0x43u8
+    // Autoload restored registers from shadows
+    assert r.io_read(u64x.reu.REG_BASEADDR_LOW) == 0x00u8
+    assert r.io_read(u64x.reu.REG_BASEADDR_HIGH) == 0x08u8
+    assert r.io_read(u64x.reu.REG_BLOCKLEN_LOW) == 0x02u8
+
+    // Hardware reset restores REC defaults without erasing REU DRAM
+    r.reset()
+    assert r.read_ram_byte(0x07FFFFu32) == 0x42u8
+    assert r.io_read(u64x.reu.REG_BLOCKLEN_LOW) == 0xFFu8
+    assert r.io_read(u64x.reu.REG_BLOCKLEN_HIGH) == 0xFFu8
+}
+
+test "reu on full C64Machine executes via $FF00 trigger and raises expansion IRQ" {
+    let m = u64x.C64Machine.new()
+    assert m.bus.configure_reu(512u32)
+    m.bus.port_dir = 0x2Fu8
+    m.bus.port_data = 0x35u8 // I/O visible, RAM elsewhere
+    m.bus.pla_config_changed()
+
+    // Put source data at $2000..$2003
+    m.bus.ram[0x2000u64] = 0xDEu8
+    m.bus.ram[0x2001u64] = 0xADu8
+    m.bus.ram[0x2002u64] = 0xBEu8
+    m.bus.ram[0x2003u64] = 0xEFu8
+
+    // IRQ handler at $0500: INC $FB ; LDA $DF00 (ack IRQ) ; RTI
+    m.bus.ram[0x0500u64] = 0xE6u8; m.bus.ram[0x0501u64] = 0xFBu8
+    m.bus.ram[0x0502u64] = 0xADu8; m.bus.ram[0x0503u64] = 0x00u8; m.bus.ram[0x0504u64] = 0xDFu8
+    m.bus.ram[0x0505u64] = 0x40u8
+    m.bus.ram[0xFFFEu64] = 0x00u8
+    m.bus.ram[0xFFFFu64] = 0x05u8
+
+    // Program at $0400:
+    //   CLI
+    //   STA $FF00  (triggers armed REU DMA!)
+    //   NOP ; NOP ; NOP ; JMP $0406
+    m.bus.ram[0x0400u64] = 0x58u8 // CLI
+    m.bus.ram[0x0401u64] = 0x8Du8; m.bus.ram[0x0402u64] = 0x00u8; m.bus.ram[0x0403u64] = 0xFFu8
+    m.bus.ram[0x0404u64] = 0xEAu8
+    m.bus.ram[0x0405u64] = 0xEAu8
+    m.bus.ram[0x0406u64] = 0x4Cu8; m.bus.ram[0x0407u64] = 0x06u8; m.bus.ram[0x0408u64] = 0x04u8
+
+    // Arm $FF00-triggered STASH ($2000 -> REU $0000, 4 bytes) with EOB IRQ enabled
+    m.bus.write(0xDF02u16, 0x00u8)
+    m.bus.write(0xDF03u16, 0x20u8)
+    m.bus.write(0xDF04u16, 0x00u8)
+    m.bus.write(0xDF05u16, 0x00u8)
+    m.bus.write(0xDF06u16, 0x00u8)
+    m.bus.write(0xDF07u16, 0x04u8)
+    m.bus.write(0xDF08u16, 0x00u8)
+    m.bus.write(0xDF09u16, u64x.reu.INT_INTERRUPTS_ENABLED | u64x.reu.INT_END_OF_BLOCK_ENABLED)
+    m.bus.write(0xDF01u16, u64x.reu.CMD_EXECUTE | u64x.reu.CMD_TYPE_TO_REU) // bit 4 = 0 -> wait for $FF00
+    assert !m.bus.reu.dma_pending()
+    assert m.bus.reu.read_ram_byte(0u32) == 0u8
+
+    m.cpu.reset_to(0x0400u16)
+    let _ = m.run_cycles(60u64)
+
+    // DMA must have copied $2000..$2003 into REU and fired exactly one IRQ
+    assert m.bus.reu.read_ram_byte(0u32) == 0xDEu8
+    assert m.bus.reu.read_ram_byte(1u32) == 0xADu8
+    assert m.bus.reu.read_ram_byte(2u32) == 0xBEu8
+    assert m.bus.reu.read_ram_byte(3u32) == 0xEFu8
+    assert m.bus.ram[0xFBu64] == 1u8
+    assert !m.bus.reu.irq
+}

@@ -1,0 +1,432 @@
+// Ultimate Command Interface (UCI) hardware block ($DF1C-$DF1F, or $DE1C-$DE1F
+// with EasyFlash) + built-in Target $01 (DOS) and Target $04 (Control, including
+// $51-$54 runtime 16-color RGB palette commands).
+//
+// Hardware state machine and 2 KB dual-port RAM ported from TRX64
+// crates/trx64-core/src/uci.rs (GPL-3.0-or-later) / GideonZ 1541ultimate
+// fpga/io/command_interface/vhdl_source/command_protocol.vhd (GPL-3.0-or-later).
+// Control Target palette protocol matches GideonZ/1541ultimate
+// software/io/command_interface/palette_command.h and control_target.cc.
+
+namespace u64x.uci
+
+// Slot-base constants (address bits 8:3 -> window 0xDE00 + (slot_base << 3))
+pub const SLOT_BASE_DF1C: u8 = 0x23u8 // $DF18-$DF1F ($DF1C = control, $DF1D = cmd/ID)
+pub const SLOT_BASE_DE1C: u8 = 0x03u8 // $DE18-$DE1F (EasyFlash-safe relocation)
+
+// C64-side register offsets inside the 8-byte window (command_if_pkg.vhd:27-31)
+pub const SLOT_BUS_ID: u16 = 3u16
+pub const SLOT_CONTROL: u16 = 4u16
+pub const SLOT_COMMAND: u16 = 5u16
+pub const SLOT_RESPONSE: u16 = 6u16
+pub const SLOT_STATUS: u16 = 7u16
+
+// 2 KB dual-port RAM layout (command_if_pkg.vhd:33-41)
+const COMMAND_BUFFER_ADDR: u16 = 0u16
+const COMMAND_BUFFER_END: u16 = 895u16
+const RESPONSE_BUFFER_ADDR: u16 = 896u16
+const RESPONSE_BUFFER_END: u16 = 1791u16
+const STATUS_BUFFER_ADDR: u16 = 1792u16
+const STATUS_BUFFER_END: u16 = 2047u16
+const RAM_SIZE: u64 = 2048u64
+
+// C64 unlock sequence ($AB -> $D038, then $CD -> $D036; u64_config.cc:1012-1019)
+const UNLOCK_KEY1_REG: u16 = 0xD038u16
+const UNLOCK_KEY1_VAL: u8 = 0xABu8
+const UNLOCK_KEY2_REG: u16 = 0xD036u16
+const UNLOCK_KEY2_VAL: u8 = 0xCDu8
+
+// UCI Target IDs
+pub const TARGET_DOS: u8 = 0x01u8
+pub const TARGET_CONTROL: u8 = 0x04u8
+
+// DOS Target ($01) commands
+pub const DOS_CMD_IDENTIFY: u8 = 0x01u8
+pub const DOS_CMD_GET_TIME: u8 = 0x26u8
+
+// Control Target ($04) commands (control_target.h)
+pub const CTRL_CMD_IDENTIFY: u8 = 0x01u8
+pub const CTRL_CMD_REBOOT: u8 = 0x06u8
+pub const CTRL_CMD_GET_DRVINFO: u8 = 0x29u8
+pub const CTRL_CMD_ENABLE_DISK_A: u8 = 0x30u8
+pub const CTRL_CMD_DISABLE_DISK_A: u8 = 0x31u8
+pub const CTRL_CMD_DISK_A_POWER: u8 = 0x34u8
+pub const CTRL_CMD_GET_PALETTE: u8 = 0x51u8
+pub const CTRL_CMD_SET_PALETTE: u8 = 0x52u8
+pub const CTRL_CMD_SET_PALETTE_COLOR: u8 = 0x53u8
+pub const CTRL_CMD_RESET_PALETTE: u8 = 0x54u8
+
+/// Ultimate Command Interface register file and 2 KB dual-port RAM.
+pub struct Uci {
+    pub enabled: bool,
+    pub slot_base: u8,
+    pub bus_id: u8,
+    pub command_pointer: u16,
+    pub response_pointer: u16,
+    pub status_pointer: u16,
+    pub response_length: u16,
+    pub status_length: u16,
+    pub freeze: bool,
+    pub trigger: bool,
+    pub cmd_irq_en: bool,
+    pub state: u8,        // 00=idle, 01=busy, 10=data_last, 11=data_more
+    pub error_busy: bool,
+    pub handshake_in: u8, // b0=new_cmd, b1=data_acc, b2=abort
+    pub ram: Vec<u8>,
+    pub unlock_armed: bool,
+    pub unlock_seen: bool,
+    pub reboot_requested: bool,
+}
+
+/// Construct a disabled zero-allocation UCI (stock C64 default).
+pub fn Uci.disabled() -> Uci {
+    Uci {
+        enabled: false,
+        slot_base: SLOT_BASE_DF1C,
+        bus_id: 0u8,
+        command_pointer: COMMAND_BUFFER_ADDR,
+        response_pointer: RESPONSE_BUFFER_ADDR,
+        status_pointer: STATUS_BUFFER_ADDR,
+        response_length: 0u16,
+        status_length: 0u16,
+        freeze: false,
+        trigger: false,
+        cmd_irq_en: false,
+        state: 0u8,
+        error_busy: false,
+        handshake_in: 0u8,
+        ram: [],
+        unlock_armed: false,
+        unlock_seen: false,
+        reboot_requested: false,
+    }
+}
+
+/// Construct an enabled UCI mapped at `slot_base` (`SLOT_BASE_DF1C` or `SLOT_BASE_DE1C`).
+pub fn Uci.new(slot_base: u8) -> Uci {
+    Uci {
+        enabled: true,
+        slot_base: slot_base & 0x3Fu8,
+        bus_id: 0u8,
+        command_pointer: COMMAND_BUFFER_ADDR,
+        response_pointer: RESPONSE_BUFFER_ADDR,
+        status_pointer: STATUS_BUFFER_ADDR,
+        response_length: 0u16,
+        status_length: 0u16,
+        freeze: false,
+        trigger: false,
+        cmd_irq_en: false,
+        state: 0u8,
+        error_busy: false,
+        handshake_in: 0u8,
+        ram: Vec.filled<u8>(RAM_SIZE, 0u8),
+        unlock_armed: false,
+        unlock_seen: false,
+        reboot_requested: false,
+    }
+}
+
+/// Ensure the 2 KB dual-port RAM is allocated and enable UCI at `slot_base`.
+pub fn Uci.enable_at(mut u: Uci, slot_base: u8) {
+    if u.ram.len() != RAM_SIZE {
+        u.ram = Vec.filled<u8>(RAM_SIZE, 0u8)
+    }
+    u.enabled = true
+    u.slot_base = slot_base & 0x3Fu8
+}
+
+/// Abort any in-flight command when the C64 resets (Gideon `ResetInterruptHandlerCmdIf`).
+pub fn Uci.on_c64_reset(mut u: Uci) {
+    u.command_pointer = COMMAND_BUFFER_ADDR
+    u.response_pointer = RESPONSE_BUFFER_ADDR
+    u.status_pointer = STATUS_BUFFER_ADDR
+    u.response_length = 0u16
+    u.status_length = 0u16
+    u.freeze = false
+    u.trigger = false
+    u.cmd_irq_en = false
+    u.state = 0u8
+    u.error_busy = false
+    u.handshake_in = 0u8
+    u.unlock_armed = false
+    u.reboot_requested = false
+}
+
+@inline
+pub fn Uci.response_valid(u: Uci) -> bool {
+    let off = (u.response_pointer - RESPONSE_BUFFER_ADDR) & 0x7FFu16
+    off < u.response_length && (u.state & 0x02u8) != 0u8 && (u.handshake_in & 0x04u8) == 0u8
+}
+
+@inline
+pub fn Uci.status_valid(u: Uci) -> bool {
+    let off = (u.status_pointer - STATUS_BUFFER_ADDR) & 0x7FFu16
+    off < u.status_length && (u.state & 0x02u8) != 0u8 && (u.handshake_in & 0x04u8) == 0u8
+}
+
+@inline
+pub fn Uci.status_byte(u: Uci) -> u8 {
+    let rv: u8 = if u.response_valid() { 0x80u8 } else { 0u8 }
+    let sv: u8 = if u.status_valid() { 0x40u8 } else { 0u8 }
+    let eb: u8 = if u.error_busy { 0x08u8 } else { 0u8 }
+    rv | sv | ((u.state & 0x03u8) << 4u8) | eb | (u.handshake_in & 0x07u8)
+}
+
+@inline
+pub fn Uci.irq_active(u: Uci) -> bool {
+    u.enabled && (u.state & 0x02u8) != 0u8 && u.cmd_irq_en
+}
+
+@inline
+pub fn Uci.command_length(u: Uci) -> u16 {
+    (u.command_pointer - COMMAND_BUFFER_ADDR) & 0x7FFu16
+}
+
+/// True if `addr` (`$DE00-$DFFF`) falls inside this UCI's 8-byte window.
+@inline
+pub fn Uci.matches_addr(u: Uci, addr: u16) -> bool {
+    u.enabled && addr >= 0xDE00u16 && addr <= 0xDFFFu16 && (((addr >> 3u16) & 0x3Fu16).to_u8() == u.slot_base)
+}
+
+/// Side-effect-free C64 register value (for peek/read).
+@inline
+pub fn Uci.peek(u: Uci, addr: u16) -> Option<u8> {
+    if !u.matches_addr(addr) {
+        return .None
+    }
+    let reg = addr & 0x07u16
+    let val = match reg {
+        3u16 => u.bus_id
+        4u16 => u.status_byte()
+        5u16 => (if !u.irq_active() { 0x80u8 } else { 0u8 }) | 0x49u8 // $C9 idle, $49 on IRQ
+        6u16 => if u.response_valid() { u.ram[u.response_pointer.to_u64()] } else { 0x00u8 }
+        7u16 => if u.status_valid() { u.ram[u.status_pointer.to_u64()] } else { 0x00u8 }
+        _ => 0xFFu8
+    }
+    .Some(val)
+}
+
+/// Live C64 read of a UCI register (advances response/status pointer by 1 and clears cmd IRQ).
+pub fn Uci.c64_read(mut u: Uci, addr: u16) -> Option<u8> {
+    let val = match u.peek(addr) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let reg = addr & 0x07u16
+    if reg == SLOT_RESPONSE {
+        u.cmd_irq_en = false
+        if u.response_pointer < RESPONSE_BUFFER_END {
+            u.response_pointer += 1u16
+        }
+    } else if reg == SLOT_STATUS {
+        u.cmd_irq_en = false
+        if u.status_pointer < STATUS_BUFFER_END {
+            u.status_pointer += 1u16
+        }
+    }
+    .Some(val)
+}
+
+/// Live C64 write to a UCI register. Returns `true` if `addr` matched the UCI window.
+pub fn Uci.c64_write(mut u: Uci, addr: u16, value: u8) -> bool {
+    if !u.matches_addr(addr) {
+        return false
+    }
+    let reg = addr & 0x07u16
+    if reg == SLOT_COMMAND {
+        u.ram[u.command_pointer.to_u64()] = value
+        if u.command_pointer < COMMAND_BUFFER_END {
+            u.command_pointer += 1u16
+        }
+    } else if reg == SLOT_CONTROL {
+        let old_state = u.state
+        if (value & 0x08u8) != 0u8 {
+            u.error_busy = false
+        }
+        if (value & 0x01u8) != 0u8 {
+            u.freeze = (value & 0x80u8) != 0u8
+            u.trigger = (value & 0x40u8) != 0u8
+            if old_state == 0u8 {
+                u.state = 0x01u8
+                u.handshake_in |= 0x01u8
+            } else {
+                u.error_busy = true
+            }
+            u.cmd_irq_en = (value & 0x20u8) != 0u8
+        }
+        if (value & 0x02u8) != 0u8 && (old_state & 0x02u8) != 0u8 {
+            // DATA_ACC
+            let more_bit = (old_state & 0x01u8) << 1u8
+            u.handshake_in = (u.handshake_in & ~0x02u8) | more_bit
+            u.state &= ~0x02u8
+            u.cmd_irq_en = false
+        }
+        if (value & 0x04u8) != 0u8 {
+            u.handshake_in |= 0x04u8
+        }
+    }
+    true
+}
+
+/// Snoop C64 writes for the U64 unlock sequence (`$AB -> $D038` then `$CD -> $D036`).
+/// Returns `true` on the cycle the unlock completes.
+@inline
+pub fn Uci.snoop_unlock(mut u: Uci, addr: u16, value: u8) -> bool {
+    let unlocked = u.unlock_armed && addr == UNLOCK_KEY2_REG && value == UNLOCK_KEY2_VAL
+    if unlocked {
+        u.unlock_seen = true
+    }
+    u.unlock_armed = addr == UNLOCK_KEY1_REG && value == UNLOCK_KEY1_VAL
+    unlocked
+}
+
+/// Accept the pending command into `out` and clear `NEW_COMMAND` + rewind command pointer.
+pub fn Uci.accept_command(mut u: Uci, mut out: Vec<u8>) -> u64 {
+    out.clear()
+    let len = u.command_length().to_u64()
+    for i in 0..len {
+        out.push(u.ram[COMMAND_BUFFER_ADDR.to_u64() + i])
+    }
+    u.handshake_in &= ~0x01u8
+    u.command_pointer = COMMAND_BUFFER_ADDR
+    len
+}
+
+/// Load response and status payloads into the UCI RAM and validate state (`DATA_LAST` or `DATA_MORE`).
+pub fn Uci.submit_reply(mut u: Uci, resp: [u8], status: [u8], more: bool) {
+    let rlen = if resp.len() > 896u64 { 896u64 } else { resp.len() }
+    for i in 0..rlen {
+        u.ram[RESPONSE_BUFFER_ADDR.to_u64() + i] = resp[i]
+    }
+    let slen = if status.len() > 255u64 { 255u64 } else { status.len() }
+    for i in 0..slen {
+        u.ram[STATUS_BUFFER_ADDR.to_u64() + i] = status[i]
+    }
+    u.response_pointer = RESPONSE_BUFFER_ADDR
+    u.response_length = rlen.to_u16()
+    u.status_pointer = STATUS_BUFFER_ADDR
+    u.status_length = slen.to_u16()
+    u.freeze = false
+    u.trigger = false
+    u.state = if more { 0x03u8 } else { 0x02u8 }
+}
+
+/// Complete an abort request from the C64 and return UCI to IDLE.
+pub fn Uci.complete_abort(mut u: Uci) {
+    u.handshake_in &= ~0x07u8
+    u.command_pointer = COMMAND_BUFFER_ADDR
+    u.response_pointer = RESPONSE_BUFFER_ADDR
+    u.status_pointer = STATUS_BUFFER_ADDR
+    u.response_length = 0u16
+    u.status_length = 0u16
+    u.freeze = false
+    u.trigger = false
+    u.cmd_irq_en = false
+    u.state = 0u8
+}
+
+/// Dispatch any pending UCI command or abort directly against VIC-II palette & 1541 drive state.
+pub fn dispatch_pending(
+    mut u: Uci,
+    mut vic: u64x.vic.VicII,
+    mut drive: u64x.drive.Drive1541,
+) {
+    if !u.enabled {
+        return
+    }
+    if (u.handshake_in & 0x04u8) != 0u8 {
+        u.complete_abort()
+        return
+    }
+    if (u.handshake_in & 0x01u8) == 0u8 {
+        return
+    }
+    let cmd = Vec.with_capacity<u8>(64u64)
+    let len = u.accept_command(mut cmd)
+    let empty: [u8; 0] = []
+    if len < 2u64 {
+        u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+        return
+    }
+    let target = cmd[0u64]
+    let opcode = cmd[1u64]
+
+    if target == TARGET_DOS {
+        if opcode == DOS_CMD_IDENTIFY {
+            u.submit_reply(
+                std.bytes.of_str("ULTIMATE-II DOS V1.2"),
+                std.bytes.of_str("00,OK"),
+                false,
+            )
+        } else if opcode == DOS_CMD_GET_TIME {
+            u.submit_reply(
+                std.bytes.of_str("2026/12/29 00:00:00"),
+                std.bytes.of_str("00,OK"),
+                false,
+            )
+        } else {
+            u.submit_reply(empty, std.bytes.of_str("21,UNKNOWN COMMAND"), false)
+        }
+    } else if target == TARGET_CONTROL {
+        if opcode == CTRL_CMD_IDENTIFY {
+            u.submit_reply(
+                std.bytes.of_str("CONTROL TARGET V1.1"),
+                std.bytes.of_str("00,OK"),
+                false,
+            )
+        } else if opcode == CTRL_CMD_REBOOT {
+            u.reboot_requested = true
+            u.submit_reply(empty, empty, false)
+        } else if opcode == CTRL_CMD_ENABLE_DISK_A {
+            drive.enabled = true
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+        } else if opcode == CTRL_CMD_DISABLE_DISK_A {
+            drive.enabled = false
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+        } else if opcode == CTRL_CMD_DISK_A_POWER {
+            let pwr = if drive.enabled { "on " } else { "off" }
+            u.submit_reply(std.bytes.of_str(pwr), std.bytes.of_str("00,OK"), false)
+        } else if opcode == CTRL_CMD_GET_DRVINFO {
+            // 1 drive (Drive A: type 0 = 1541, IEC addr 8, power 1/0)
+            let info: [u8; 4] = [1u8, 0u8, 8u8, if drive.enabled { 1u8 } else { 0u8 }]
+            u.submit_reply(info, std.bytes.of_str("00,OK"), false)
+        } else if opcode == CTRL_CMD_GET_PALETTE {
+            if len != 2u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                let pal = Vec.filled<u8>(48u64, 0u8)
+                vic.get_palette_rgb(mut pal)
+                u.submit_reply(pal, std.bytes.of_str("00,OK"), false)
+            }
+        } else if opcode == CTRL_CMD_SET_PALETTE {
+            if len != 50u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                let pal = Vec.with_capacity<u8>(48u64)
+                for i in 0..48u64 {
+                    pal.push(cmd[2u64 + i])
+                }
+                let _ = vic.set_palette_rgb(pal)
+                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            }
+        } else if opcode == CTRL_CMD_SET_PALETTE_COLOR {
+            if len != 6u64 || cmd[2u64] >= 16u8 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                let _ = vic.set_palette_color(cmd[2u64], cmd[3u64], cmd[4u64], cmd[5u64])
+                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            }
+        } else if opcode == CTRL_CMD_RESET_PALETTE {
+            if len != 2u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                vic.reset_palette()
+                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+            }
+        } else {
+            u.submit_reply(empty, std.bytes.of_str("21,UNKNOWN COMMAND"), false)
+        }
+    } else {
+        u.submit_reply(empty, std.bytes.of_str("80,NO SUCH TARGET"), false)
+    }
+}

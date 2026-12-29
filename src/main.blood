@@ -24,6 +24,14 @@ priv struct CliConfig {
     audio_path: str,
     scale: i32,
     joy_mode: u8,
+    ultimate: bool,
+    reu_kb: u32,
+    reu_set: bool,
+    sid2_base: u16,
+    sid2_set: bool,
+    turbo_mhz: u32,
+    turbo_set: bool,
+    palette_path: str,
     show_help: bool,
 }
 
@@ -50,6 +58,14 @@ priv fn default_config() -> CliConfig {
         audio_path: "",
         scale: 2i32,
         joy_mode: u64x.host.JOY_MODE_PORT2,
+        ultimate: false,
+        reu_kb: 0u32,
+        reu_set: false,
+        sid2_base: 0u16,
+        sid2_set: false,
+        turbo_mhz: 1u32,
+        turbo_set: false,
+        palette_path: "",
         show_help: false,
     }
 }
@@ -84,6 +100,34 @@ priv fn parse_u64_arg(s: str) -> Option<u64> {
             return .None
         }
         val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    let start: u64 = 0u64
+    let n = s.len()
+    if n >= 2u64 && s.byte(0u64) == 48u8 && (s.byte(1u64) == 120u8 || s.byte(1u64) == 88u8) {
+        start = 2u64
+    } else if n >= 1u64 && s.byte(0u64) == 36u8 {
+        start = 1u64
+    }
+    if start >= n || (n - start) > 4u64 {
+        return .None
+    }
+    let val: u16 = 0u16
+    for i in start..n {
+        let b = s.byte(i)
+        let nib: u16 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u16()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u16()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u16()
+        } else {
+            return .None
+        }
+        val = (val << 4u16) | nib
     }
     .Some(val)
 }
@@ -144,7 +188,14 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --dump-screen          Print 40x25 screen RAM as ASCII when finished")
     std.sys.Stdio.eprintln("  --dump-regs            Print 6510 CPU registers and clock when finished")
     std.sys.Stdio.eprintln("  --screenshot <file>    Save final 384x272 frame as binary PPM")
-    std.sys.Stdio.eprintln("  --dump-audio <file>    Save accumulated 44.1 kHz SID audio as WAV")
+    std.sys.Stdio.eprintln("  --dump-audio <file>    Save accumulated 44.1 kHz SID/Ultimate audio as WAV")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("C64 Ultimate Hardware Options (default: stock C64):")
+    std.sys.Stdio.eprintln("  --ultimate             Enable C64 Ultimate profile (turbo regs, 16 MB REU, UCI, Dual SID $$D420, Ultimate Audio)")
+    std.sys.Stdio.eprintln("  --reu <size_kb>        Attach REU (0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)")
+    std.sys.Stdio.eprintln("  --sid2 <hex|off>       Second stereo SID base address (e.g. D420, D500, DE00, or off)")
+    std.sys.Stdio.eprintln("  --turbo <1..64>        Enable Ultimate turbo at initial multiplier (1..64 MHz)")
+    std.sys.Stdio.eprintln("  --palette <file.vpl>   Load custom 16-color VICE .vpl RGB palette")
     std.sys.Stdio.eprintln("  -h, --help             Show this help message")
 }
 
@@ -187,6 +238,62 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         } else if a == "--dump-regs" {
             cfg.dump_regs = true
             i += 1u64
+        } else if a == "--ultimate" {
+            cfg.ultimate = true
+            i += 1u64
+        } else if a == "--reu" && (i + 1u64) < n {
+            match parse_u64_arg(args[i + 1u64]) {
+                .Some(v) => {
+                    cfg.reu_kb = v.to_u32()
+                    cfg.reu_set = true
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid --reu size: ${args[i + 1u64]}")
+                    return 2u8
+                }
+            }
+            i += 2u64
+        } else if a == "--sid2" && (i + 1u64) < n {
+            let sv = args[i + 1u64]
+            if sv == "off" || sv == "0" || sv == "none" {
+                cfg.sid2_base = 0u16
+                cfg.sid2_set = true
+            } else {
+                match parse_hex_u16(sv) {
+                    .Some(addr) => {
+                        if !((addr >= 0xD400u16 && addr < 0xD800u16) || (addr >= 0xDE00u16 && addr <= 0xDFE0u16)) {
+                            std.sys.Stdio.eprintln("error: --sid2 address must be in $$D400-$$D7E0 or $$DE00-$$DFE0")
+                            return 2u8
+                        }
+                        cfg.sid2_base = addr & 0xFFE0u16
+                        cfg.sid2_set = true
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("error: invalid --sid2 address: ${sv}")
+                        return 2u8
+                    }
+                }
+            }
+            i += 2u64
+        } else if a == "--turbo" && (i + 1u64) < n {
+            match parse_u64_arg(args[i + 1u64]) {
+                .Some(v) => {
+                    if v < 1u64 || v > 64u64 {
+                        std.sys.Stdio.eprintln("error: --turbo must be between 1 and 64")
+                        return 2u8
+                    }
+                    cfg.turbo_mhz = v.to_u32()
+                    cfg.turbo_set = true
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid --turbo value: ${args[i + 1u64]}")
+                    return 2u8
+                }
+            }
+            i += 2u64
+        } else if a == "--palette" && (i + 1u64) < n {
+            cfg.palette_path = args[i + 1u64].clone()
+            i += 2u64
         } else if a == "--rom-dir" && (i + 1u64) < n {
             cfg.rom_dir = args[i + 1u64].clone()
             i += 2u64
@@ -441,6 +548,44 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
     }
 
+    // Configure optional C64 Ultimate hardware extensions before boot
+    if cfg.ultimate {
+        m.bus.configure_ultimate_defaults()
+    }
+    if cfg.reu_set {
+        if !m.bus.configure_reu(cfg.reu_kb) {
+            std.sys.Stdio.eprintln("error: unsupported --reu size ${cfg.reu_kb} (use 0, 128, 256, 512, 1024, 2048, 4096, 8192, or 16384)")
+            return 2u8
+        }
+    }
+    if cfg.sid2_set {
+        m.bus.configure_sid2(cfg.sid2_base)
+    }
+    if cfg.palette_path.len() > 0u64 {
+        let pal_ok = try {
+            let bytes = std.sys.Fs.read(cfg.palette_path)?
+            let text = std.text.from_utf8_lossy(bytes)
+            match u64x.vic.parse_vpl(text) {
+                .Some(pal) => {
+                    let _ = m.bus.vic.set_palette_rgb(pal)
+                    true
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid .vpl palette file '${cfg.palette_path}'")
+                    false
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read palette file '${cfg.palette_path}'")
+                false
+            }
+        }
+        if !pal_ok {
+            return 1u8
+        }
+    }
+
     // Boot cleanly before injecting PRG, auto-loading D64, or typing text
     let d64_autorun = cfg.d64_path.len() > 0u64 && cfg.auto_run && cfg.crt_path.len() == 0u64 && cfg.prg_path.len() == 0u64 && cfg.type_str.len() == 0u64
     let need_ready = cfg.prg_path.len() > 0u64 || cfg.type_str.len() > 0u64 || d64_autorun
@@ -451,6 +596,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
     } else {
         m.cold_reset()
+    }
+
+    // Apply initial --turbo multiplier after KERNAL cold boot so boot timing stays stock 1 MHz
+    if cfg.turbo_set {
+        let turbo_en = u64x.vic.U64_TURBO_EN_D031 | u64x.vic.U64_TURBO_EN_SCPU | u64x.vic.U64_TURBO_EN_D030
+        let idx = u64x.vic.u64_speed_index_for_mhz(cfg.turbo_mhz)
+        let prefer = if cfg.turbo_mhz > 1u32 { idx } else { 0x80u8 }
+        m.bus.vic.configure_u64_turbo(true, turbo_en, prefer)
     }
 
     // Inject optional .prg image
@@ -492,6 +645,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 
     if cfg.headless {
         let collect_audio = cfg.audio_path.len() > 0u64
+        let use_stereo = m.bus.sid2_base != 0u16 || m.bus.sampler.enabled
         let recorded_pcm = Vec.new<i16>()
 
         if cfg.cycles_set {
@@ -505,9 +659,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 }
                 left -= step
                 if collect_audio {
-                    let _ = m.drain_audio(mut recorded_pcm)
+                    if use_stereo {
+                        let _ = m.drain_audio_stereo(mut recorded_pcm)
+                    } else {
+                        let _ = m.drain_audio(mut recorded_pcm)
+                    }
                 } else {
                     m.bus.sid.clear_pcm()
+                    m.bus.sid2.clear_pcm()
+                    m.bus.sampler.clear_pcm()
                 }
             }
         } else {
@@ -524,9 +684,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 pending_run = false
             }
             if collect_audio {
-                let _ = m.drain_audio(mut recorded_pcm)
+                if use_stereo {
+                    let _ = m.drain_audio_stereo(mut recorded_pcm)
+                } else {
+                    let _ = m.drain_audio(mut recorded_pcm)
+                }
             } else {
                 m.bus.sid.clear_pcm()
+                m.bus.sid2.clear_pcm()
+                m.bus.sampler.clear_pcm()
             }
         }
         }
@@ -582,7 +748,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
 
         if collect_audio {
-            let wav = u64x.sid.build_wav(recorded_pcm, m.bus.sid.sample_rate, 1u16)
+            let wav = if use_stereo {
+                u64x.sid.build_wav_stereo(recorded_pcm, m.bus.sid.sample_rate)
+            } else {
+                u64x.sid.build_wav(recorded_pcm, m.bus.sid.sample_rate, 1u16)
+            }
             let saved = try {
                 std.sys.Fs.write(cfg.audio_path, wav)?
                 true

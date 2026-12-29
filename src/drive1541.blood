@@ -129,6 +129,7 @@ impl u64x.bus.CpuBus for Drive1541Bus {
     }
 
     fn vic_irq_line(_b: Self) -> bool { false }
+    fn expansion_irq_line(_b: Self) -> bool { false }
     fn restore_nmi_press(mut _b: Self, _clk: u64) -> bool { false }
 
     fn poll_set_overflow(mut b: Self, clk: u64) -> bool {
@@ -144,6 +145,8 @@ impl u64x.bus.CpuBus for Drive1541Bus {
         fired
     }
 
+    fn sync_turbo(_b: Self) -> u32 { 0x101u32 }
+    fn set_turbo_phase(mut _b: Self, _phase: u32, _div: u32) -> () {}
     fn cpu_reset(mut _b: Self) -> () {}
     fn on_interrupt(mut _b: Self, _vector: u16, _clk: u64) -> () {}
 }

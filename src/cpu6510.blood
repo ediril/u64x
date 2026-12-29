@@ -51,6 +51,10 @@ pub struct Cpu6510 {
     pub flag_n: u8,
     pub flag_z: u8,
     pub clk: u64,
+    pub cpu_cycles: u64,
+    pub turbo_div: u32,
+    pub turbo_phase: u32,
+    pub turbo_badline: bool,
     pub last_opcode_info: u32,
     pub last_opcode_addr: u16,
     pub is_jammed: bool,
@@ -68,6 +72,10 @@ pub fn Cpu6510.new() -> Cpu6510 {
         flag_n: 0u8,
         flag_z: 1u8,
         clk: 6u64,
+        cpu_cycles: 6u64,
+        turbo_div: 1u32,
+        turbo_phase: 0u32,
+        turbo_badline: true,
         last_opcode_info: 0u32,
         last_opcode_addr: 0u16,
         is_jammed: false,
@@ -83,6 +91,10 @@ pub fn Cpu6510.reset_to(mut cpu: Cpu6510, pc: u16) {
     cpu.set_status(P_UNUSED)
     cpu.reg_pc = pc
     cpu.clk = 0u64
+    cpu.cpu_cycles = 0u64
+    cpu.turbo_div = 1u32
+    cpu.turbo_phase = 0u32
+    cpu.turbo_badline = true
     cpu.last_opcode_info = 0u32
     cpu.last_opcode_addr = 0u16
     cpu.is_jammed = false
@@ -197,11 +209,49 @@ priv struct ExecScratch {
 
 @overflow(wrap)
 @inline
+priv fn turbo_interrupt_cycle<B: u64x.bus.CpuBus>(mut cpu: Cpu6510, mut bus: B, mut int: IntStatus) {
+    let clk = cpu.clk
+    bus.drain_cia_int(mut int)
+    int.set_irq(INT_SRC_VIC, bus.vic_irq_line(), clk)
+    int.set_irq(INT_SRC_EXPANSION, bus.expansion_irq_line(), clk)
+    if bus.restore_nmi_press(clk) {
+        int.set_nmi(INT_SRC_RESTORE, true, clk)
+        int.set_nmi(INT_SRC_RESTORE, false, clk)
+    }
+    if int.irq_clk <= clk {
+        int.irq_delay_cycles += 1u64
+    }
+    if int.nmi_clk <= clk {
+        int.nmi_delay_cycles += 1u64
+    }
+}
+
+@overflow(wrap)
+@inline
 priv fn clk_inc<B: u64x.bus.CpuBus>(mut cpu: Cpu6510, mut bus: B, mut int: IntStatus) {
+    cpu.cpu_cycles = cpu.cpu_cycles + 1u64
+    // TRX64 Spec 851 / 868: sub-PHI2 turbo cycles advance the CPU without ticking PHI2, VIC, CIA, or SID.
+    if cpu.turbo_div > 1u32 {
+        cpu.turbo_phase += 1u32
+        if cpu.turbo_phase < cpu.turbo_div {
+            bus.set_turbo_phase(cpu.turbo_phase, cpu.turbo_div)
+            turbo_interrupt_cycle(mut cpu, mut bus, mut int)
+            return
+        }
+        cpu.turbo_phase = 0u32
+    }
+    // PHI2 edge: adopt any pending speed change from $D030/$D031/$D07A/$D07B.
+    let turbo = bus.sync_turbo()
+    let next_div = turbo & 0xFFu32
+    cpu.turbo_div = if next_div == 0u32 { 1u32 } else { next_div }
+    cpu.turbo_badline = (turbo & 0x100u32) != 0u32
+    bus.set_turbo_phase(0u32, cpu.turbo_div)
+
     let clk = cpu.clk
     bus.process_alarms(clk)
     bus.drain_cia_int(mut int)
     int.set_irq(INT_SRC_VIC, bus.vic_irq_line(), clk)
+    int.set_irq(INT_SRC_EXPANSION, bus.expansion_irq_line(), clk)
     if bus.restore_nmi_press(clk) {
         int.set_nmi(INT_SRC_RESTORE, true, clk)
         int.set_nmi(INT_SRC_RESTORE, false, clk)
@@ -219,6 +269,9 @@ priv fn clk_inc<B: u64x.bus.CpuBus>(mut cpu: Cpu6510, mut bus: B, mut int: IntSt
 @overflow(wrap)
 @inline
 priv fn check_ba<B: u64x.bus.CpuBus>(mut cpu: Cpu6510, mut bus: B, mut int: IntStatus, ba_low: bool) {
+    if !cpu.turbo_badline && cpu.turbo_div > 1u32 {
+        return
+    }
     let loi = cpu.last_opcode_info
     let stolen = bus.check_ba(mut loi, ba_low)
     cpu.last_opcode_info = loi

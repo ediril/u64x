@@ -1,0 +1,135 @@
+// Behavior tests for the Ultimate Command Interface (UCI at $DF1C-$DF1F / $DE1C-$DE1F):
+// $C9 identification, DOS & Control identify, runtime 16-color RGB palette commands
+// ($51 GET / $52 SET / $53 SET_COLOR / $54 RESET), abort & error-busy handling,
+// unlock sequence ($D038=$AB, $D036=$CD), and EasyFlash relocation to $DE1C.
+
+namespace u64x.uci_tests
+
+priv fn uci_send_cmd(mut b: u64x.bus.C64Bus, base: u16, bytes: [u8]) -> (Vec<u8>, Vec<u8>) {
+    for i in 0..bytes.len() {
+        b.write(base + 1u16, bytes[i]) // $DF1D / $DE1D = COMMAND
+    }
+    b.write(base, 0x01u8) // $DF1C / $DE1C = PUSH_CMD
+
+    let resp = Vec.with_capacity<u8>(64u64)
+    let status = Vec.with_capacity<u8>(64u64)
+    while (b.read(base) & 0x80u8) != 0u8 {
+        resp.push(b.read(base + 2u16)) // $DF1E = RESPONSE
+    }
+    while (b.read(base) & 0x40u8) != 0u8 {
+        status.push(b.read(base + 3u16)) // $DF1F = STATUS
+    }
+    b.write(base, 0x02u8) // DATA_ACC -> return to IDLE
+    (resp, status)
+}
+
+test "uci identifies as $C9 at $DF1D and answers DOS and Control IDENTIFY commands" {
+    let b = u64x.bus.C64Bus.new()
+    b.port_dir = 0x2Fu8
+    b.port_data = 0x35u8
+    b.pla_config_changed()
+
+    // Disabled in stock C64 mode (open bus, never $C9)
+    assert b.read(0xDF1Du16) != 0xC9u8
+
+    // Enabled in Ultimate mode
+    b.configure_uci(true)
+    assert b.read(0xDF1Du16) == 0xC9u8
+    assert b.read(0xDF1Cu16) == 0x00u8
+
+    // DOS_CMD_IDENTIFY ($01, $01)
+    let dos_id: [u8; 2] = [u64x.uci.TARGET_DOS, u64x.uci.DOS_CMD_IDENTIFY]
+    let (r1, s1) = uci_send_cmd(mut b, 0xDF1Cu16, dos_id)
+    assert std.text.from_utf8_lossy(r1) == "ULTIMATE-II DOS V1.2"
+    assert std.text.from_utf8_lossy(s1) == "00,OK"
+    assert (b.read(0xDF1Cu16) & 0x30u8) == 0x00u8 // back to IDLE after DATA_ACC
+
+    // CTRL_CMD_IDENTIFY ($04, $01)
+    let ctrl_id: [u8; 2] = [u64x.uci.TARGET_CONTROL, u64x.uci.CTRL_CMD_IDENTIFY]
+    let (r2, s2) = uci_send_cmd(mut b, 0xDF1Cu16, ctrl_id)
+    assert std.text.from_utf8_lossy(r2) == "CONTROL TARGET V1.1"
+    assert std.text.from_utf8_lossy(s2) == "00,OK"
+
+    // Unknown target returns 80,NO SUCH TARGET
+    let bad_t: [u8; 2] = [0x09u8, 0x01u8]
+    let (r3, s3) = uci_send_cmd(mut b, 0xDF1Cu16, bad_t)
+    assert r3.len() == 0u64
+    assert std.text.from_utf8_lossy(s3) == "80,NO SUCH TARGET"
+}
+
+test "uci Control Target $51-$54 programs, queries, validates, and resets VIC-II RGB palette" {
+    let b = u64x.bus.C64Bus.new()
+    b.port_dir = 0x2Fu8
+    b.port_data = 0x35u8
+    b.pla_config_changed()
+    b.configure_uci(true)
+
+    // $51 GET_PALETTE returns 48 bytes matching Colodore blue at entry 6
+    let get_cmd: [u8; 2] = [u64x.uci.TARGET_CONTROL, u64x.uci.CTRL_CMD_GET_PALETTE]
+    let (p0, st0) = uci_send_cmd(mut b, 0xDF1Cu16, get_cmd)
+    assert std.text.from_utf8_lossy(st0) == "00,OK"
+    assert p0.len() == 48u64
+    assert p0[18u64] == 0x27u8 && p0[19u64] == 0x24u8 && p0[20u64] == 0xC4u8
+
+    // $53 SET_PALETTE_COLOR updates entry 6 to (#10, #C0, #40)
+    let set1: [u8; 6] = [u64x.uci.TARGET_CONTROL, u64x.uci.CTRL_CMD_SET_PALETTE_COLOR, 6u8, 0x10u8, 0xC0u8, 0x40u8]
+    let (_, st1) = uci_send_cmd(mut b, 0xDF1Cu16, set1)
+    assert std.text.from_utf8_lossy(st1) == "00,OK"
+    assert b.vic.palette_rgb[18u64] == 0x10u8 && b.vic.palette_rgb[19u64] == 0xC0u8 && b.vic.palette_rgb[20u64] == 0x40u8
+
+    // Out-of-range index 16 is rejected with 81,INVALID PARAMS
+    let bad1: [u8; 6] = [u64x.uci.TARGET_CONTROL, u64x.uci.CTRL_CMD_SET_PALETTE_COLOR, 16u8, 1u8, 2u8, 3u8]
+    let (_, st_bad) = uci_send_cmd(mut b, 0xDF1Cu16, bad1)
+    assert std.text.from_utf8_lossy(st_bad) == "81,INVALID PARAMS"
+
+    // $52 SET_PALETTE writes all 16 RGB colors (50-byte command)
+    let set_all = Vec.with_capacity<u8>(50u64)
+    set_all.push(u64x.uci.TARGET_CONTROL)
+    set_all.push(u64x.uci.CTRL_CMD_SET_PALETTE)
+    for i in 0..48u64 {
+        set_all.push((i * 5u64).to_u8())
+    }
+    let (_, st2) = uci_send_cmd(mut b, 0xDF1Cu16, set_all)
+    assert std.text.from_utf8_lossy(st2) == "00,OK"
+    let (p1, _) = uci_send_cmd(mut b, 0xDF1Cu16, get_cmd)
+    assert p1.len() == 48u64
+    assert p1[0u64] == 0u8 && p1[3u64] == 15u8 && p1[47u64] == 235u8
+
+    // $54 RESET_PALETTE restores default Colodore blue
+    let rst: [u8; 2] = [u64x.uci.TARGET_CONTROL, u64x.uci.CTRL_CMD_RESET_PALETTE]
+    let (_, st3) = uci_send_cmd(mut b, 0xDF1Cu16, rst)
+    assert std.text.from_utf8_lossy(st3) == "00,OK"
+    assert b.vic.palette_rgb[18u64] == 0x27u8 && b.vic.palette_rgb[19u64] == 0x24u8 && b.vic.palette_rgb[20u64] == 0xC4u8
+}
+
+test "uci handles unlock sequence ($D038=$AB, $D036=$CD), IRQ signaling, and abort" {
+    let b = u64x.bus.C64Bus.new()
+    b.port_dir = 0x2Fu8
+    b.port_data = 0x35u8
+    b.pla_config_changed()
+    b.vic.configure_u64_turbo(true, u64x.vic.U64_TURBO_EN_D031, 0x80u8)
+
+    // Unlock sequence activates UCI at $DF1C
+    assert !b.uci.enabled
+    b.write(0xD038u16, 0xABu8)
+    b.write(0xD036u16, 0xCDu8)
+    assert b.uci.enabled
+    assert b.read(0xDF1Du16) == 0xC9u8
+
+    // PUSH_CMD with CMD_IRQ_EN ($21) asserts UCI IRQ and flips $DF1D from $C9 to $49
+    b.write(0xDF1Du16, u64x.uci.TARGET_DOS)
+    b.write(0xDF1Du16, u64x.uci.DOS_CMD_IDENTIFY)
+    b.write(0xDF1Cu16, 0x21u8)
+    assert b.uci.irq_active()
+    assert b.read(0xDF1Du16) == 0x49u8
+
+    // Reading first response byte clears IRQ and restores $C9
+    let first = b.read(0xDF1Eu16)
+    assert first == 85u8 // 'U'
+    assert !b.uci.irq_active()
+    assert b.read(0xDF1Du16) == 0xC9u8
+
+    // Writing ABORT (bit 2) clears remaining response and returns to IDLE
+    b.write(0xDF1Cu16, 0x04u8)
+    assert (b.read(0xDF1Cu16) & 0xF0u8) == 0x00u8
+}

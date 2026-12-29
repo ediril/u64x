@@ -337,11 +337,11 @@ pub fn run_interactive(
     }
 
     let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
-    let pcm = Vec.with_capacity<i16>(u64x.sid.PCM_FRAME_CAP)
+    let pcm = Vec.with_capacity<i16>(u64x.sid.PCM_FRAME_CAP * 2u64)
     let pitch = w * 4i32
     let has_audio = SdlHost.audio_active() != 0i32
-    // Target ~80 ms audio queue cushion (~4 PAL frames) so background jitter never starves CoreAudio
-    let target_audio_bytes: u32 = ((sr.to_u64() * 2u64 * 80u64) / 1000u64).to_u32()
+    // Target ~80 ms stereo s16le audio queue cushion (~4 PAL frames) so background jitter never starves CoreAudio
+    let target_audio_bytes: u32 = ((sr.to_u64() * 4u64 * 80u64) / 1000u64).to_u32()
     let osd = u64x.osd.OsdState.new(startup_toast(joy_mode))
     sync_ui_chrome(joy_mode, warp, auto_warp_disk, warp, muted, osd.show_help)
 
@@ -528,7 +528,7 @@ pub fn run_interactive(
         osd.tick()
 
         pcm.clear()
-        let n_samples = m.drain_audio(mut pcm)
+        let n_samples = m.drain_audio_stereo(mut pcm)
         if !effective_warp && n_samples > 0u64 {
             scale_pcm_volume(mut pcm, volume_pct, muted)
             SdlHost.queue_audio(pcm, n_samples.to_i32())
