@@ -29,7 +29,7 @@ blood build --release -o u64x
 
 You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`.
 
-**Interactive controls:** Joystick starts on **Port 2** by default (`--joy 2|1|off`), mapped to **Arrow keys + Option (`LAlt`/`RAlt`) or Right Ctrl** (`Space` stays on the C64 keyboard). `Cmd+J` (or `F9`) cycles Joystick mode (`Port 2` → `Port 1` → `Off`, where Arrow keys send C64 Cursor keys for keyboard-driven menus/BASIC), `Cmd+Backspace` (or `F10` / `PageUp`) triggers `RESTORE` (`/NMI`), `Cmd+R` (or `F11`) triggers hardware `/RESET`, `Cmd+T` (or `F12`) toggles warp speed, and `Cmd+Q` quits.
+**Interactive controls:** Joystick starts on **Port 2** by default (`--joy 2|1|off`), mapped to **Arrow keys + Option (`LAlt`/`RAlt`) or Right Ctrl** (`Space` stays on the C64 keyboard). `Cmd+J` (or `F9`) toggles Joystick On/Off in one press (when Off, Arrow keys send C64 Cursor keys for keyboard-driven menus/BASIC), `Cmd+Shift+J` (or `Shift+F9`) swaps Port 2 ↔ Port 1, `Cmd+Backspace` (or `F10` / `PageUp`) triggers `RESTORE` (`/NMI`), `Cmd+R` (or `F11`) triggers hardware `/RESET`, `Cmd+T` (or `F12`) toggles warp speed, and `Cmd+Q` quits.
 
 ## Repository Layout
 

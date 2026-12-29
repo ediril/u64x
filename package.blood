@@ -7,7 +7,7 @@ Package {
         macos: Link {
             c_sources: ["c/sdl_host.c"]
             c_flags: ["-I/opt/homebrew/include"]
-            libs: ["SDL2"]
+            libs: ["SDL2", "objc"]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
         }
     }

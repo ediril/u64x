@@ -49,3 +49,14 @@ test "joystick off routes arrows to C64 cursor keys (CRSR_DN and SHIFT+CRSR_DN)"
     assert m.bus.keyboard.snapshot_at(0u64).keyarr[0u64] == 0u8
     assert m.bus.keyboard.snapshot_at(0u64).keyarr[1u64] == 0u8
 }
+
+test "joystick toggle switches on/off in one press and remembers active port" {
+    assert toggle_joy_mode(JOY_MODE_PORT2, JOY_MODE_PORT2) == JOY_MODE_OFF
+    assert toggle_joy_mode(JOY_MODE_OFF, JOY_MODE_PORT2) == JOY_MODE_PORT2
+
+    let port = swap_joy_port(JOY_MODE_PORT2)
+    assert port == JOY_MODE_PORT1
+    assert toggle_joy_mode(port, port) == JOY_MODE_OFF
+    assert toggle_joy_mode(JOY_MODE_OFF, port) == JOY_MODE_PORT1
+    assert swap_joy_port(port) == JOY_MODE_PORT2
+}

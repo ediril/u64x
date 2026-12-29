@@ -6,6 +6,7 @@ extern service SdlHost {
     fn init(title: std.ffi.CStr, width: i32, height: i32, scale: i32, sample_rate: i32) -> i32 = "u64x_sdl_init"
     fn present(@ptr rgba: [u8], pitch: i32) -> () = "u64x_sdl_present"
     fn queue_audio(@ptr samples: [i16], count: i32) -> () = "u64x_sdl_queue_audio"
+    fn audio_active() -> i32 = "u64x_sdl_audio_active"
     fn queued_audio_bytes() -> u32 = "u64x_sdl_queued_audio_bytes"
     fn poll_event() -> i32 = "u64x_sdl_poll_event"
     fn delay(ms: u32) -> () = "u64x_sdl_delay"
@@ -61,11 +62,12 @@ const SC_RALT: i32 = 230i32
 
 // Compact command event codes from c/sdl_host.c
 const EV_QUIT: i32 = 1i32
-const EV_CYCLE_JOY: i32 = 4i32
+const EV_TOGGLE_JOY: i32 = 4i32
 const EV_RESET: i32 = 5i32
 const EV_TOGGLE_WARP: i32 = 6i32
 const EV_RESTORE_DOWN: i32 = 7i32
 const EV_FOCUS_LOST: i32 = 8i32
+const EV_SWAP_JOY_PORT: i32 = 9i32
 
 // Joystick mode values: 0 = Off (keyboard arrows), 1 = Port 2 (default), 2 = Port 1
 pub const JOY_MODE_OFF: u8 = 0u8
@@ -187,25 +189,39 @@ priv fn release_all_inputs(mut m: u64x.C64Machine) {
 priv fn title_for(joy_mode: u8, warp: bool) -> std.ffi.CStr {
     if warp {
         if joy_mode == JOY_MODE_PORT2 {
-            c"u64x [WARP] [Joy: Port 2 (Arrows+Opt) | Cmd+J toggle]"
+            c"u64x [WARP] [Joy: Port 2 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
         } else if joy_mode == JOY_MODE_PORT1 {
-            c"u64x [WARP] [Joy: Port 1 (Arrows+Opt) | Cmd+J toggle]"
+            c"u64x [WARP] [Joy: Port 1 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
         } else {
-            c"u64x [WARP] [Joy: Off (Arrows=Crsr) | Cmd+J joy]"
+            c"u64x [WARP] [Joy: Off (Arrows=Crsr) | Cmd+J/F9 joy, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
         }
     } else {
         if joy_mode == JOY_MODE_PORT2 {
-            c"u64x [Joy: Port 2 (Arrows+Opt) | Cmd+J toggle]"
+            c"u64x [Joy: Port 2 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
         } else if joy_mode == JOY_MODE_PORT1 {
-            c"u64x [Joy: Port 1 (Arrows+Opt) | Cmd+J toggle]"
+            c"u64x [Joy: Port 1 (Arrows+Opt) | Cmd+J/F9 off, Cmd+Shift+J port, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
         } else {
-            c"u64x [Joy: Off (Arrows=Crsr) | Cmd+J joy]"
+            c"u64x [Joy: Off (Arrows=Crsr) | Cmd+J/F9 joy, F10 restore, F11/Cmd+R reset, F12/Cmd+T warp]"
         }
     }
 }
 
 priv fn update_window_title(joy_mode: u8, warp: bool) needs { SdlHost } {
     SdlHost.set_title(title_for(joy_mode, warp))
+}
+
+/// Compute next active joystick mode after a 1-press toggle (remembers last active port).
+priv fn toggle_joy_mode(joy_mode: u8, last_port: u8) -> u8 {
+    if joy_mode == JOY_MODE_OFF {
+        if last_port == JOY_MODE_PORT1 { JOY_MODE_PORT1 } else { JOY_MODE_PORT2 }
+    } else {
+        JOY_MODE_OFF
+    }
+}
+
+/// Swap active joystick port between Port 2 and Port 1 (enables joystick if currently Off).
+priv fn swap_joy_port(last_port: u8) -> u8 {
+    if last_port == JOY_MODE_PORT2 { JOY_MODE_PORT1 } else { JOY_MODE_PORT2 }
 }
 
 /// Run the interactive SDL2 window + real-time 44.1 kHz audio loop.
@@ -221,6 +237,7 @@ pub fn run_interactive(
     let h = u64x.vic.PAL_CROP_H.to_i32()
     let sr = m.bus.sid.sample_rate.to_i32()
     let joy_mode: u8 = initial_joy_mode % 3u8
+    let last_joy_port: u8 = if joy_mode == JOY_MODE_PORT1 { JOY_MODE_PORT1 } else { JOY_MODE_PORT2 }
     let warp = false
     let rc = SdlHost.init(title_for(joy_mode, warp), w, h, scale, sr)
     if rc != 0i32 {
@@ -230,6 +247,9 @@ pub fn run_interactive(
     let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
     let pcm = Vec.with_capacity<i16>(u64x.sid.PCM_FRAME_CAP)
     let pitch = w * 4i32
+    let has_audio = SdlHost.audio_active() != 0i32
+    // Target ~80 ms audio queue cushion (~4 PAL frames) so background jitter never starves CoreAudio
+    let target_audio_bytes: u32 = ((sr.to_u64() * 2u64 * 80u64) / 1000u64).to_u32()
 
     let running = true
     let pending_run = auto_run_after_load
@@ -248,8 +268,15 @@ pub fn run_interactive(
                 running = false
                 break
             }
-            if ev == EV_CYCLE_JOY {
-                joy_mode = (joy_mode + 1u8) % 3u8
+            if ev == EV_TOGGLE_JOY {
+                joy_mode = toggle_joy_mode(joy_mode, last_joy_port)
+                release_all_inputs(mut m)
+                update_window_title(joy_mode, warp)
+                continue
+            }
+            if ev == EV_SWAP_JOY_PORT {
+                last_joy_port = swap_joy_port(last_joy_port)
+                joy_mode = last_joy_port
                 release_all_inputs(mut m)
                 update_window_title(joy_mode, warp)
                 continue
@@ -277,7 +304,7 @@ pub fn run_interactive(
             let down = kind == 2i32
 
             if down && sc == SC_F9 {
-                joy_mode = (joy_mode + 1u8) % 3u8
+                joy_mode = toggle_joy_mode(joy_mode, last_joy_port)
                 release_all_inputs(mut m)
                 update_window_title(joy_mode, warp)
             } else if down && sc == SC_F11 {
@@ -318,17 +345,27 @@ pub fn run_interactive(
         }
 
         if !warp {
-            let now = std.perf.now_ns()
-            if now < next_frame_ns {
-                let wait_ms = (next_frame_ns - now) / 1000000u64
-                if wait_ms > 0u64 {
-                    SdlHost.delay(wait_ms.to_u32())
+            if has_audio {
+                // Audio-driven pacing: stay locked to the CoreAudio hardware clock (~80 ms cushion)
+                let spins: u32 = 0u32
+                while SdlHost.queued_audio_bytes() > target_audio_bytes && spins < 100u32 {
+                    SdlHost.delay(2u32)
+                    spins += 1u32
                 }
-            }
-            next_frame_ns += PAL_FRAME_NS
-            let after = std.perf.now_ns()
-            if after > next_frame_ns + PAL_FRAME_NS * 4u64 {
-                next_frame_ns = after + PAL_FRAME_NS
+                next_frame_ns = std.perf.now_ns() + PAL_FRAME_NS
+            } else {
+                let now = std.perf.now_ns()
+                if now < next_frame_ns {
+                    let wait_ms = (next_frame_ns - now) / 1000000u64
+                    if wait_ms > 0u64 {
+                        SdlHost.delay(wait_ms.to_u32())
+                    }
+                }
+                next_frame_ns += PAL_FRAME_NS
+                let after = std.perf.now_ns()
+                if after > next_frame_ns + PAL_FRAME_NS * 4u64 {
+                    next_frame_ns = after + PAL_FRAME_NS
+                }
             }
         }
     }
