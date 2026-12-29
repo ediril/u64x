@@ -2,14 +2,9 @@
 
 Ordered work queue and milestone roadmap. The first unchecked item is next.
 
-**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, and Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`) booting unmodified C64 ROMs to `READY.` (see `CHANGELOG.md`).
+**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`), and Milestone 3 SID audio, keyboard/joystick, PRG loader, and `u64x` CLI / macOS SDL2 frontend (see `CHANGELOG.md`).
 
 ## Active Milestones
-
-- [ ] **Milestone 3 — SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS frontend**
-  - Port SID audio (`sid.rs` / evaluate reSID integration), keyboard matrix, joystick ports, and PRG loading.
-  - Add the `u64x` CLI (headless runner/debugger) and interactive macOS window + real-time audio output.
-  - **Checks:** Playable C64 PRG games/demos interactively and deterministic headless execution/capture tests.
 
 - [ ] **Milestone 4 — C64 Ultimate hardware extensions**
   - Port the Ultimate hardware extensions used by C64 Ultimate software (matching `TRX64` and Ultimate documentation):

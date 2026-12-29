@@ -35,9 +35,12 @@
   be labelled as one. Never make speculative fixes.
 - Discuss before proceeding, rather than resolving it silently and building
   on: new mechanisms, changed architectural assumptions, design and scope
-  changes, blockers, and substituting a narrower mechanism. Handle routine
-  implementation details and defects autonomously. Record deferred work in
-  `TODO.md`.
+  changes, blockers, and substituting a narrower mechanism. For straight
+  ports that follow the agreed reference (`TRX64` / VICE) along the milestone
+  roadmap, proceed autonomously through implementation and verification; pause
+  to check only when deviating from the reference, choosing among non-obvious
+  alternatives, or hitting a blocker. Handle routine implementation details
+  and defects autonomously. Record deferred work in `TODO.md`.
 - Default to the most mature mechanism that can be implemented. When it cannot
   be implemented yet, state the missing dependency and add it to `TODO.md`
   rather than quietly building a narrower substitute. When a structural

@@ -2,7 +2,7 @@ namespace u64x.cia
 
 priv fn new_test_cia(model: u32) -> CiaCore {
     let c = CiaCore.new(model, 985248u32, 50u32)
-    let p = Cia1Ports {}
+    let p = Cia1Ports.idle()
     reset(mut c, mut p)
     c.irq_events.clear()
     c
@@ -19,7 +19,7 @@ priv fn step_cia(mut c: CiaCore, mut p: Cia1Ports, cycles: u64) {
 
 test "cia timer A continuous force-load underflow raises and clears IRQ" {
     let c = new_test_cia(CIA_MODEL_6526)
-    let p = Cia1Ports {}
+    let p = Cia1Ports.idle()
 
     // Enable Timer A interrupt ($81)
     store(mut c, mut p, CIA_ICR.to_u16(), 0x81u8)
@@ -63,7 +63,7 @@ test "cia timer A continuous force-load underflow raises and clears IRQ" {
 
 test "cia timer A one-shot stops after single underflow" {
     let c = new_test_cia(CIA_MODEL_6526)
-    let p = Cia1Ports {}
+    let p = Cia1Ports.idle()
 
     store(mut c, mut p, CIA_ICR.to_u16(), 0x81u8)
     store(mut c, mut p, CIA_TAL.to_u16(), 0x05u8)
@@ -80,7 +80,7 @@ test "cia timer A one-shot stops after single underflow" {
 
 test "cia timer B counts timer A underflows" {
     let c = new_test_cia(CIA_MODEL_6526)
-    let p = Cia1Ports {}
+    let p = Cia1Ports.idle()
 
     // Enable Timer B interrupt only ($82)
     store(mut c, mut p, CIA_ICR.to_u16(), 0x82u8)
@@ -108,7 +108,7 @@ test "cia timer B counts timer A underflows" {
 test "cia 6526 vs 6526A IRQ assertion latency differs by 1 cycle" {
     let old_cia = new_test_cia(CIA_MODEL_6526)
     let new_cia = new_test_cia(CIA_MODEL_6526A)
-    let p = Cia1Ports {}
+    let p = Cia1Ports.idle()
 
     store(mut old_cia, mut p, CIA_ICR.to_u16(), 0x81u8)
     store(mut old_cia, mut p, CIA_TAL.to_u16(), 0x05u8)
@@ -132,7 +132,7 @@ test "cia 6526 vs 6526A IRQ assertion latency differs by 1 cycle" {
 
 test "cia BCD TOD ticks, latches on hour read, and triggers alarm IRQ" {
     let c = new_test_cia(CIA_MODEL_6526)
-    let p = Cia1Ports {}
+    let p = Cia1Ports.idle()
 
     // 50 Hz PAL TOD mode (CRA bit 7 = 1)
     store(mut c, mut p, CIA_CRA.to_u16(), CIA_CRA_TODIN_50HZ)

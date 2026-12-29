@@ -1,4 +1,14 @@
 Package {
     name: "u64x"
     version: "0.1.0"
+    entry: "u64x.main"
+    ffi: Ffi {
+        symbols: ["u64x_sdl_*"]
+        macos: Link {
+            c_sources: ["c/sdl_host.c"]
+            c_flags: ["-I/opt/homebrew/include"]
+            libs: ["SDL2"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    }
 }

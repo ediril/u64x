@@ -1,0 +1,82 @@
+namespace u64x.input
+
+test "keyboard matrix scans forward (PA->PB), backward (PB->PA), and models VICE ghosting" {
+    let kb = KeyboardMatrix.new()
+    kb.key_down("SPACE") // col 7 (PA7), row 4 (PB4)
+    let mx = kb.snapshot_at(0u64)
+    let idle = 0xFFu8
+
+    // Forward KERNAL scan: DDRA=$FF drives PA7 low ($7F), DDRB=$00 reads PB -> PB4 low ($EF)
+    assert cia1_read_pb(0x7Fu8, 0xFFu8, 0xFFu8, 0x00u8, 0x7Fu8, 0xFFu8, mx, idle, idle) == 0xEFu8
+    // Driving another column ($BF = PA6 low) reads idle ($FF)
+    assert cia1_read_pb(0xBFu8, 0xFFu8, 0xFFu8, 0x00u8, 0xBFu8, 0xFFu8, mx, idle, idle) == 0xFFu8
+
+    // Backward game scan: DDRB=$FF drives PB4 low ($EF), DDRA=$00 reads PA -> PA7 low ($7F)
+    assert cia1_read_pa(0xFFu8, 0x00u8, 0xEFu8, 0xFFu8, 0xFFu8, 0xEFu8, mx, idle, idle) == 0x7Fu8
+
+    // VICE 3-key ghosting: SPACE (PA7/PB4), Z (PA1/PB4), A (PA1/PB2) connect PA7->PB2 too ($EB)
+    kb.key_down("Z")
+    kb.key_down("A")
+    let mx_ghost = kb.snapshot_at(0u64)
+    assert cia1_read_pb(0x7Fu8, 0xFFu8, 0xFFu8, 0x00u8, 0x7Fu8, 0xFFu8, mx_ghost, idle, idle) == 0xEBu8
+}
+
+test "type_text schedules shifted and unshifted matrix windows accurately" {
+    let kb = KeyboardMatrix.new()
+    kb.type_text(100u64, "A\"", 50u64, 25u64)
+
+    // At cycle 110: 'A' (col 1, row 2) is active without L_SHIFT
+    let mx1 = kb.snapshot_at(110u64)
+    assert (mx1.keyarr[1u64] & (1u8 << 2u8)) != 0u8
+    assert (mx1.keyarr[1u64] & (1u8 << 7u8)) == 0u8
+
+    // Gap at cycle 160: no keys active
+    let mx_gap = kb.snapshot_at(160u64)
+    assert mx_gap.keyarr[1u64] == 0u8 && mx_gap.keyarr[7u64] == 0u8
+
+    // At cycle 180: '"' = base '2' (col 7, row 3) + L_SHIFT (col 1, row 7)
+    let mx2 = kb.snapshot_at(180u64)
+    assert (mx2.keyarr[7u64] & (1u8 << 3u8)) != 0u8
+    assert (mx2.keyarr[1u64] & (1u8 << 7u8)) != 0u8
+}
+
+test "joysticks pull CIA1 PA/PB active-low and RESTORE triggers 6510 NMI once per press" {
+    let m = u64x.C64Machine.new()
+
+    // Port 2 UP+FIRE pulls CIA1 $DC00 bits 0 and 4 low ($EE)
+    m.bus.joy2 = JoystickState { up: true, down: false, left: false, right: false, fire: true }
+    assert m.bus.read(0xDC00u16) == 0xEEu8
+    // Port 1 LEFT+RIGHT pulls CIA1 $DC01 bits 2 and 3 low ($F3)
+    m.bus.joy1 = JoystickState { up: false, down: false, left: true, right: true, fire: false }
+    assert m.bus.read(0xDC01u16) == 0xF3u8
+
+    // Minimal KERNAL stub with NMI handler at $F100 that increments $04 and RTIs
+    let kernal = Vec.filled<u8>(u64x.bus.KERNAL_ROM_SIZE, 0xEAu8)
+    kernal[0x1FFAu64] = 0x00u8 // NMI -> $F100
+    kernal[0x1FFBu64] = 0xF1u8
+    kernal[0x1FFCu64] = 0x00u8 // RESET -> $F000
+    kernal[0x1FFDu64] = 0xF0u8
+    // $F000: JMP $F000
+    kernal[0x1000u64] = 0x4Cu8
+    kernal[0x1001u64] = 0x00u8
+    kernal[0x1002u64] = 0xF0u8
+    // $F100: INC $04 ; RTI
+    kernal[0x1100u64] = 0xE6u8
+    kernal[0x1101u64] = 0x04u8
+    kernal[0x1102u64] = 0x40u8
+
+    m.bus.load_kernal_rom(kernal)?
+    m.cold_reset()
+
+    // Holding RESTORE fires NMI exactly once (edge-triggered, not level-repeated)
+    m.bus.keyboard.set_restore(true)
+    assert m.run_cycles(200u64) == .Ok
+    assert m.bus.ram[0x0004u64] == 1u8
+
+    // Release and press again -> second NMI
+    m.bus.keyboard.set_restore(false)
+    assert m.run_cycles(50u64) == .Ok
+    m.bus.keyboard.set_restore(true)
+    assert m.run_cycles(200u64) == .Ok
+    assert m.bus.ram[0x0004u64] == 2u8
+}

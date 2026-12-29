@@ -1,0 +1,107 @@
+namespace u64x.sid
+
+@budget(max_heap_allocs: 0)
+priv fn sid_tick_zero_alloc(mut s: Sid6581, cycles: u64) {
+    s.tick(cycles)
+    s.clear_pcm()
+}
+
+test "sid voice 3 OSC3 readback produces sawtooth, triangle, pulse, noise, and respects test bit" {
+    let s = Sid6581.new()
+    s.pcm_enabled = false
+
+    // Set Voice 3 freq = $1000 (4096 per cycle -> 1 wrap per 4096 cycles)
+    s.write(0x0Eu64, 0x00u8, 0u64)
+    s.write(0x0Fu64, 0x10u8, 0u64)
+    // Sawtooth waveform ($20)
+    s.write(0x12u64, 0x20u8, 0u64)
+
+    // After 1024 cycles: f = 1024 * 4096 = 0x400000 -> sawtooth MSB = 0x40
+    let saw1 = s.read(SR_OSC3, 1024u64)
+    assert saw1 == 0x40u8
+
+    // Switch to Triangle ($10) at same phase (0x400000): tri MSB = 0x80
+    s.write(0x12u64, 0x10u8, 1024u64)
+    let tri1 = s.read(SR_OSC3, 1024u64)
+    assert tri1 == 0x80u8
+
+    // Switch to Pulse ($40) with PW = $0800 (threshold 0x800000): f=0x400000 < threshold -> 0x00
+    s.write(0x10u64, 0x00u8, 1024u64)
+    s.write(0x11u64, 0x08u8, 1024u64)
+    s.write(0x12u64, 0x40u8, 1024u64)
+    assert s.read(SR_OSC3, 1024u64) == 0x00u8
+    // Advance 1024 more cycles -> f = 0x800000 >= threshold -> 0xFF
+    assert s.read(SR_OSC3, 2048u64) == 0xFFu8
+
+    // Noise ($80) advances LFSR on 24-bit phase wraps
+    s.write(0x12u64, 0x80u8, 2048u64)
+    let n1 = s.read(SR_OSC3, 2048u64)
+    let n2 = s.read(SR_OSC3, 2048u64 + 8192u64)
+    assert n1 != n2
+
+    // TEST bit ($08) resets phase to 0 and holds it there
+    s.write(0x12u64, 0x28u8, 2048u64 + 8192u64)
+    assert s.read(SR_OSC3, 2048u64 + 12000u64) == 0x00u8
+}
+
+test "sid voice 3 ENV3 walks attack, decay, sustain, and release" {
+    let s = Sid6581.new()
+    s.pcm_enabled = false
+
+    // Attack=0 (9 cyc/step -> 255*9 = 2295 cyc), Decay=0 (27 cyc/step), Sustain=8 (136), Release=0
+    s.write(0x13u64, 0x00u8, 0u64)
+    s.write(0x14u64, 0x80u8, 0u64)
+    // Gate ON ($11)
+    s.write(0x12u64, 0x11u8, 0u64)
+
+    // Mid-attack (~1000 cycles -> ~111)
+    let mid_atk = s.read(SR_ENV3, 1000u64)
+    assert mid_atk > 50u8 && mid_atk < 200u8
+
+    // Peak + settled in sustain after 10,000 cycles -> 8 * 17 = 136
+    let sus = s.read(SR_ENV3, 10000u64)
+    assert sus == 136u8
+
+    // Gate OFF ($10) -> releases back to 0 within 10,000 cycles
+    s.write(0x12u64, 0x10u8, 10000u64)
+    let rel_end = s.read(SR_ENV3, 20000u64)
+    assert rel_end == 0u8
+}
+
+test "sid generates deterministic 44.1kHz PCM, applies filter, and exports valid WAV" {
+    let s = Sid6581.new()
+
+    // Voice 1: ~440 Hz sawtooth (freq = 440 * 16777216 / 985248 ≈ 7493 = $1D45), max sustain, vol=15
+    s.write(0x00u64, 0x45u8, 0u64)
+    s.write(0x01u64, 0x1Du8, 0u64)
+    s.write(0x05u64, 0x00u8, 0u64) // fast attack
+    s.write(0x06u64, 0xF0u8, 0u64) // sustain = 15
+    s.write(0x18u64, 0x0Fu8, 0u64) // master volume = 15
+    s.write(0x04u64, 0x21u8, 0u64) // sawtooth + gate
+
+    // One PAL frame = 19,656 cycles -> ~880 samples at 44,100 Hz
+    s.catch_up(19656u64)
+    let samples = Vec.new<i16>()
+    let count = s.drain_pcm(mut samples)
+    assert count >= 878u64 && count <= 882u64
+
+    // Waveform must have real alternating positive and negative energy
+    let max_pos: i32 = 0i32
+    let min_neg: i32 = 0i32
+    for i in 0..count {
+        let v = samples[i].to_i32()
+        if v > max_pos { max_pos = v }
+        if v < min_neg { min_neg = v }
+    }
+    assert max_pos > 1000i32
+    assert min_neg < -1000i32
+
+    // WAV export header validation (44 bytes + count * 2 bytes mono s16le)
+    let wav = build_wav(samples, DEFAULT_SAMPLE_RATE, 1u16)
+    assert wav.len() == 44u64 + count * 2u64
+    assert wav[0u64] == 0x52u8 && wav[1u64] == 0x49u8 && wav[2u64] == 0x46u8 && wav[3u64] == 0x46u8 // RIFF
+    assert wav[8u64] == 0x57u8 && wav[9u64] == 0x41u8 && wav[10u64] == 0x56u8 && wav[11u64] == 0x45u8 // WAVE
+
+    // Zero heap allocations on a full-frame hot tick
+    sid_tick_zero_alloc(mut s, 19656u64)
+}

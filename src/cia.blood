@@ -494,16 +494,52 @@ impl CiaBackend for NoPorts {
     fn do_reset(mut _b: Self) -> () {}
 }
 
-/// C64 CIA 1 board adapter (Milestone 2: idle keyboard & joysticks = $FF;
-/// Milestone 3 plugs keyboard matrix + joystick state here).
+/// C64 CIA 1 board adapter (VICE c64cia1.c): 8x8 bidirectional keyboard matrix
+/// and active-low Joystick Ports 1 (PB) and 2 (PA).
 @derive(Copy)
-pub struct Cia1Ports {}
+pub struct Cia1Ports {
+    pub mx: u64x.input.KeyMatrixSnapshot,
+    pub joy1_mask: u8,
+    pub joy2_mask: u8,
+}
+
+pub fn Cia1Ports.idle() -> Cia1Ports {
+    Cia1Ports {
+        mx: u64x.input.KeyMatrixSnapshot { keyarr: [0u8; 8], rev_keyarr: [0u8; 8] },
+        joy1_mask: 0xFFu8,
+        joy2_mask: 0xFFu8,
+    }
+}
 
 impl CiaBackend for Cia1Ports {
     fn store_pa(mut _b: Self, _clk: u64, _byte: u8, _pins: CiaPins) -> () {}
     fn store_pb(mut _b: Self, _clk: u64, _byte: u8, _pins: CiaPins) -> () {}
-    fn read_pa(mut _b: Self, p: CiaPins) -> u8 { p.c_cia[CIA_PRA] | ~p.c_cia[CIA_DDRA] }
-    fn read_pb(mut _b: Self, p: CiaPins) -> u8 { p.c_cia[CIA_PRB] | ~p.c_cia[CIA_DDRB] }
+    fn read_pa(mut b: Self, p: CiaPins) -> u8 {
+        u64x.input.cia1_read_pa(
+            p.c_cia[CIA_PRA],
+            p.c_cia[CIA_DDRA],
+            p.c_cia[CIA_PRB],
+            p.c_cia[CIA_DDRB],
+            p.old_pa,
+            p.old_pb,
+            b.mx,
+            b.joy1_mask,
+            b.joy2_mask,
+        )
+    }
+    fn read_pb(mut b: Self, p: CiaPins) -> u8 {
+        u64x.input.cia1_read_pb(
+            p.c_cia[CIA_PRA],
+            p.c_cia[CIA_DDRA],
+            p.c_cia[CIA_PRB],
+            p.c_cia[CIA_DDRB],
+            p.old_pa,
+            p.old_pb,
+            b.mx,
+            b.joy1_mask,
+            b.joy2_mask,
+        )
+    }
     fn pulse_pc(mut _b: Self, _rclk: u64, _pins: CiaPins) -> () {}
     fn read_icr(mut _b: Self) -> () {}
     fn read_sdr(mut _b: Self, sdr: u8) -> u8 { sdr }

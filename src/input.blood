@@ -1,0 +1,506 @@
+// Commodore 64 8x8 keyboard matrix, RESTORE (/NMI) key, dual joysticks, and
+// VICE c64cia1.c bidirectional matrix solver (PA<->PB with ghosting).
+//
+// Ported from TRX64 crates/trx64-core/src/keyboard.rs and c64cia.rs
+// (GPL-3.0-or-later), matching VICE c64/c64cia1.c (GPL-2.0-or-later).
+
+namespace u64x.input
+
+// Joystick active-low bit positions (CIA1 PA bits 0-4 = Port 2, PB bits 0-4 = Port 1)
+pub const JOY_BIT_UP: u8 = 0x01u8
+pub const JOY_BIT_DOWN: u8 = 0x02u8
+pub const JOY_BIT_LEFT: u8 = 0x04u8
+pub const JOY_BIT_RIGHT: u8 = 0x08u8
+pub const JOY_BIT_FIRE: u8 = 0x10u8
+
+// Default hold/gap durations for deterministic headless typing (~3 PAL frames hold, ~2 gap)
+pub const DEFAULT_TYPE_HOLD_CYCLES: u64 = 55000u64
+pub const DEFAULT_TYPE_GAP_CYCLES: u64 = 40000u64
+
+/// Matrix coordinate `(col, row)` in the 8x8 C64 keyboard switch grid.
+/// PA drives columns (0..7, active-low); PB reads rows (0..7, active-low).
+@derive(Copy, Eq, Show)
+pub struct KeyPos {
+    pub col: u8,
+    pub row: u8,
+}
+
+/// Digital Atari/C64 5-switch joystick state.
+@derive(Copy, Eq, Show)
+pub struct JoystickState {
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+    pub fire: bool,
+}
+
+pub fn JoystickState.idle() -> JoystickState {
+    JoystickState { up: false, down: false, left: false, right: false, fire: false }
+}
+
+/// Active-low CIA port pull-down mask (`0xFF` when idle; bit cleared when pressed).
+@inline
+pub fn JoystickState.active_low_mask(j: JoystickState) -> u8 {
+    let m: u8 = 0xFFu8
+    if j.up { m &= ~JOY_BIT_UP }
+    if j.down { m &= ~JOY_BIT_DOWN }
+    if j.left { m &= ~JOY_BIT_LEFT }
+    if j.right { m &= ~JOY_BIT_RIGHT }
+    if j.fire { m &= ~JOY_BIT_FIRE }
+    m
+}
+
+/// Look up a canonical C64 key name in the 8x8 matrix (`None` for RESTORE or unknown).
+pub fn key_matrix(name: str) -> Option<KeyPos> {
+    match name {
+        // Col 7
+        "RUN_STOP" => .Some(KeyPos { col: 7u8, row: 7u8 })
+        "Q" => .Some(KeyPos { col: 7u8, row: 6u8 })
+        "C_EQ" => .Some(KeyPos { col: 7u8, row: 5u8 })
+        "SPACE" => .Some(KeyPos { col: 7u8, row: 4u8 })
+        "2" => .Some(KeyPos { col: 7u8, row: 3u8 })
+        "CTRL" => .Some(KeyPos { col: 7u8, row: 2u8 })
+        "LARROW" => .Some(KeyPos { col: 7u8, row: 1u8 })
+        "1" => .Some(KeyPos { col: 7u8, row: 0u8 })
+        // Col 6
+        "/" => .Some(KeyPos { col: 6u8, row: 7u8 })
+        "UP_ARROW" => .Some(KeyPos { col: 6u8, row: 6u8 })
+        "=" => .Some(KeyPos { col: 6u8, row: 5u8 })
+        "R_SHIFT" => .Some(KeyPos { col: 6u8, row: 4u8 })
+        "HOME" => .Some(KeyPos { col: 6u8, row: 3u8 })
+        ";" => .Some(KeyPos { col: 6u8, row: 2u8 })
+        "*" => .Some(KeyPos { col: 6u8, row: 1u8 })
+        "POUND" => .Some(KeyPos { col: 6u8, row: 0u8 })
+        // Col 5
+        "," => .Some(KeyPos { col: 5u8, row: 7u8 })
+        "@" => .Some(KeyPos { col: 5u8, row: 6u8 })
+        ":" => .Some(KeyPos { col: 5u8, row: 5u8 })
+        "." => .Some(KeyPos { col: 5u8, row: 4u8 })
+        "-" => .Some(KeyPos { col: 5u8, row: 3u8 })
+        "L" => .Some(KeyPos { col: 5u8, row: 2u8 })
+        "P" => .Some(KeyPos { col: 5u8, row: 1u8 })
+        "+" => .Some(KeyPos { col: 5u8, row: 0u8 })
+        // Col 4
+        "N" => .Some(KeyPos { col: 4u8, row: 7u8 })
+        "O" => .Some(KeyPos { col: 4u8, row: 6u8 })
+        "K" => .Some(KeyPos { col: 4u8, row: 5u8 })
+        "M" => .Some(KeyPos { col: 4u8, row: 4u8 })
+        "0" => .Some(KeyPos { col: 4u8, row: 3u8 })
+        "J" => .Some(KeyPos { col: 4u8, row: 2u8 })
+        "I" => .Some(KeyPos { col: 4u8, row: 1u8 })
+        "9" => .Some(KeyPos { col: 4u8, row: 0u8 })
+        // Col 3
+        "V" => .Some(KeyPos { col: 3u8, row: 7u8 })
+        "U" => .Some(KeyPos { col: 3u8, row: 6u8 })
+        "H" => .Some(KeyPos { col: 3u8, row: 5u8 })
+        "B" => .Some(KeyPos { col: 3u8, row: 4u8 })
+        "8" => .Some(KeyPos { col: 3u8, row: 3u8 })
+        "G" => .Some(KeyPos { col: 3u8, row: 2u8 })
+        "Y" => .Some(KeyPos { col: 3u8, row: 1u8 })
+        "7" => .Some(KeyPos { col: 3u8, row: 0u8 })
+        // Col 2
+        "X" => .Some(KeyPos { col: 2u8, row: 7u8 })
+        "T" => .Some(KeyPos { col: 2u8, row: 6u8 })
+        "F" => .Some(KeyPos { col: 2u8, row: 5u8 })
+        "C" => .Some(KeyPos { col: 2u8, row: 4u8 })
+        "6" => .Some(KeyPos { col: 2u8, row: 3u8 })
+        "D" => .Some(KeyPos { col: 2u8, row: 2u8 })
+        "R" => .Some(KeyPos { col: 2u8, row: 1u8 })
+        "5" => .Some(KeyPos { col: 2u8, row: 0u8 })
+        // Col 1
+        "L_SHIFT" => .Some(KeyPos { col: 1u8, row: 7u8 })
+        "E" => .Some(KeyPos { col: 1u8, row: 6u8 })
+        "S" => .Some(KeyPos { col: 1u8, row: 5u8 })
+        "Z" => .Some(KeyPos { col: 1u8, row: 4u8 })
+        "4" => .Some(KeyPos { col: 1u8, row: 3u8 })
+        "A" => .Some(KeyPos { col: 1u8, row: 2u8 })
+        "W" => .Some(KeyPos { col: 1u8, row: 1u8 })
+        "3" => .Some(KeyPos { col: 1u8, row: 0u8 })
+        // Col 0
+        "CRSR_DN" => .Some(KeyPos { col: 0u8, row: 7u8 })
+        "F5" => .Some(KeyPos { col: 0u8, row: 6u8 })
+        "F3" => .Some(KeyPos { col: 0u8, row: 5u8 })
+        "F1" => .Some(KeyPos { col: 0u8, row: 4u8 })
+        "F7" => .Some(KeyPos { col: 0u8, row: 3u8 })
+        "CRSR_RT" => .Some(KeyPos { col: 0u8, row: 2u8 })
+        "RETURN" => .Some(KeyPos { col: 0u8, row: 1u8 })
+        "DEL" => .Some(KeyPos { col: 0u8, row: 0u8 })
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct CharKeyMapping {
+    pos: KeyPos,
+    shifted: bool,
+}
+
+priv fn lookup_ascii_byte(b_in: u8) -> Option<CharKeyMapping> {
+    // Uppercase ASCII letters a-z -> A-Z
+    let b = if b_in >= 97u8 && b_in <= 122u8 { b_in - 32u8 } else { b_in }
+    match b {
+        10u8 | 13u8 => .Some(CharKeyMapping { pos: KeyPos { col: 0u8, row: 1u8 }, shifted: false }) // RETURN
+        32u8 => .Some(CharKeyMapping { pos: KeyPos { col: 7u8, row: 4u8 }, shifted: false }) // SPACE
+        // Unshifted digits & punctuation
+        48u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 3u8 }, shifted: false }) // 0
+        49u8 => .Some(CharKeyMapping { pos: KeyPos { col: 7u8, row: 0u8 }, shifted: false }) // 1
+        50u8 => .Some(CharKeyMapping { pos: KeyPos { col: 7u8, row: 3u8 }, shifted: false }) // 2
+        51u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 0u8 }, shifted: false }) // 3
+        52u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 3u8 }, shifted: false }) // 4
+        53u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 0u8 }, shifted: false }) // 5
+        54u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 3u8 }, shifted: false }) // 6
+        55u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 0u8 }, shifted: false }) // 7
+        56u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 3u8 }, shifted: false }) // 8
+        57u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 0u8 }, shifted: false }) // 9
+        42u8 => .Some(CharKeyMapping { pos: KeyPos { col: 6u8, row: 1u8 }, shifted: false }) // *
+        43u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 0u8 }, shifted: false }) // +
+        44u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 7u8 }, shifted: false }) // ,
+        45u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 3u8 }, shifted: false }) // -
+        46u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 4u8 }, shifted: false }) // .
+        47u8 => .Some(CharKeyMapping { pos: KeyPos { col: 6u8, row: 7u8 }, shifted: false }) // /
+        58u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 5u8 }, shifted: false }) // :
+        59u8 => .Some(CharKeyMapping { pos: KeyPos { col: 6u8, row: 2u8 }, shifted: false }) // ;
+        61u8 => .Some(CharKeyMapping { pos: KeyPos { col: 6u8, row: 5u8 }, shifted: false }) // =
+        64u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 6u8 }, shifted: false }) // @
+        94u8 => .Some(CharKeyMapping { pos: KeyPos { col: 6u8, row: 6u8 }, shifted: false }) // ^ (UP_ARROW)
+        // Letters A-Z
+        65u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 2u8 }, shifted: false })
+        66u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 4u8 }, shifted: false })
+        67u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 4u8 }, shifted: false })
+        68u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 2u8 }, shifted: false })
+        69u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 6u8 }, shifted: false })
+        70u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 5u8 }, shifted: false })
+        71u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 2u8 }, shifted: false })
+        72u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 5u8 }, shifted: false })
+        73u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 1u8 }, shifted: false })
+        74u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 2u8 }, shifted: false })
+        75u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 5u8 }, shifted: false })
+        76u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 2u8 }, shifted: false })
+        77u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 4u8 }, shifted: false })
+        78u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 7u8 }, shifted: false })
+        79u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 6u8 }, shifted: false })
+        80u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 1u8 }, shifted: false })
+        81u8 => .Some(CharKeyMapping { pos: KeyPos { col: 7u8, row: 6u8 }, shifted: false })
+        82u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 1u8 }, shifted: false })
+        83u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 5u8 }, shifted: false })
+        84u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 6u8 }, shifted: false })
+        85u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 6u8 }, shifted: false })
+        86u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 7u8 }, shifted: false })
+        87u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 1u8 }, shifted: false })
+        88u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 7u8 }, shifted: false })
+        89u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 1u8 }, shifted: false })
+        90u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 4u8 }, shifted: false })
+        // Shifted symbols (pressed with L_SHIFT at col 1, row 7)
+        33u8 => .Some(CharKeyMapping { pos: KeyPos { col: 7u8, row: 0u8 }, shifted: true }) // !
+        34u8 => .Some(CharKeyMapping { pos: KeyPos { col: 7u8, row: 3u8 }, shifted: true }) // "
+        35u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 0u8 }, shifted: true }) // #
+        36u8 => .Some(CharKeyMapping { pos: KeyPos { col: 1u8, row: 3u8 }, shifted: true }) // $
+        37u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 0u8 }, shifted: true }) // %
+        38u8 => .Some(CharKeyMapping { pos: KeyPos { col: 2u8, row: 3u8 }, shifted: true }) // &
+        39u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 0u8 }, shifted: true }) // '
+        40u8 => .Some(CharKeyMapping { pos: KeyPos { col: 3u8, row: 3u8 }, shifted: true }) // (
+        41u8 => .Some(CharKeyMapping { pos: KeyPos { col: 4u8, row: 0u8 }, shifted: true }) // )
+        60u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 7u8 }, shifted: true }) // <
+        62u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 4u8 }, shifted: true }) // >
+        63u8 => .Some(CharKeyMapping { pos: KeyPos { col: 6u8, row: 7u8 }, shifted: true }) // ?
+        91u8 => .Some(CharKeyMapping { pos: KeyPos { col: 5u8, row: 5u8 }, shifted: true }) // [
+        93u8 => .Some(CharKeyMapping { pos: KeyPos { col: 6u8, row: 2u8 }, shifted: true }) // ]
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct TimedKeyEvent {
+    col: u8,
+    row: u8,
+    start_cycle: u64,
+    end_cycle: u64,
+}
+
+/// Snapshot of the 8x8 key matrix (`keyarr[col]` has row bits; `rev_keyarr[row]` has col bits).
+@derive(Copy)
+pub struct KeyMatrixSnapshot {
+    pub keyarr: [u8; 8],
+    pub rev_keyarr: [u8; 8],
+}
+
+/// Live C64 keyboard matrix + timed text-injection queue + RESTORE NMI state.
+pub struct KeyboardMatrix {
+    pub live_cols: [u8; 8], // live_cols[col] bit `row` set when held
+    events: Vec<TimedKeyEvent>,
+    pub restore_down: bool,
+    pub restore_seen: bool,
+}
+
+pub fn KeyboardMatrix.new() -> KeyboardMatrix {
+    KeyboardMatrix {
+        live_cols: [0u8; 8],
+        events: Vec.new<TimedKeyEvent>(),
+        restore_down: false,
+        restore_seen: false,
+    }
+}
+
+pub fn KeyboardMatrix.clear(mut kb: KeyboardMatrix) {
+    for i in 0..8u64 {
+        kb.live_cols[i] = 0u8
+    }
+    kb.events.clear()
+    kb.restore_down = false
+    kb.restore_seen = false
+}
+
+pub fn KeyboardMatrix.release_keys(mut kb: KeyboardMatrix) {
+    for i in 0..8u64 {
+        kb.live_cols[i] = 0u8
+    }
+    kb.restore_down = false
+}
+
+pub fn KeyboardMatrix.key_down_pos(mut kb: KeyboardMatrix, col: u8, row: u8) {
+    if col < 8u8 && row < 8u8 {
+        kb.live_cols[col.to_u64()] |= 1u8 << row
+    }
+}
+
+pub fn KeyboardMatrix.key_up_pos(mut kb: KeyboardMatrix, col: u8, row: u8) {
+    if col < 8u8 && row < 8u8 {
+        kb.live_cols[col.to_u64()] &= ~(1u8 << row)
+    }
+}
+
+pub fn KeyboardMatrix.key_down(mut kb: KeyboardMatrix, name: str) {
+    if name == "RESTORE" {
+        kb.restore_down = true
+        return
+    }
+    match key_matrix(name) {
+        .Some(pos) => kb.key_down_pos(pos.col, pos.row)
+        .None => {}
+    }
+}
+
+pub fn KeyboardMatrix.key_up(mut kb: KeyboardMatrix, name: str) {
+    if name == "RESTORE" {
+        kb.restore_down = false
+        return
+    }
+    match key_matrix(name) {
+        .Some(pos) => kb.key_up_pos(pos.col, pos.row)
+        .None => {}
+    }
+}
+
+pub fn KeyboardMatrix.set_restore(mut kb: KeyboardMatrix, down: bool) {
+    kb.restore_down = down
+}
+
+/// True exactly once on a RESTORE up->down transition (VICE c64keyboard_restore_key).
+@inline
+pub fn KeyboardMatrix.poll_restore_press_edge(mut kb: KeyboardMatrix) -> bool {
+    let down = kb.restore_down
+    let edge = down && !kb.restore_seen
+    kb.restore_seen = down
+    edge
+}
+
+/// Queue ASCII text as timed matrix key presses starting at `now_cycle`.
+pub fn KeyboardMatrix.type_text(mut kb: KeyboardMatrix, now_cycle: u64, text: str, hold_cycles: u64, gap_cycles: u64) {
+    let off: u64 = 0u64
+    let n = text.len()
+    for i in 0..n {
+        let ch = text.byte(i)
+        match lookup_ascii_byte(ch) {
+            .Some(m) => {
+                let start = now_cycle + off
+                let end = start + hold_cycles
+                kb.events.push(TimedKeyEvent { col: m.pos.col, row: m.pos.row, start_cycle: start, end_cycle: end })
+                if m.shifted {
+                    // L_SHIFT = col 1, row 7
+                    kb.events.push(TimedKeyEvent { col: 1u8, row: 7u8, start_cycle: start, end_cycle: end })
+                }
+                off += hold_cycles + gap_cycles
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Build VICE `keyarr`/`rev_keyarr` snapshot at master cycle `now` (zero heap allocation).
+@inline
+pub fn KeyboardMatrix.snapshot_at(kb: KeyboardMatrix, now: u64) -> KeyMatrixSnapshot {
+    let keyarr: [u8; 8] = [0u8; 8]
+    let rev_keyarr: [u8; 8] = [0u8; 8]
+
+    for col in 0..8u64 {
+        let bits = kb.live_cols[col]
+        if bits != 0u8 {
+            keyarr[col] |= bits
+            let col_bit = 1u8 << col.to_u8()
+            for row in 0..8u64 {
+                if (bits & (1u8 << row.to_u8())) != 0u8 {
+                    rev_keyarr[row] |= col_bit
+                }
+            }
+        }
+    }
+
+    let n = kb.events.len()
+    for i in 0..n {
+        let ev = kb.events[i]
+        if now >= ev.start_cycle && now < ev.end_cycle {
+            keyarr[ev.col.to_u64()] |= 1u8 << ev.row
+            rev_keyarr[ev.row.to_u64()] |= 1u8 << ev.col
+        }
+    }
+
+    KeyMatrixSnapshot { keyarr, rev_keyarr }
+}
+
+// =============================================================================
+// VICE c64cia1.c bidirectional matrix solver (lines 166-428)
+// =============================================================================
+
+priv fn activate_row(mx: KeyMatrixSnapshot, row: u64, mut rows: u8, mut cols: u8) {
+    let rbit = 1u8 << row.to_u8()
+    if (rbit & ~rows) != 0u8 {
+        rows |= rbit
+        let msk = mx.keyarr[row]
+        for i in 0..8u64 {
+            let cbit = 1u8 << i.to_u8()
+            if ((msk & cbit) & ~cols) != 0u8 {
+                activate_column(mx, i, mut rows, mut cols)
+            }
+        }
+    }
+}
+
+priv fn activate_column(mx: KeyMatrixSnapshot, column: u64, mut rows: u8, mut cols: u8) {
+    let cbit = 1u8 << column.to_u8()
+    if (cbit & ~cols) != 0u8 {
+        cols |= cbit
+        let msk = mx.rev_keyarr[column]
+        for i in 0..8u64 {
+            let rbit = 1u8 << i.to_u8()
+            if ((msk & rbit) & ~rows) != 0u8 {
+                activate_row(mx, i, mut rows, mut cols)
+            }
+        }
+    }
+}
+
+priv fn active_rows_by_column(mx: KeyMatrixSnapshot, column: u64) -> u8 {
+    let r: u8 = 0u8
+    let c: u8 = 0u8
+    activate_column(mx, column, mut r, mut c)
+    r
+}
+
+priv fn active_rows_by_row(mx: KeyMatrixSnapshot, row: u64) -> u8 {
+    let r: u8 = 0u8
+    let c: u8 = 0u8
+    activate_row(mx, row, mut r, mut c)
+    r
+}
+
+priv fn active_columns_by_column(mx: KeyMatrixSnapshot, column: u64) -> u8 {
+    let r: u8 = 0u8
+    let c: u8 = 0u8
+    activate_column(mx, column, mut r, mut c)
+    c
+}
+
+priv fn active_columns_by_row(mx: KeyMatrixSnapshot, row: u64) -> u8 {
+    let r: u8 = 0u8
+    let c: u8 = 0u8
+    activate_row(mx, row, mut r, mut c)
+    c
+}
+
+@overflow(wrap)
+priv fn ciapb_forcelow(mx: KeyMatrixSnapshot, row: u64, mask: u8) -> bool {
+    let v = active_rows_by_row(mx, row) & mask
+    (v & (v - 1u8)) != 0u8
+}
+
+/// VICE `c64cia1.c:read_ciapa` — compute CIA 1 Port A (`$DC00`) with keyboard + joysticks.
+pub fn cia1_read_pa(
+    pra: u8,
+    ddra: u8,
+    prb: u8,
+    ddrb: u8,
+    old_pa: u8,
+    old_pb: u8,
+    mx: KeyMatrixSnapshot,
+    joy1_mask: u8,
+    joy2_mask: u8,
+) -> u8 {
+    let val: u8 = 0xFFu8
+
+    // Columns (PB) driving low -> pull connected PA rows low (supports game PB->PA back-scan)
+    let msk_b = old_pb & joy1_mask
+    for i in 0..8u64 {
+        if (msk_b & (1u8 << i.to_u8())) == 0u8 {
+            let tmp = active_columns_by_column(mx, i)
+            if (tmp & prb & ddrb) != 0u8 {
+                val &= ~mx.rev_keyarr[i]
+            } else {
+                val &= ~active_rows_by_column(mx, i)
+            }
+        }
+    }
+
+    // Rows (PA) driving low -> pull connected PA rows low
+    let msk_a = old_pa & joy2_mask
+    for i in 0..8u64 {
+        if (msk_a & (1u8 << i.to_u8())) == 0u8 {
+            val &= ~active_rows_by_row(mx, i)
+        }
+    }
+
+    (val & (pra | ~ddra)) & joy2_mask
+}
+
+/// VICE `c64cia1.c:read_ciapb` — compute CIA 1 Port B (`$DC01`) with keyboard + joysticks.
+pub fn cia1_read_pb(
+    pra: u8,
+    ddra: u8,
+    prb: u8,
+    ddrb: u8,
+    old_pa: u8,
+    old_pb: u8,
+    mx: KeyMatrixSnapshot,
+    joy1_mask: u8,
+    joy2_mask: u8,
+) -> u8 {
+    let val: u8 = 0xFFu8
+    let val_outhi = ddrb & prb
+
+    // Rows (PA) driving low -> pull connected PB columns low (standard KERNAL scan)
+    let msk_a = old_pa & joy2_mask
+    for i in 0..8u64 {
+        let m = 1u8 << i.to_u8()
+        if (msk_a & m) == 0u8 {
+            let tmp = active_columns_by_row(mx, i)
+            val &= ~tmp
+            if ((ddra & ~pra & m) != 0u8)
+                && ((ddrb & prb & tmp) != 0u8)
+                && ciapb_forcelow(mx, i, ddra & ~pra)
+            {
+                val_outhi &= ~tmp
+            }
+        }
+    }
+
+    // Columns (PB) driving low -> pull connected PB columns low
+    let msk_b = old_pb & joy1_mask
+    for i in 0..8u64 {
+        if (msk_b & (1u8 << i.to_u8())) == 0u8 {
+            val &= ~active_columns_by_column(mx, i)
+        }
+    }
+
+    let byte = (val & (prb | ~ddrb)) | val_outhi
+    byte & joy1_mask
+}

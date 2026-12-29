@@ -150,7 +150,7 @@ impl u64x.bus.CpuBus for FlatTestBus {
         b.vic_irq
     }
 
-    fn restore_nmi_press(_b: Self, _clk: u64) -> bool {
+    fn restore_nmi_press(mut _b: Self, _clk: u64) -> bool {
         false
     }
 

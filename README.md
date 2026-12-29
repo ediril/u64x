@@ -2,7 +2,7 @@
 
 > *Preserve the constraints that inspire creativity. Remove the ones that merely cause inconvenience.*
 
-A cycle-accurate Commodore 64 Ultimate emulator in [Blood](https://github.com/anomalyco/blood), ported incrementally from [`Jondalar/TRX64`](https://github.com/Jondalar/TRX64) (itself a source-faithful Rust port of [VICE](https://vice-emu.sourceforge.io/)).
+A cycle-accurate Commodore 64 and C64 Ultimate emulator in [Blood](https://github.com/anomalyco/blood), ported incrementally from [`Jondalar/TRX64`](https://github.com/Jondalar/TRX64) (itself a source-faithful Rust port of [VICE](https://vice-emu.sourceforge.io/)).
 
 - **Current focus** — faithful Commodore 64 and C64 Ultimate emulation (cycle-accurate stock C64 core plus Ultimate hardware extensions: programmable 16-color palette, turbo up to 64 MHz, REU, Ultimate Audio, and UCI).
 - **Future (deferred)** — optional X-mode presentation enhancements with graceful fallback to stock C64 Ultimate hardware, shelved until C64 + Ultimate emulation works end to end.
@@ -10,11 +10,31 @@ A cycle-accurate Commodore 64 Ultimate emulator in [Blood](https://github.com/an
 
 ## Status
 
-Milestone 2 complete: cycle-exact MOS 6510 CPU (`u64x.cpu`), dual 6526/6526A CIAs (`u64x.cia`), single-cycle PAL VIC-II `viciisc` with Colodore `384×272` RGBA rendering (`u64x.vic`), wired `C64Bus` (`u64x.bus`), host ROM loader (`u64x.rom`), and top-level `C64Machine` (`u64x`). Verified against Klaus Dormann's 6502 functional test, `SingleStepTests/65x02`, and headless cold boot of unmodified local Commodore ROMs to `READY.` with active jiffy clock, blinking cursor, and rendered blue BASIC screen. Next up: SID audio, keyboard/joystick, PRG loader, and `u64x` CLI / macOS window frontend in Milestone 3 (`TODO.md`).
+Milestone 3 complete: playable cycle-accurate PAL Commodore 64 with 6510 CPU (`u64x.cpu`), dual 6526/6526A CIAs (`u64x.cia`), single-cycle VIC-II `viciisc` (`u64x.vic`), pure-Blood 44.1 kHz SID audio (`u64x.sid`), bidirectional keyboard matrix + joysticks + `RESTORE` NMI (`u64x.input`), `.prg` loader (`u64x.prg`), and the `u64x` headless + macOS SDL2 CLI. Next up: C64 Ultimate hardware extensions in Milestone 4 (`TODO.md`).
+
+## Building & Running (macOS)
+
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.26`), Homebrew SDL2 (`brew install sdl2`), and your own locally supplied Commodore 64 ROM files (`basic`, `kernal`, `chargen`):
+
+```sh
+blood build --release -o u64x
+
+# Interactive macOS window + live SID audio (boots BASIC or runs a .prg)
+./u64x --rom-dir /path/to/c64/roms [program.prg]
+
+# Headless deterministic run with typed input, screen dump, screenshot, and WAV
+./u64x --headless --rom-dir /path/to/c64/roms \
+  --type 'PRINT 6*7\n' --frames 120 --dump-screen --screenshot out.ppm --dump-audio out.wav
+```
+
+You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`.
+
+**Interactive hotkeys:** `F9` cycles Joystick mode (Off / Port 2 / Port 1 on Arrows + Right Ctrl/Alt), `F10` / `PageUp` triggers `RESTORE` (`/NMI`), `F11` triggers hardware `/RESET`, `F12` toggles warp speed, and `Cmd+Q` quits.
 
 ## Repository Layout
 
 - `package.blood` / `src/` — Blood implementation and black-box `*_tests.blood` suites.
+- `c/sdl_host.c` — minimal C11 SDL2 video/input/audio host shim for macOS.
 - `AGENTS.md` — working, testing, and documentation directives.
 - `decisions/` — dated architectural and strategy decisions.
 - `TODO.md` — ordered work queue and milestone roadmap.

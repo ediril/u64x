@@ -127,18 +127,21 @@ pub struct RomSizeError {
 }
 
 /// Assembled stock C64 memory and I/O bus owning 64 KB RAM, BASIC/KERNAL/CHARGEN
-/// ROM slots, 1 KB Color RAM, VIC-II (`viciisc`), dual 6526 CIAs, and a 32-byte
-/// SID register shadow (replaced by full SID audio in Milestone 3).
+/// ROM slots, 1 KB Color RAM, VIC-II (`viciisc`), dual 6526 CIAs, MOS 6581 SID,
+/// keyboard matrix, and dual joystick ports.
 pub struct C64Bus {
     pub ram: Vec<u8>,
     pub basic_rom: Vec<u8>,
     pub kernal_rom: Vec<u8>,
     pub char_rom: Vec<u8>,
     pub color_ram: Vec<u8>,
-    pub sid_regs: [u8; 32],
+    pub sid: u64x.sid.Sid6581,
     pub vic: u64x.vic.VicII,
     pub cia1: u64x.cia.CiaCore,
     pub cia2: u64x.cia.CiaCore,
+    pub keyboard: u64x.input.KeyboardMatrix,
+    pub joy1: u64x.input.JoystickState,
+    pub joy2: u64x.input.JoystickState,
     pub port_dir: u8,
     pub port_data: u8,
     pub exrom: bool,
@@ -148,13 +151,13 @@ pub struct C64Bus {
     pub clk: u64,
 }
 
-/// Construct a PAL stock no-cart C64 bus with reset VIC-II and dual 6526 CIAs.
+/// Construct a PAL stock no-cart C64 bus with reset VIC-II, SID, and dual 6526 CIAs.
 pub fn C64Bus.new() -> C64Bus {
     let table = build_memconfig_table()
     let initial_cfg = table[0x1Fu64]
     let cia1 = u64x.cia.CiaCore.new(u64x.cia.CIA_MODEL_6526, u64x.vic.PAL_CLOCK_HZ, u64x.vic.PAL_POWER_HZ)
     let cia2 = u64x.cia.CiaCore.new(u64x.cia.CIA_MODEL_6526, u64x.vic.PAL_CLOCK_HZ, u64x.vic.PAL_POWER_HZ)
-    let p1 = u64x.cia.Cia1Ports {}
+    let p1 = u64x.cia.Cia1Ports.idle()
     let p2 = u64x.cia.Cia2Ports.idle()
     u64x.cia.reset(mut cia1, mut p1)
     u64x.cia.reset(mut cia2, mut p2)
@@ -166,10 +169,13 @@ pub fn C64Bus.new() -> C64Bus {
         kernal_rom: Vec.filled<u8>(KERNAL_ROM_SIZE, 0u8),
         char_rom: Vec.filled<u8>(CHARGEN_ROM_SIZE, 0u8),
         color_ram: Vec.filled<u8>(COLOR_RAM_SIZE, 0u8),
-        sid_regs: [0u8; 32],
+        sid: u64x.sid.Sid6581.new(),
         vic: u64x.vic.VicII.new(),
         cia1,
         cia2,
+        keyboard: u64x.input.KeyboardMatrix.new(),
+        joy1: u64x.input.JoystickState.idle(),
+        joy2: u64x.input.JoystickState.idle(),
         port_dir: 0u8,
         port_data: 0u8,
         exrom: true,
@@ -254,34 +260,44 @@ pub fn C64Bus.reset_port(mut b: C64Bus) {
     b.pla_config_changed()
 }
 
-/// Reset CPU port, VIC-II, both CIAs, and SID register shadow.
+/// Reset CPU port, VIC-II, SID, both CIAs, and keyboard/joystick state.
 pub fn C64Bus.reset_chips(mut b: C64Bus) {
     b.reset_port()
     b.clk = 0u64
     b.vic.reset()
+    b.sid.reset()
+    b.keyboard.clear()
+    b.joy1 = u64x.input.JoystickState.idle()
+    b.joy2 = u64x.input.JoystickState.idle()
     b.cia1.clk = 0u64
     b.cia2.clk = 0u64
-    let p1 = u64x.cia.Cia1Ports {}
+    let p1 = u64x.cia.Cia1Ports.idle()
     let p2 = u64x.cia.Cia2Ports.idle()
     u64x.cia.reset(mut b.cia1, mut p1)
     u64x.cia.reset(mut b.cia2, mut p2)
     b.cia1.irq_events.clear()
     b.cia2.irq_events.clear()
-    for i in 0..32u64 {
-        b.sid_regs[i] = 0u8
-    }
 }
 
 /// Dispatch any due CIA 1 / CIA 2 alarms at or before `clk`.
 @inline
 pub fn C64Bus.process_cia_alarms(mut b: C64Bus, clk: u64) {
     if clk >= b.cia1.next_alarm_clk() {
-        let p1 = u64x.cia.Cia1Ports {}
+        let p1 = u64x.cia.Cia1Ports.idle()
         u64x.cia.process_alarms(mut b.cia1, mut p1, clk)
     }
     if clk >= b.cia2.next_alarm_clk() {
         let p2 = u64x.cia.Cia2Ports.idle()
         u64x.cia.process_alarms(mut b.cia2, mut p2, clk)
+    }
+}
+
+@inline
+priv fn C64Bus.cia1_ports(b: C64Bus) -> u64x.cia.Cia1Ports {
+    u64x.cia.Cia1Ports {
+        mx: b.keyboard.snapshot_at(b.clk),
+        joy1_mask: b.joy1.active_low_mask(),
+        joy2_mask: b.joy2.active_low_mask(),
     }
 }
 
@@ -291,12 +307,16 @@ priv fn C64Bus.io_read(mut b: C64Bus, addr: u16) -> u8 {
     if addr < 0xD400u16 {
         b.vic.read_reg_mut((addr & 0x3Fu16).to_u8())
     } else if addr < 0xD800u16 {
-        b.sid_regs[(addr & 0x1Fu16).to_u64()]
+        b.sid.read((addr & 0x1Fu16).to_u64(), b.clk)
     } else if addr < 0xDC00u16 {
         (b.color_ram[(addr - 0xD800u16).to_u64()] & 0x0Fu8) | 0xF0u8
     } else if addr < 0xDD00u16 {
         b.cia1.clk = b.clk
-        let p1 = u64x.cia.Cia1Ports {}
+        let p1 = if (addr & 0x0Fu16) <= 1u16 {
+            b.cia1_ports()
+        } else {
+            u64x.cia.Cia1Ports.idle()
+        }
         u64x.cia.read(mut b.cia1, mut p1, addr)
     } else if addr < 0xDE00u16 {
         b.cia2.clk = b.clk
@@ -314,12 +334,12 @@ priv fn C64Bus.io_write(mut b: C64Bus, addr: u16, value: u8) {
     if addr < 0xD400u16 {
         b.vic.write_reg((addr & 0x3Fu16).to_u8(), value)
     } else if addr < 0xD800u16 {
-        b.sid_regs[(addr & 0x1Fu16).to_u64()] = value
+        b.sid.write((addr & 0x1Fu16).to_u64(), value, b.clk)
     } else if addr < 0xDC00u16 {
         b.color_ram[(addr - 0xD800u16).to_u64()] = value & 0x0Fu8
     } else if addr < 0xDD00u16 {
         b.cia1.clk = b.clk
-        let p1 = u64x.cia.Cia1Ports {}
+        let p1 = u64x.cia.Cia1Ports.idle()
         u64x.cia.store(mut b.cia1, mut p1, addr, value)
     } else if addr < 0xDE00u16 {
         b.cia2.clk = b.clk
@@ -462,8 +482,8 @@ impl CpuBus for C64Bus {
         b.vic.irq_line
     }
 
-    fn restore_nmi_press(_b: Self, _clk: u64) -> bool {
-        false
+    fn restore_nmi_press(mut b: Self, _clk: u64) -> bool {
+        b.keyboard.poll_restore_press_edge()
     }
 
     fn cpu_reset(mut b: Self) -> () {

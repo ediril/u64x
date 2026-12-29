@@ -1,0 +1,146 @@
+// Commodore 64 .prg loader, VICE mem_set_basic_text pointer setup, and
+// KERNAL keyboard-buffer / screen helpers.
+//
+// BASIC pointer layout matches VICE vice/src/c64/c64mem.c:mem_set_basic_text
+// (GPL-2.0-or-later).
+
+namespace u64x.prg
+
+pub const BASIC_START: u16 = 0x0801u16
+
+/// Errors raised when parsing or injecting a Commodore `.prg` image.
+@derive(Copy, Eq, Show)
+pub enum PrgError {
+    TooShort { actual: u64 },
+    AddressOverflow { load_addr: u16, payload_len: u64 },
+}
+
+/// Metadata for a successfully loaded `.prg` image.
+@derive(Copy, Eq, Show)
+pub struct PrgInfo {
+    pub load_addr: u16,
+    pub end_addr: u16,
+    pub payload_len: u64,
+}
+
+/// Apply VICE `mem_set_basic_text(start, end)` zero-page pointers so BASIC
+/// `RUN` / `LIST` / variable allocation recognize an injected `$0801` PRG.
+pub fn set_basic_text_pointers(mut ram: Vec<u8>, start: u16, end: u16) {
+    let slo = (start & 0xFFu16).to_u8()
+    let shi = ((start >> 8u16) & 0xFFu16).to_u8()
+    let elo = (end & 0xFFu16).to_u8()
+    let ehi = ((end >> 8u16) & 0xFFu16).to_u8()
+
+    ram[0x2Bu64] = slo
+    ram[0x2Cu64] = shi
+    ram[0xACu64] = slo
+    ram[0xADu64] = shi
+
+    ram[0x2Du64] = elo
+    ram[0x2Eu64] = ehi
+    ram[0x2Fu64] = elo
+    ram[0x30u64] = ehi
+    ram[0x31u64] = elo
+    ram[0x32u64] = ehi
+    ram[0xAEu64] = elo
+    ram[0xAFu64] = ehi
+}
+
+/// Parse and inject a `.prg` byte buffer directly into `bus.ram`.
+pub fn load_prg_bytes(mut bus: u64x.bus.C64Bus, data: [u8]) -> PrgInfo fails { PrgError } {
+    if data.len() < 2u64 {
+        fail PrgError.TooShort { actual: data.len() }
+    }
+    let load_addr = data[0u64].to_u16() | (data[1u64].to_u16() << 8u16)
+    let payload_len = data.len() - 2u64
+    let end_u64 = load_addr.to_u64() + payload_len
+    if end_u64 > 65536u64 {
+        fail PrgError.AddressOverflow { load_addr, payload_len }
+    }
+
+    let base = load_addr.to_u64()
+    for i in 0..payload_len {
+        bus.ram[base + i] = data[2u64 + i]
+    }
+
+    let end_addr = (end_u64 & 0xFFFFu64).to_u16()
+    if load_addr == BASIC_START {
+        set_basic_text_pointers(mut bus.ram, load_addr, end_addr)
+    } else {
+        // Update KERNAL end-of-load pointer ($AE/$AF)
+        bus.ram[0xAEu64] = (end_addr & 0xFFu16).to_u8()
+        bus.ram[0xAFu64] = ((end_addr >> 8u16) & 0xFFu16).to_u8()
+    }
+
+    PrgInfo { load_addr, end_addr, payload_len }
+}
+
+/// Read a `.prg` file from the host filesystem and inject it into `bus.ram`.
+pub fn load_prg_file(mut bus: u64x.bus.C64Bus, path: str) -> PrgInfo needs { std.sys.Fs } fails { std.sys.IoError, PrgError } {
+    let data = std.sys.Fs.read(path)?
+    load_prg_bytes(mut bus, data)?
+}
+
+/// Inject up to 10 PETSCII bytes into the KERNAL keyboard buffer (`$0277..$0280`, `$C6`).
+pub fn inject_kernal_keys(mut bus: u64x.bus.C64Bus, petscii: [u8]) {
+    let n = if petscii.len() > 10u64 { 10u64 } else { petscii.len() }
+    for i in 0..n {
+        bus.ram[0x0277u64 + i] = petscii[i]
+    }
+    bus.ram[0x00C6u64] = n.to_u8()
+}
+
+/// Queue `RUN\r` directly into the KERNAL keyboard buffer (instant BASIC autostart).
+pub fn inject_run_command(mut bus: u64x.bus.C64Bus) {
+    let cmd: [u8; 4] = [0x52u8, 0x55u8, 0x4Eu8, 0x0Du8] // "RUN\r"
+    inject_kernal_keys(mut bus, cmd)
+}
+
+/// Return true once the KERNAL startup banner has printed `READY.` in `$0400..$07E7`.
+pub fn screen_contains_ready(ram: [u8]) -> bool {
+    // C64 uppercase screen codes for "READY.": R=18, E=5, A=1, D=4, Y=25, .=46
+    for i in 0..994u64 {
+        let p = 0x0400u64 + i
+        if ram[p] == 18u8
+            && ram[p + 1u64] == 5u8
+            && ram[p + 2u64] == 1u8
+            && ram[p + 3u64] == 4u8
+            && ram[p + 4u64] == 25u8
+            && ram[p + 5u64] == 46u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Decode one C64 screen code (0..255) to printable ASCII.
+pub fn screen_code_to_ascii(sc: u8) -> u8 {
+    let c = sc & 0x7Fu8
+    if c == 0u8 {
+        64u8 // '@'
+    } else if c <= 26u8 {
+        64u8 + c // 'A'-'Z'
+    } else if c == 27u8 {
+        91u8 // '['
+    } else if c == 29u8 {
+        93u8 // ']'
+    } else if c >= 32u8 && c <= 63u8 {
+        c // ' ' .. '?'
+    } else {
+        63u8 // '?'
+    }
+}
+
+/// Render all 25x40 screen RAM rows (`$0400..$07E7`) to a multi-line ASCII string.
+pub fn dump_screen_text(ram: [u8]) -> str {
+    let out = Vec.with_capacity<u8>(25u64 * 41u64)
+    for row in 0..25u64 {
+        let base = 0x0400u64 + row * 40u64
+        for col in 0..40u64 {
+            out.push(screen_code_to_ascii(ram[base + col]))
+        }
+        out.push(10u8)
+    }
+    std.text.from_utf8_lossy(out)
+}

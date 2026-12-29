@@ -34,3 +34,56 @@ pub fn load_c64_roms(
     bus.load_kernal_rom(kernal)?
     bus.load_chargen_rom(chargen)?
 }
+
+priv fn find_rom_in_dir(
+    dir: str,
+    candidates: [str],
+    slot: str,
+    expected_len: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, u64x.bus.RomSizeError } {
+    let n = candidates.len()
+    for i in 0..n {
+        let full = "${dir}/${candidates[i]}"
+        let found: Option<Vec<u8>> = try {
+            let bytes = std.sys.Fs.read(full)?
+            .Some(bytes)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match found {
+            .Some(data) => {
+                if data.len() != expected_len {
+                    fail u64x.bus.RomSizeError {
+                        slot: slot.clone(),
+                        expected: expected_len,
+                        actual: data.len(),
+                    }
+                }
+                return data
+            }
+            .None => {}
+        }
+    }
+    // None of the candidates existed: surface a real IoError on the canonical filename
+    let fallback = "${dir}/${candidates[0u64]}"
+    let _ = std.sys.Fs.read(fallback)?
+    Vec.new<u8>()
+}
+
+/// Auto-discover and load BASIC, KERNAL, and CHARGEN ROMs from a user-supplied directory
+/// (recognizing standard VICE names as well as `basic.bin` / `kernal.bin` / `chargen.bin`).
+pub fn load_c64_roms_from_dir(
+    mut bus: u64x.bus.C64Bus,
+    dir: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, u64x.bus.RomSizeError } {
+    let basic_names: [str; 4] = ["basic-901226-01.bin", "basic.bin", "basic.rom", "basic"]
+    let kernal_names: [str; 4] = ["kernal-901227-03.bin", "kernal.bin", "kernal.rom", "kernal"]
+    let chargen_names: [str; 4] = ["chargen-901225-01.bin", "chargen.bin", "chargen.rom", "chargen"]
+
+    let basic = find_rom_in_dir(dir, basic_names, "BASIC", u64x.bus.BASIC_ROM_SIZE)?
+    let kernal = find_rom_in_dir(dir, kernal_names, "KERNAL", u64x.bus.KERNAL_ROM_SIZE)?
+    let chargen = find_rom_in_dir(dir, chargen_names, "CHARGEN", u64x.bus.CHARGEN_ROM_SIZE)?
+    bus.load_basic_rom(basic)?
+    bus.load_kernal_rom(kernal)?
+    bus.load_chargen_rom(chargen)?
+}

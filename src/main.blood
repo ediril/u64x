@@ -1,0 +1,449 @@
+// u64x CLI entry point: headless deterministic runner and interactive macOS SDL2 frontend.
+
+namespace u64x
+
+priv struct CliConfig {
+    rom_dir: str,
+    basic_path: str,
+    kernal_path: str,
+    chargen_path: str,
+    prg_path: str,
+    auto_run: bool,
+    headless: bool,
+    frames: u64,
+    frames_set: bool,
+    cycles: u64,
+    cycles_set: bool,
+    type_str: str,
+    dump_screen: bool,
+    dump_regs: bool,
+    screenshot_path: str,
+    audio_path: str,
+    scale: i32,
+    show_help: bool,
+}
+
+priv fn default_config() -> CliConfig {
+    CliConfig {
+        rom_dir: "",
+        basic_path: "",
+        kernal_path: "",
+        chargen_path: "",
+        prg_path: "",
+        auto_run: true,
+        headless: false,
+        frames: 0u64,
+        frames_set: false,
+        cycles: 0u64,
+        cycles_set: false,
+        type_str: "",
+        dump_screen: false,
+        dump_regs: false,
+        screenshot_path: "",
+        audio_path: "",
+        scale: 3i32,
+        show_help: false,
+    }
+}
+
+priv fn parse_u64_arg(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(val)
+}
+
+/// Expand literal `\n` and `\r` escapes in `--type` CLI text.
+priv fn unescape_type_text(raw: str) -> str {
+    let out = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 && (i + 1u64) < n {
+            let next = raw.byte(i + 1u64)
+            if next == 110u8 { // \n
+                out.push(10u8)
+                i += 2u64
+                continue
+            } else if next == 114u8 { // \r
+                out.push(13u8)
+                i += 2u64
+                continue
+            } else if next == 92u8 { // \\
+                out.push(92u8)
+                i += 2u64
+                continue
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("u64x — cycle-accurate Commodore 64 / C64 Ultimate emulator")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  u64x --rom-dir <dir> [options] [program.prg]")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("ROM Options (or set U64X_ROM_DIR):")
+    std.sys.Stdio.eprintln("  --rom-dir <dir>        Directory with basic/kernal/chargen ROM files")
+    std.sys.Stdio.eprintln("  --basic <path>         Explicit 8 KB BASIC ROM path")
+    std.sys.Stdio.eprintln("  --kernal <path>        Explicit 8 KB KERNAL ROM path")
+    std.sys.Stdio.eprintln("  --chargen <path>       Explicit 4 KB CHARGEN ROM path")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Execution Options:")
+    std.sys.Stdio.eprintln("  --prg <path>           Load a .prg file after booting to READY.")
+    std.sys.Stdio.eprintln("  --no-run               Load .prg without injecting RUN")
+    std.sys.Stdio.eprintln("  --type <text>          Type ASCII text after READY. (supports \\n)")
+    std.sys.Stdio.eprintln("  --headless             Run without opening an SDL2 window or audio device")
+    std.sys.Stdio.eprintln("  --frames <N>           Number of PAL frames to run (default: 180 headless, 0=unlimited)")
+    std.sys.Stdio.eprintln("  --cycles <N>           Run exact cycle budget in headless mode instead of frames")
+    std.sys.Stdio.eprintln("  --scale <1..6>         Interactive window scale factor (default: 3)")
+    std.sys.Stdio.eprintln("  --dump-screen          Print 40x25 screen RAM as ASCII when finished")
+    std.sys.Stdio.eprintln("  --dump-regs            Print 6510 CPU registers and clock when finished")
+    std.sys.Stdio.eprintln("  --screenshot <file>    Save final 384x272 frame as binary PPM")
+    std.sys.Stdio.eprintln("  --dump-audio <file>    Save accumulated 44.1 kHz SID audio as WAV")
+    std.sys.Stdio.eprintln("  -h, --help             Show this help message")
+}
+
+priv fn write_ppm_file(path: str, rgba: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = std.bytes.of_str("P6\n384 272\n255\n")
+    let px_count = u64x.vic.PAL_CROP_W * u64x.vic.PAL_CROP_H
+    let ppm = Vec.with_capacity<u8>(hdr.len() + px_count * 3u64)
+    for i in 0..hdr.len() {
+        ppm.push(hdr[i])
+    }
+    for i in 0..px_count {
+        let off = i * 4u64
+        ppm.push(rgba[off])
+        ppm.push(rgba[off + 1u64])
+        ppm.push(rgba[off + 2u64])
+    }
+    std.sys.Fs.write(path, ppm)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let cfg = default_config()
+    let args = std.os.args()
+    let i: u64 = 0u64
+    let n = args.len()
+
+    while i < n {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+            i += 1u64
+        } else if a == "--headless" {
+            cfg.headless = true
+            i += 1u64
+        } else if a == "--no-run" {
+            cfg.auto_run = false
+            i += 1u64
+        } else if a == "--dump-screen" {
+            cfg.dump_screen = true
+            i += 1u64
+        } else if a == "--dump-regs" {
+            cfg.dump_regs = true
+            i += 1u64
+        } else if a == "--cycles" && (i + 1u64) < n {
+            match parse_u64_arg(args[i + 1u64]) {
+                .Some(v) => {
+                    cfg.cycles = v
+                    cfg.cycles_set = true
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid --cycles value: ${args[i + 1u64]}")
+                    return 2u8
+                }
+            }
+            i += 2u64
+        } else if a == "--rom-dir" && (i + 1u64) < n {
+            cfg.rom_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--basic" && (i + 1u64) < n {
+            cfg.basic_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--kernal" && (i + 1u64) < n {
+            cfg.kernal_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--chargen" && (i + 1u64) < n {
+            cfg.chargen_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--prg" && (i + 1u64) < n {
+            cfg.prg_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--type" && (i + 1u64) < n {
+            cfg.type_str = unescape_type_text(args[i + 1u64])
+            i += 2u64
+        } else if a == "--screenshot" && (i + 1u64) < n {
+            cfg.screenshot_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--dump-audio" && (i + 1u64) < n {
+            cfg.audio_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--frames" && (i + 1u64) < n {
+            match parse_u64_arg(args[i + 1u64]) {
+                .Some(v) => {
+                    cfg.frames = v
+                    cfg.frames_set = true
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid --frames value: ${args[i + 1u64]}")
+                    return 2u8
+                }
+            }
+            i += 2u64
+        } else if a == "--scale" && (i + 1u64) < n {
+            match parse_u64_arg(args[i + 1u64]) {
+                .Some(v) => {
+                    if v < 1u64 || v > 6u64 {
+                        std.sys.Stdio.eprintln("error: --scale must be between 1 and 6")
+                        return 2u8
+                    }
+                    cfg.scale = v.to_i32()
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid --scale value: ${args[i + 1u64]}")
+                    return 2u8
+                }
+            }
+            i += 2u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("error: unknown or incomplete option: ${a}")
+            print_usage()
+            return 2u8
+        } else if cfg.prg_path.len() == 0u64 {
+            cfg.prg_path = a.clone()
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument: ${a}")
+            return 2u8
+        }
+    }
+
+    if cfg.show_help {
+        print_usage()
+        return 0u8
+    }
+
+    // Fall back to U64X_ROM_DIR when no explicit ROM flags were passed
+    if cfg.rom_dir.len() == 0u64 && cfg.basic_path.len() == 0u64 {
+        match std.sys.Env.var_non_empty("U64X_ROM_DIR") {
+            .Some(v) => cfg.rom_dir = v
+            .None => {}
+        }
+    }
+
+    let m = C64Machine.new()
+
+    // Load ROMs (explicit paths or directory auto-discovery)
+    let roms_ok = if cfg.basic_path.len() > 0u64 || cfg.kernal_path.len() > 0u64 || cfg.chargen_path.len() > 0u64 {
+        if cfg.basic_path.len() == 0u64 || cfg.kernal_path.len() == 0u64 || cfg.chargen_path.len() == 0u64 {
+            std.sys.Stdio.eprintln("error: --basic, --kernal, and --chargen must all be provided together")
+            return 2u8
+        }
+        try {
+            u64x.rom.load_c64_roms(mut m.bus, cfg.basic_path, cfg.kernal_path, cfg.chargen_path)?
+            true
+        } catch {
+            u64x.bus.RomSizeError { slot, expected, actual } => {
+                std.sys.Stdio.eprintln("error: ${slot} ROM must be ${expected} bytes (got ${actual})")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read one or more ROM files")
+                false
+            }
+        }
+    } else if cfg.rom_dir.len() > 0u64 {
+        try {
+            u64x.rom.load_c64_roms_from_dir(mut m.bus, cfg.rom_dir)?
+            true
+        } catch {
+            u64x.bus.RomSizeError { slot, expected, actual } => {
+                std.sys.Stdio.eprintln("error: ${slot} ROM must be ${expected} bytes (got ${actual})")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: could not find basic/kernal/chargen ROMs in '${cfg.rom_dir}'")
+                false
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("error: no C64 ROMs specified (use --rom-dir <dir> or set U64X_ROM_DIR)")
+        print_usage()
+        return 2u8
+    }
+
+    if !roms_ok {
+        return 1u8
+    }
+
+    // Boot cleanly before injecting PRG or typing text
+    let need_ready = cfg.prg_path.len() > 0u64 || cfg.type_str.len() > 0u64
+    if need_ready {
+        let ready = m.boot_to_ready(300u64)
+        if !ready {
+            std.sys.Stdio.eprintln("warning: READY. prompt not detected within 300 frames; continuing")
+        }
+    } else {
+        m.cold_reset()
+    }
+
+    // Inject optional .prg image
+    if cfg.prg_path.len() > 0u64 {
+        let prg_ok = try {
+            let info = m.load_prg_file(cfg.prg_path)?
+            if cfg.auto_run && info.load_addr == u64x.prg.BASIC_START {
+                u64x.prg.inject_run_command(mut m.bus)
+            }
+            true
+        } catch {
+            u64x.prg.PrgError.TooShort { actual } => {
+                std.sys.Stdio.eprintln("error: PRG file too short (${actual} bytes)")
+                false
+            }
+            u64x.prg.PrgError.AddressOverflow { load_addr, payload_len } => {
+                std.sys.Stdio.eprintln("error: PRG (${payload_len} bytes at ${load_addr}) overflows 64 KB RAM")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read PRG file '${cfg.prg_path}'")
+                false
+            }
+        }
+        if !prg_ok {
+            return 1u8
+        }
+    }
+
+    // Queue optional typed text via C64 keyboard matrix
+    if cfg.type_str.len() > 0u64 {
+        m.type_text(cfg.type_str)
+    }
+
+    if cfg.headless {
+        let collect_audio = cfg.audio_path.len() > 0u64
+        let recorded_pcm = Vec.new<i16>()
+
+        if cfg.cycles_set {
+            let chunk: u64 = 19656u64
+            let left = cfg.cycles
+            while left > 0u64 {
+                let step = if left < chunk { left } else { chunk }
+                if m.run_cycles(step) == .Jammed {
+                    std.sys.Stdio.eprintln("warning: CPU jammed at PC=${m.cpu.reg_pc}")
+                    break
+                }
+                left -= step
+                if collect_audio {
+                    let _ = m.drain_audio(mut recorded_pcm)
+                } else {
+                    m.bus.sid.clear_pcm()
+                }
+            }
+        } else {
+            let total_frames = if cfg.frames_set { cfg.frames } else { 180u64 }
+            for _ in 0..total_frames {
+                if m.run_frame() == .Jammed {
+                    std.sys.Stdio.eprintln("warning: CPU jammed at PC=${m.cpu.reg_pc}")
+                    break
+                }
+                if collect_audio {
+                    let _ = m.drain_audio(mut recorded_pcm)
+                } else {
+                    m.bus.sid.clear_pcm()
+                }
+            }
+        }
+
+        if cfg.dump_regs {
+            let p = m.cpu.status()
+            let line = "PC=${m.cpu.reg_pc} A=${m.cpu.reg_a} X=${m.cpu.reg_x} Y=${m.cpu.reg_y} SP=${m.cpu.reg_sp} P=${p} CLK=${m.cpu.clk}\n"
+            let wrote = try {
+                std.sys.Stdio.write_out(line)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write CPU registers to stdout")
+                    false
+                }
+            }
+            if !wrote {
+                return 1u8
+            }
+        }
+
+        if cfg.dump_screen {
+            let text = u64x.prg.dump_screen_text(m.bus.ram)
+            let wrote = try {
+                std.sys.Stdio.write_out(text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write screen dump to stdout")
+                    false
+                }
+            }
+            if !wrote {
+                return 1u8
+            }
+        }
+
+        if cfg.screenshot_path.len() > 0u64 {
+            let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+            m.render_rgba(mut rgba)
+            let saved = try {
+                write_ppm_file(cfg.screenshot_path, rgba)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write screenshot '${cfg.screenshot_path}'")
+                    false
+                }
+            }
+            if !saved {
+                return 1u8
+            }
+        }
+
+        if collect_audio {
+            let wav = u64x.sid.build_wav(recorded_pcm, m.bus.sid.sample_rate, 1u16)
+            let saved = try {
+                std.sys.Fs.write(cfg.audio_path, wav)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write WAV '${cfg.audio_path}'")
+                    false
+                }
+            }
+            if !saved {
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+
+    // Interactive macOS SDL2 frontend
+    let max_frames = if cfg.frames_set { cfg.frames } else { 0u64 }
+    let rc = provide { u64x.host.SdlHost } {
+        u64x.host.run_interactive(mut m, cfg.scale, max_frames)
+    }
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("error: SDL2 initialization failed (code ${rc})")
+        return 1u8
+    }
+    0u8
+}

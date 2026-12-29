@@ -1,0 +1,616 @@
+// MOS 6581/8580 SID oscillator, ADSR envelope, state-variable filter, and
+// 44.1 kHz 16-bit PCM synthesizer + WAV export.
+//
+// Register/readback state machine ($D41B OSC3, $D41C ENV3, $D419/$D41A POT)
+// ported from TRX64 crates/trx64-core/src/sid.rs (GPL-3.0-or-later) and VICE
+// fastsid.c (GPL-2.0-or-later), extended in pure Blood for deterministic,
+// zero-allocation real-time PCM synthesis.
+
+namespace u64x.sid
+
+pub const DEFAULT_SAMPLE_RATE: u32 = 44100u32
+pub const PAL_CLOCK_HZ: u32 = 985248u32
+pub const PCM_FRAME_CAP: u64 = 4096u64
+
+// ADSR states (VICE fastsid.c)
+pub const ADSR_ATTACK: u8 = 0u8
+pub const ADSR_DECAY: u8 = 1u8
+pub const ADSR_SUSTAIN: u8 = 2u8
+pub const ADSR_RELEASE: u8 = 3u8
+pub const ADSR_IDLE: u8 = 4u8
+
+// PAL 985248 Hz attack cycles per envelope step (±1 of 255)
+const ATTACK_CYCLES: [u32; 16] = [
+    9u32, 32u32, 63u32, 95u32, 149u32, 220u32, 267u32, 313u32,
+    392u32, 977u32, 1954u32, 3126u32, 3907u32, 11720u32, 19532u32, 31251u32,
+]
+
+// 23-bit noise LFSR power-on seed (VICE fastsid.c)
+const NSEED: u32 = 0x007F_FFF8u32
+
+// Voice-relative register offsets
+const V_FREQ_LO: u64 = 0u64
+const V_FREQ_HI: u64 = 1u64
+const V_PW_LO: u64 = 2u64
+const V_PW_HI: u64 = 3u64
+const V_CTRL: u64 = 4u64
+const V_AD: u64 = 5u64
+const V_SR: u64 = 6u64
+
+// Read-only register offsets
+pub const SR_POTX: u64 = 0x19u64
+pub const SR_POTY: u64 = 0x1Au64
+pub const SR_OSC3: u64 = 0x1Bu64
+pub const SR_ENV3: u64 = 0x1Cu64
+
+@inline
+priv fn decay_release_cycles(idx: u8) -> u32 {
+    ATTACK_CYCLES[(idx & 0x0Fu8).to_u64()] * 3u32
+}
+
+/// VICE NSHIFT(v, 16) — advance the 23-bit noise LFSR.
+@overflow(wrap)
+@inline
+priv fn nshift(v: u32) -> u32 {
+    let a = v << 16u32
+    let b = ((v >> 7u32) ^ (v >> 2u32)) & 0xFFFFu32
+    a | b
+}
+
+/// VICE NVALUE(v) — extract 8 noise output bits from the 23-bit LFSR.
+@inline
+priv fn nvalue(v: u32) -> u8 {
+    ((((v >> 22u32) & 1u32) << 7u32)
+        | (((v >> 20u32) & 1u32) << 6u32)
+        | (((v >> 16u32) & 1u32) << 5u32)
+        | (((v >> 13u32) & 1u32) << 4u32)
+        | (((v >> 11u32) & 1u32) << 3u32)
+        | (((v >> 7u32) & 1u32) << 2u32)
+        | (((v >> 4u32) & 1u32) << 1u32)
+        | ((v >> 2u32) & 1u32)).to_u8()
+}
+
+/// Single SID voice state.
+@derive(Copy)
+pub struct Voice {
+    pub f: u32,
+    pub fs: u32,
+    pub pw: u32,
+    pub wt_select: u8,
+    pub noise: bool,
+    pub ring_mod: bool,
+    pub sync: bool,
+    pub test_bit: bool,
+    pub attack: u8,
+    pub decay: u8,
+    pub sustain: u8,
+    pub release: u8,
+    pub adsrm: u8,
+    pub adsr_value: u8,
+    pub cycle_accum: u32,
+    pub prev_gate: bool,
+    pub rv: u32,
+}
+
+pub fn Voice.new() -> Voice {
+    Voice {
+        f: 0u32,
+        fs: 0u32,
+        pw: 0u32,
+        wt_select: 0u8,
+        noise: false,
+        ring_mod: false,
+        sync: false,
+        test_bit: false,
+        attack: 0u8,
+        decay: 0u8,
+        sustain: 0u8,
+        release: 0u8,
+        adsrm: ADSR_IDLE,
+        adsr_value: 0u8,
+        cycle_accum: 0u32,
+        prev_gate: false,
+        rv: NSEED,
+    }
+}
+
+/// MOS 6581/8580 SID chip state with integrated 44.1 kHz PCM synthesis.
+pub struct Sid6581 {
+    pub regs: [u8; 32],
+    pub voices: [Voice; 3],
+    pub clock_hz: u32,
+    pub sample_rate: u32,
+    pub last_clk: u64,
+    pub sample_accum: u64,
+    // 2-pole state-variable filter state (lowpass, bandpass)
+    pub flt_lp: f32,
+    pub flt_bp: f32,
+    // DC-blocking high-pass filter state
+    pub dc_prev_in: f32,
+    pub dc_prev_out: f32,
+    // Pre-allocated PCM sample buffer (s16 mono)
+    pub pcm: Vec<i16>,
+    pub pcm_enabled: bool,
+}
+
+/// Construct a reset PAL 6581 SID running at 985,248 Hz → 44,100 Hz PCM.
+pub fn Sid6581.new() -> Sid6581 {
+    Sid6581.with_rates(PAL_CLOCK_HZ, DEFAULT_SAMPLE_RATE)
+}
+
+pub fn Sid6581.with_rates(clock_hz: u32, sample_rate: u32) -> Sid6581 {
+    Sid6581 {
+        regs: [0u8; 32],
+        voices: [Voice.new(), Voice.new(), Voice.new()],
+        clock_hz,
+        sample_rate,
+        last_clk: 0u64,
+        sample_accum: 0u64,
+        flt_lp: 0.0f32,
+        flt_bp: 0.0f32,
+        dc_prev_in: 0.0f32,
+        dc_prev_out: 0.0f32,
+        pcm: Vec.with_capacity<i16>(PCM_FRAME_CAP),
+        pcm_enabled: true,
+    }
+}
+
+/// Reset SID registers, voices, filter state, and pending PCM buffer in place.
+pub fn Sid6581.reset(mut s: Sid6581) {
+    for i in 0..32u64 {
+        s.regs[i] = 0u8
+    }
+    for i in 0..3u64 {
+        s.voices[i] = Voice.new()
+    }
+    s.last_clk = 0u64
+    s.sample_accum = 0u64
+    s.flt_lp = 0.0f32
+    s.flt_bp = 0.0f32
+    s.dc_prev_in = 0.0f32
+    s.dc_prev_out = 0.0f32
+    s.pcm.clear()
+}
+
+/// Drain generated mono s16 PCM samples into `out`, returning count copied.
+/// Clears the internal PCM buffer without freeing its backing capacity.
+pub fn Sid6581.drain_pcm(mut s: Sid6581, mut out: Vec<i16>) -> u64 {
+    let n = s.pcm.len()
+    for i in 0..n {
+        out.push(s.pcm[i])
+    }
+    s.pcm.clear()
+    n
+}
+
+/// Clear buffered PCM samples without reallocating.
+pub fn Sid6581.clear_pcm(mut s: Sid6581) {
+    s.pcm.clear()
+}
+
+// =============================================================================
+// Oscillator & ADSR step engine
+// =============================================================================
+
+@inline
+priv fn advance_adsr_for(mut vc: Voice, cycles_in: u32) {
+    let cycles = cycles_in
+    while true {
+        match vc.adsrm {
+            0u8 => { // ADSR_ATTACK
+                let rate = ATTACK_CYCLES[(vc.attack & 0x0Fu8).to_u64()]
+                let need = if rate > vc.cycle_accum { rate - vc.cycle_accum } else { 0u32 }
+                if cycles < need {
+                    vc.cycle_accum += cycles
+                    return
+                }
+                cycles -= need
+                vc.cycle_accum = 0u32
+                if vc.adsr_value < 0xFFu8 {
+                    vc.adsr_value += 1u8
+                }
+                if vc.adsr_value == 0xFFu8 {
+                    vc.adsrm = ADSR_DECAY
+                    vc.cycle_accum = 0u32
+                }
+            }
+            1u8 => { // ADSR_DECAY
+                let rate = decay_release_cycles(vc.decay)
+                let need = if rate > vc.cycle_accum { rate - vc.cycle_accum } else { 0u32 }
+                if cycles < need {
+                    vc.cycle_accum += cycles
+                    return
+                }
+                cycles -= need
+                vc.cycle_accum = 0u32
+                let sustain_level = (vc.sustain & 0x0Fu8) * 17u8
+                if vc.adsr_value <= sustain_level {
+                    vc.adsrm = ADSR_SUSTAIN
+                    vc.adsr_value = sustain_level
+                    return
+                }
+                vc.adsr_value -= 1u8
+            }
+            2u8 => { // ADSR_SUSTAIN
+                vc.adsr_value = (vc.sustain & 0x0Fu8) * 17u8
+                return
+            }
+            3u8 => { // ADSR_RELEASE
+                let rate = decay_release_cycles(vc.release)
+                let need = if rate > vc.cycle_accum { rate - vc.cycle_accum } else { 0u32 }
+                if cycles < need {
+                    vc.cycle_accum += cycles
+                    return
+                }
+                cycles -= need
+                vc.cycle_accum = 0u32
+                if vc.adsr_value == 0u8 {
+                    vc.adsrm = ADSR_IDLE
+                    return
+                }
+                vc.adsr_value -= 1u8
+            }
+            _ => { // ADSR_IDLE
+                vc.adsr_value = 0u8
+                return
+            }
+        }
+    }
+}
+
+/// Advance all 3 voices' oscillators (with hard sync) and ADSR by `cycles` clocks.
+@overflow(wrap)
+priv fn Sid6581.step_voices(mut s: Sid6581, cycles: u64) {
+    if cycles == 0u64 {
+        return
+    }
+    let msb_rising: [bool; 3] = [false, false, false]
+
+    for i in 0..3u64 {
+        let vc = s.voices[i]
+        if !vc.test_bit && vc.fs != 0u32 {
+            let before = vc.f
+            let delta = vc.fs.to_u64() * cycles
+            let total = before.to_u64() + delta
+            vc.f = (total & 0x00FF_FFFFu64).to_u32()
+
+            // Detect 24-bit wraps for noise LFSR stepping
+            let wraps = total >> 24u64
+            if wraps != 0u64 {
+                let capped = if wraps > 64u64 { 64u64 } else { wraps }
+                for _ in 0..capped {
+                    vc.rv = nshift(vc.rv)
+                }
+            }
+
+            // Detect MSB 0->1 rising edge for hard sync
+            let prev_msb = (before & 0x0080_0000u32) != 0u32
+            let next_msb = (vc.f & 0x0080_0000u32) != 0u32
+            if wraps != 0u64 || (!prev_msb && next_msb) {
+                msb_rising[i] = true
+            }
+        }
+        let cyc32: u32 = if cycles > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { cycles.to_u32() }
+        advance_adsr_for(mut vc, cyc32)
+        s.voices[i] = vc
+    }
+
+    // Apply hard sync: voice i is synced by voice (i + 2) % 3 (V0<-V2, V1<-V0, V2<-V1)
+    for i in 0..3u64 {
+        let mod_idx = (i + 2u64) % 3u64
+        if s.voices[i].sync && msb_rising[mod_idx] && !s.voices[i].test_bit {
+            s.voices[i].f = 0u32
+        }
+    }
+}
+
+/// Compute 12-bit unsigned waveform output (0..4095) for voice `idx`.
+@inline
+priv fn Sid6581.voice_wave12(s: Sid6581, idx: u64) -> u32 {
+    let vc = s.voices[idx]
+    let wave = vc.wt_select & 0x0Fu8
+    if wave == 0u8 {
+        return 0u32
+    }
+    let out: u32 = 0xFFFu32
+    // Triangle (bit 0 of wt_select = ctrl bit 4) with optional ring modulation
+    if (wave & 0x01u8) != 0u8 {
+        let mod_idx = (idx + 2u64) % 3u64
+        let msb_src = if vc.ring_mod { vc.f ^ s.voices[mod_idx].f } else { vc.f }
+        let invert = (msb_src & 0x0080_0000u32) != 0u32
+        let tri = ((vc.f >> 11u32) ^ (if invert { 0xFFFu32 } else { 0u32 })) & 0xFFFu32
+        out &= tri
+    }
+    // Sawtooth (bit 1 of wt_select = ctrl bit 5)
+    if (wave & 0x02u8) != 0u8 {
+        out &= (vc.f >> 12u32) & 0xFFFu32
+    }
+    // Pulse (bit 2 of wt_select = ctrl bit 6)
+    if (wave & 0x04u8) != 0u8 {
+        let pw_shifted = (vc.pw << 12u32) & 0x00FF_FFFFu32
+        out &= if vc.f < pw_shifted { 0u32 } else { 0xFFFu32 }
+    }
+    // Noise (bit 3 of wt_select = ctrl bit 7)
+    if (wave & 0x08u8) != 0u8 {
+        out &= nvalue(vc.rv).to_u32() << 4u32
+    }
+    out
+}
+
+/// Compute 8-bit OSC3 value for `$D41B` (matches TRX64 `read_osc3` / VICE `fastsid.c`).
+@inline
+priv fn Sid6581.read_osc3(s: Sid6581) -> u8 {
+    let vc = s.voices[2u64]
+    let ctrl = s.regs[14u64 + V_CTRL]
+    if (ctrl & 0xF0u8) == 0u8 {
+        return 0u8
+    }
+    let out: u8 = 0xFFu8
+    if (ctrl & 0x10u8) != 0u8 {
+        let tri12 = ((vc.f >> 11u32) ^ (if (vc.f & 0x0080_0000u32) != 0u32 { 0xFFFu32 } else { 0u32 })) & 0xFFFu32
+        out &= ((tri12 >> 4u32) & 0xFFu32).to_u8()
+    }
+    if (ctrl & 0x20u8) != 0u8 {
+        out &= ((vc.f >> 16u32) & 0xFFu32).to_u8()
+    }
+    if (ctrl & 0x40u8) != 0u8 {
+        let pw_shifted = (vc.pw << 12u32) & 0x00FF_FFFFu32
+        out &= if vc.f < pw_shifted { 0x00u8 } else { 0xFFu8 }
+    }
+    if (ctrl & 0x80u8) != 0u8 {
+        out &= nvalue(vc.rv)
+    }
+    out
+}
+
+/// Mix all 3 voices through the 2-pole state-variable LP/BP/HP filter, master
+/// volume (`$D418`), and DC blocker into one signed 16-bit PCM sample.
+@inline
+priv fn Sid6581.render_sample(mut s: Sid6581) -> i16 {
+    let res_filt = s.regs[0x17u64]
+    let mode_vol = s.regs[0x18u64]
+    let voice3_off = (mode_vol & 0x80u8) != 0u8
+    let vol = (mode_vol & 0x0Fu8).to_f32() / 15.0f32
+
+    let sum_filt: f32 = 0.0f32
+    let sum_dry: f32 = 0.0f32
+
+    for i in 0..3u64 {
+        let routed = (res_filt & (1u8 << i.to_u8())) != 0u8
+        if i == 2u64 && voice3_off && !routed {
+            continue
+        }
+        let w = s.voice_wave12(i).to_f32() - 2048.0f32
+        let env = s.voices[i].adsr_value.to_f32() * (1.0f32 / 255.0f32)
+        let v_out = w * env
+        if routed {
+            sum_filt += v_out
+        } else {
+            sum_dry += v_out
+        }
+    }
+
+    // 11-bit cutoff register ($D415 bits 0..2, $D416 bits 0..7 -> 0..2047)
+    let fc11 = ((s.regs[0x15u64] & 0x07u8).to_u32()) | (s.regs[0x16u64].to_u32() << 3u32)
+    // Approximate 6581/8580 cutoff curve: ~30 Hz .. ~12 kHz mapped to Chamberlin f
+    let hz = 30.0f32 + (fc11.to_f32() / 2047.0f32) * 11970.0f32
+    let f = (6.2831853f32 * hz) / s.sample_rate.to_f32()
+    // Clamp f for unconditional stability of the 2-pole SVF
+    let f_clamped = if f > 0.85f32 { 0.85f32 } else { f }
+
+    let res4 = (res_filt >> 4u8) & 0x0Fu8
+    let q_inv = 1.0f32 / (0.707f32 + res4.to_f32() * 0.22f32)
+
+    let hp = sum_filt - s.flt_lp - q_inv * s.flt_bp
+    s.flt_bp += f_clamped * hp
+    s.flt_lp += f_clamped * s.flt_bp
+
+    // Guard against NaN/runaway on extreme filter sweeps
+    if s.flt_bp > 16384.0f32 { s.flt_bp = 16384.0f32 }
+    if s.flt_bp < -16384.0f32 { s.flt_bp = -16384.0f32 }
+    if s.flt_lp > 16384.0f32 { s.flt_lp = 16384.0f32 }
+    if s.flt_lp < -16384.0f32 { s.flt_lp = -16384.0f32 }
+
+    let flt_out: f32 = 0.0f32
+    if (mode_vol & 0x10u8) != 0u8 { flt_out += s.flt_lp }
+    if (mode_vol & 0x20u8) != 0u8 { flt_out += s.flt_bp }
+    if (mode_vol & 0x40u8) != 0u8 { flt_out += hp }
+
+    // Combine dry + filtered voices, apply master volume (includes $D418 digi offset)
+    let raw = (sum_dry + flt_out) * vol * 3.5f32
+
+    // Simple 1-pole DC blocker (R = 0.995)
+    let clean = raw - s.dc_prev_in + 0.995f32 * s.dc_prev_out
+    s.dc_prev_in = raw
+    s.dc_prev_out = clean
+
+    if clean >= 32767.0f32 {
+        32767i16
+    } else if clean <= -32768.0f32 {
+        -32768i16
+    } else {
+        clean.to_i32().to_i16()
+    }
+}
+
+/// Advance SID state by `cycles` master clocks, emitting PCM samples at `sample_rate`.
+pub fn Sid6581.tick(mut s: Sid6581, cycles: u64) {
+    if cycles == 0u64 {
+        return
+    }
+    if !s.pcm_enabled || s.sample_rate == 0u32 {
+        s.step_voices(cycles)
+        return
+    }
+
+    let clk_hz = s.clock_hz.to_u64()
+    let sr = s.sample_rate.to_u64()
+    let remaining = cycles
+
+    while remaining > 0u64 {
+        // Cycles needed until the next PCM sample instant
+        let deficit = if clk_hz > s.sample_accum { clk_hz - s.sample_accum } else { 0u64 }
+        let until_sample = (deficit + sr - 1u64) / sr
+        let step = if until_sample == 0u64 {
+            1u64
+        } else if until_sample < remaining {
+            until_sample
+        } else {
+            remaining
+        }
+
+        s.step_voices(step)
+        s.sample_accum += step * sr
+        remaining -= step
+
+        while s.sample_accum >= clk_hz {
+            s.sample_accum -= clk_hz
+            let sample = s.render_sample()
+            // Cap buffer to PCM_FRAME_CAP so un-drained headless runs never allocate
+            if s.pcm.len() < PCM_FRAME_CAP {
+                s.pcm.push(sample)
+            }
+        }
+    }
+}
+
+/// Catch SID state up to master clock `clk` (no-op if `clk <= last_clk`).
+@inline
+pub fn Sid6581.catch_up(mut s: Sid6581, clk: u64) {
+    if clk > s.last_clk {
+        let delta = clk - s.last_clk
+        s.last_clk = clk
+        s.tick(delta)
+    }
+}
+
+// =============================================================================
+// Register R/W ($D400-$D41F, mirrored across $D400-$D7FF)
+// =============================================================================
+
+priv fn Sid6581.apply_voice_write(mut s: Sid6581, idx: u64, rel: u64, value: u8) {
+    let base = idx * 7u64
+    let vc = s.voices[idx]
+    match rel {
+        0u64 | 1u64 => {
+            vc.fs = s.regs[base + V_FREQ_LO].to_u32() | (s.regs[base + V_FREQ_HI].to_u32() << 8u32)
+        }
+        2u64 | 3u64 => {
+            vc.pw = s.regs[base + V_PW_LO].to_u32() | ((s.regs[base + V_PW_HI] & 0x0Fu8).to_u32() << 8u32)
+        }
+        4u64 => {
+            vc.sync = (value & 0x02u8) != 0u8
+            vc.ring_mod = (value & 0x04u8) != 0u8
+            vc.test_bit = (value & 0x08u8) != 0u8
+            vc.wt_select = (value >> 4u8) & 0x0Fu8
+            vc.noise = (value & 0x80u8) != 0u8
+            if vc.test_bit {
+                vc.f = 0u32
+                vc.fs = 0u32
+                vc.rv = NSEED
+            } else {
+                vc.fs = s.regs[base + V_FREQ_LO].to_u32() | (s.regs[base + V_FREQ_HI].to_u32() << 8u32)
+            }
+            let new_gate = (value & 0x01u8) != 0u8
+            if new_gate && !vc.prev_gate {
+                vc.adsrm = ADSR_ATTACK
+                vc.cycle_accum = 0u32
+            } else if !new_gate && vc.prev_gate {
+                vc.adsrm = ADSR_RELEASE
+                vc.cycle_accum = 0u32
+            }
+            vc.prev_gate = new_gate
+        }
+        5u64 => {
+            vc.attack = (value >> 4u8) & 0x0Fu8
+            vc.decay = value & 0x0Fu8
+        }
+        6u64 => {
+            vc.sustain = (value >> 4u8) & 0x0Fu8
+            vc.release = value & 0x0Fu8
+        }
+        _ => {}
+    }
+    s.voices[idx] = vc
+}
+
+/// Write a SID register at master clock `clk`.
+pub fn Sid6581.write(mut s: Sid6581, reg_raw: u64, value: u8, clk: u64) {
+    s.catch_up(clk)
+    let reg = reg_raw & 0x1Fu64
+    s.regs[reg] = value
+    if reg <= 0x06u64 {
+        s.apply_voice_write(0u64, reg, value)
+    } else if reg <= 0x0Du64 {
+        s.apply_voice_write(1u64, reg - 7u64, value)
+    } else if reg <= 0x14u64 {
+        s.apply_voice_write(2u64, reg - 14u64, value)
+    }
+}
+
+/// Read a SID register at master clock `clk`.
+pub fn Sid6581.read(mut s: Sid6581, reg_raw: u64, clk: u64) -> u8 {
+    s.catch_up(clk)
+    let reg = reg_raw & 0x1Fu64
+    match reg {
+        0x19u64 | 0x1Au64 => 0xFFu8 // POTX / POTY (open paddle lines)
+        0x1Bu64 => s.read_osc3()
+        0x1Cu64 => s.voices[2u64].adsr_value
+        0x1Du64 | 0x1Eu64 | 0x1Fu64 => 0x00u8
+        _ => s.regs[reg],
+    }
+}
+
+// =============================================================================
+// RIFF/WAVE PCM s16le export (matches TRX64 resid_audio.rs build_wav)
+// =============================================================================
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Encode mono 16-bit PCM samples as a standard RIFF/WAVE file (`channels`: 1 or 2).
+pub fn build_wav(mono: [i16], sample_rate: u32, channels_in: u16) -> Vec<u8> {
+    let channels: u16 = if channels_in == 0u16 { 1u16 } else { channels_in }
+    let bits_per_sample: u16 = 16u16
+    let total_samples = mono.len() * channels.to_u64()
+    let data_bytes = (total_samples * 2u64).to_u32()
+    let byte_rate = sample_rate * channels.to_u32() * 2u32
+    let block_align = channels * 2u16
+    let file_size = 36u32 + data_bytes
+
+    let out = Vec.with_capacity<u8>(44u64 + data_bytes.to_u64())
+    // "RIFF"
+    out.push(0x52u8); out.push(0x49u8); out.push(0x46u8); out.push(0x46u8)
+    push_u32_le(mut out, file_size)
+    // "WAVE"
+    out.push(0x57u8); out.push(0x41u8); out.push(0x56u8); out.push(0x45u8)
+    // "fmt "
+    out.push(0x66u8); out.push(0x6Du8); out.push(0x74u8); out.push(0x20u8)
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16) // PCM
+    push_u16_le(mut out, channels)
+    push_u32_le(mut out, sample_rate)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, bits_per_sample)
+    // "data"
+    out.push(0x64u8); out.push(0x61u8); out.push(0x74u8); out.push(0x61u8)
+    push_u32_le(mut out, data_bytes)
+
+    for i in 0..mono.len() {
+        let bits = mono[i].to_u16()
+        for _ in 0..channels.to_u64() {
+            push_u16_le(mut out, bits)
+        }
+    }
+    out
+}

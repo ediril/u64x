@@ -43,7 +43,7 @@ pub trait CpuBus {
     fn vic_irq_line(b: Self) -> bool;
 
     /// True once per RESTORE key press edge at `clk`.
-    fn restore_nmi_press(b: Self, clk: u64) -> bool;
+    fn restore_nmi_press(mut b: Self, clk: u64) -> bool;
 
     /// Host callback invoked during `IK_RESET` dispatch.
     fn cpu_reset(mut b: Self) -> ();
