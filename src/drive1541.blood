@@ -148,17 +148,22 @@ impl u64x.bus.CpuBus for Drive1541Bus {
     fn on_interrupt(mut _b: Self, _vector: u16, _clk: u64) -> () {}
 }
 
-/// Observable 1541 drive front-panel state (LED, motor, and current track 1..42).
+// Emulated-frame hold window (~120 ms PAL, ~10 ms wall time in warp) bridging
+// 1541 head-settle pauses between track steps and sector reads during auto-warp.
+const TRANSFER_HOLD_FRAMES: u8 = 6u8
+
+/// Observable 1541 drive front-panel state (LED, motor, active transfer, track 1..42).
 @derive(Copy, Eq)
 pub struct DriveActivity {
     pub active: bool,
     pub led_on: bool,
     pub motor_on: bool,
+    pub transferring: bool,
     pub track: u8,
 }
 
 pub fn DriveActivity.idle() -> DriveActivity {
-    DriveActivity { active: false, led_on: false, motor_on: false, track: 0u8 }
+    DriveActivity { active: false, led_on: false, motor_on: false, transferring: false, track: 0u8 }
 }
 
 /// Complete Commodore 1541 floppy disk drive (Unit 8).
@@ -172,6 +177,8 @@ pub struct Drive1541 {
     pub sync_accum: u32,
     pub sync_factor: u32,
     pub stop_clk: u64,
+    last_io_ops: u64,
+    transfer_hold: u8,
 }
 
 pub fn Drive1541.new() -> Drive1541 {
@@ -185,6 +192,8 @@ pub fn Drive1541.new() -> Drive1541 {
         sync_accum: 0u32,
         sync_factor: PAL_SYNC_FACTOR,
         stop_clk: 0u64,
+        last_io_ops: 0u64,
+        transfer_hold: 0u8,
     }
 }
 
@@ -225,6 +234,8 @@ pub fn Drive1541.reset(mut d: Drive1541) {
     d.c64_clk_ref = 0u64
     d.sync_accum = 0u32
     d.stop_clk = 0u64
+    d.last_io_ops = 0u64
+    d.transfer_hold = 0u8
 
     if d.rom_loaded {
         let lo = d.bus.rom[0x3FFCu64].to_u16()
@@ -249,18 +260,37 @@ pub fn Drive1541.signal_atn(mut d: Drive1541, atn_edge: u8) {
     }
 }
 
-/// Query observable 1541 front-panel activity (red LED, spindle motor, current track).
+/// Advance per-frame disk I/O activity tracking (called once per PAL frame).
+/// Detects real head steps, GCR byte reads, and IEC bus transfers without
+/// false-triggering when a fast-loader leaves the motor spinning while idle.
+pub fn Drive1541.update_activity(mut d: Drive1541) {
+    if !d.enabled {
+        d.transfer_hold = 0u8
+        return
+    }
+    let ops = d.bus.rot.io_ops + d.bus.iec.bus_transitions
+    if ops != d.last_io_ops {
+        d.last_io_ops = ops
+        d.transfer_hold = TRANSFER_HOLD_FRAMES
+    } else if d.transfer_hold > 0u8 {
+        d.transfer_hold -= 1u8
+    }
+}
+
+/// Query observable 1541 front-panel activity (LED, spindle motor, active transfer, track).
 pub fn Drive1541.activity(d: Drive1541) -> DriveActivity {
     if !d.enabled {
         return DriveActivity.idle()
     }
     let motor_on = (d.bus.rot.byte_ready_active & u64x.gcr.BRA_MOTOR_ON) != 0u8
     let led_on = (d.bus.via2.via[u64x.via.VIA_PRB] & d.bus.via2.via[u64x.via.VIA_DDRB] & 0x08u8) != 0u8
+    let transferring = d.transfer_hold > 0u8
     let track = (d.bus.rot.current_half_track / 2u32).to_u8()
     DriveActivity {
-        active: motor_on || led_on,
+        active: led_on || transferring,
         led_on,
         motor_on,
+        transferring,
         track,
     }
 }

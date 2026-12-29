@@ -28,6 +28,7 @@ pub struct IecBus {
     pub cpu_port: u8,      // effective pins seen by C64 CIA2 PA bits 6-7
     pub iec_old_atn: u8,   // last ATN level (cpu_bus & 0x10) for edge detect
     pub drive_enabled: bool,
+    pub bus_transitions: u64, // IEC ATN/CLK/DATA line change counter (excludes VIC bank bits)
 }
 
 /// Power-on IEC bus (`iecbus_init`): all lines released high ($FF), drv_port = $85.
@@ -40,6 +41,7 @@ pub fn IecBus.new() -> IecBus {
         cpu_port: 0xFFu8,
         iec_old_atn: 0x10u8,
         drive_enabled: false,
+        bus_transitions: 0u64,
     }
 }
 
@@ -52,6 +54,7 @@ pub fn IecBus.reset(mut bus: IecBus) {
     bus.cpu_port = 0xFFu8
     bus.iec_old_atn = 0x10u8
     bus.drive_enabled = en
+    bus.bus_transitions = 0u64
 }
 
 /// VICE `iec_update_cpu_bus` (c64iec.c:121-124): `data` = inverted CIA2 PA (`~PA`).
@@ -87,9 +90,13 @@ pub fn IecBus.recompute_drv_bus(mut bus: IecBus) {
 @overflow(wrap)
 @inline
 pub fn IecBus.drive_store_pb(mut bus: IecBus, pb_out: u8) {
+    let prev = bus.drv_bus & 0xC0u8
     bus.drv_data = ~pb_out
     bus.recompute_drv_bus()
     bus.update_ports()
+    if (bus.drv_bus & 0xC0u8) != prev {
+        bus.bus_transitions += 1u64
+    }
 }
 
 /// C64 CIA2 `$DD00` write (`iecbus_cpu_write_conf1`, iecbus.c:237-287).
@@ -98,8 +105,12 @@ pub fn IecBus.drive_store_pb(mut bus: IecBus, pb_out: u8) {
 @overflow(wrap)
 @inline
 pub fn IecBus.cpu_write_pa(mut bus: IecBus, pa_out: u8) -> u8 {
+    let prev = bus.cpu_bus & 0xD0u8
     let inv_pa = ~pa_out
     bus.update_cpu_bus(inv_pa)
+    if (bus.cpu_bus & 0xD0u8) != prev {
+        bus.bus_transitions += 1u64
+    }
 
     let edge = ATN_EDGE_NONE
     let new_atn = bus.cpu_bus & 0x10u8

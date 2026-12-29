@@ -28,9 +28,9 @@ const MUTED_R: u8 = 166u8
 const MUTED_G: u8 = 172u8
 const MUTED_B: u8 = 204u8
 
-const LED_RED_R: u8 = 238u8
-const LED_RED_G: u8 = 62u8
-const LED_RED_B: u8 = 52u8
+const LED_GREEN_R: u8 = 72u8
+const LED_GREEN_G: u8 = 224u8
+const LED_GREEN_B: u8 = 96u8
 
 const LED_AMBER_R: u8 = 232u8
 const LED_AMBER_G: u8 = 168u8
@@ -195,8 +195,8 @@ priv fn draw_drive_badge(mut rgba: [u8], char_rom: [u8], drive_act: u64x.drive.D
     let py: u64 = FB_H - ph - 10u64
     draw_panel(mut rgba, px, py, pw, ph)
 
-    if drive_act.led_on {
-        draw_led_dot(mut rgba, px + 7u64, py + 6u64, LED_RED_R, LED_RED_G, LED_RED_B)
+    if drive_act.led_on || drive_act.transferring {
+        draw_led_dot(mut rgba, px + 7u64, py + 6u64, LED_GREEN_R, LED_GREEN_G, LED_GREEN_B)
     } else {
         draw_led_dot(mut rgba, px + 7u64, py + 6u64, LED_AMBER_R, LED_AMBER_G, LED_AMBER_B)
     }

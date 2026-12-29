@@ -319,6 +319,7 @@ pub struct Rotation {
     pub attach_clk: u64,
     pub detach_clk: u64,
     pub read_only: bool,
+    pub io_ops: u64, // increments on head steps and GCR byte reads
 }
 
 pub fn Rotation.new() -> Rotation {
@@ -342,6 +343,7 @@ pub fn Rotation.new() -> Rotation {
         attach_clk: 0u64,
         detach_clk: 0u64,
         read_only: false,
+        io_ops: 0u64,
     }
 }
 
@@ -361,6 +363,7 @@ pub fn Rotation.reset(mut r: Rotation) {
     r.byte_ready_level = 0u8
     r.attach_clk = 0u64
     r.detach_clk = 0u64
+    r.io_ops = 0u64
     r.set_half_track(36u32)
 }
 
@@ -399,6 +402,7 @@ pub fn Rotation.set_half_track(mut r: Rotation, num_in: u32) {
 pub fn Rotation.move_head(mut r: Rotation, step: i32) {
     let next = r.current_half_track.to_i32() + step
     let clamped: u32 = if next < 2i32 { 2u32 } else { next.to_u32() }
+    r.io_ops += 1u64
     r.set_half_track(clamped)
 }
 
@@ -546,6 +550,7 @@ pub fn Rotation.sync_found(r: Rotation) -> u8 {
 /// Advance rotation and latch `GCR_read` for VIA2 PRA read (`rotation_byte_read`).
 @overflow(wrap)
 pub fn Rotation.byte_read(mut r: Rotation, clk: u64) {
+    r.io_ops += 1u64
     if r.attach_clk != 0u64 {
         if (clk - r.attach_clk) < DRIVE_ATTACH_DELAY {
             r.gcr_read = 0u8

@@ -49,18 +49,24 @@ test "OSD controls overlay composites centered panel with border and text" {
     assert rgba[hdr_px] == TEXT_R
 }
 
-test "OSD 1541 drive activity badge draws red LED when active and hides when idle" {
+test "OSD 1541 drive activity badge draws green LED when active and hides when idle" {
     let char_rom = Vec.filled<u8>(u64x.bus.CHARGEN_ROM_SIZE, 0u8)
     let osd = OsdState.new("")
-    let active = u64x.drive.DriveActivity { active: true, led_on: true, motor_on: true, track: 28u8 }
+    let active = u64x.drive.DriveActivity {
+        active: true,
+        led_on: true,
+        motor_on: true,
+        transferring: true,
+        track: 28u8,
+    }
 
     let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
     render(mut rgba, char_rom, osd, 1u8, false, active)
     // Bottom-right 66x18 badge at x=308, y=244; LED dot center at (317, 252)
     let led_off = (252u64 * FB_W + 317u64) * 4u64
-    assert rgba[led_off] == LED_RED_R
-    assert rgba[led_off + 1u64] == LED_RED_G
-    assert rgba[led_off + 2u64] == LED_RED_B
+    assert rgba[led_off] == LED_GREEN_R
+    assert rgba[led_off + 1u64] == LED_GREEN_G
+    assert rgba[led_off + 2u64] == LED_GREEN_B
 
     // Idle drive renders nothing in the bottom-right corner
     let rgba_idle = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)

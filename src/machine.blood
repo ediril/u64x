@@ -52,6 +52,7 @@ pub fn C64Machine.run_cycles(mut m: C64Machine, cycles: u64) -> u64x.cpu.JamStat
     m.bus.sid.catch_up(m.cpu.clk)
     if m.bus.drive.enabled {
         m.bus.drive.catch_up(m.cpu.clk)
+        m.bus.drive.update_activity()
     }
     .Ok
 }
@@ -69,6 +70,7 @@ pub fn C64Machine.run_frame(mut m: C64Machine) -> u64x.cpu.JamStatus {
     m.bus.sid.catch_up(m.cpu.clk)
     if m.bus.drive.enabled {
         m.bus.drive.catch_up(m.cpu.clk)
+        m.bus.drive.update_activity()
     }
     .Ok
 }

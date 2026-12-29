@@ -122,3 +122,44 @@ test "1541 drive CPU breaks out of BVC loop when VIA2 byte-ready sets V flag" {
     assert d.cpu.reg_pc == 0xC008u16
     assert d.bus.ram[0u64] != 0u8
 }
+
+test "1541 activity detects real disk I/O and ignores idle spinning motor or VIC bank switches" {
+    let d = Drive1541.new()
+    let rom = Vec.filled<u8>(DRIVE_ROM_SIZE, 0xEAu8)
+    d.load_rom(rom)?
+    let d64 = Vec.filled<u8>(174848u64, 0u8)
+    d.attach_d64(d64)?
+    d.reset()
+
+    // Idle at reset
+    d.update_activity()
+    assert !d.activity().transferring
+    assert !d.activity().active
+
+    // Head step triggers transferring + active
+    d.bus.rot.move_head(2i32)
+    d.update_activity()
+    assert d.activity().transferring
+    assert d.activity().active
+
+    // Leaving motor spinning while idle (fast-loader behavior) must let transferring expire
+    d.bus.rot.byte_ready_active = u64x.gcr.BRA_MOTOR_ON
+    for _ in 0..8u64 {
+        d.update_activity()
+    }
+    assert !d.activity().transferring
+    assert !d.activity().active
+
+    // C64 VIC-II bank switch on CIA2 $DD00 bits 0-1 (IEC bits 3-5 unchanged) must not trigger warp
+    let _ = d.bus.iec.cpu_write_pa(0x03u8)
+    d.update_activity()
+    assert !d.activity().transferring
+    let _ = d.bus.iec.cpu_write_pa(0x02u8)
+    d.update_activity()
+    assert !d.activity().transferring
+
+    // Real IEC ATN assertion (bit 3 changes) triggers transferring immediately
+    let _ = d.bus.iec.cpu_write_pa(0x0Au8)
+    d.update_activity()
+    assert d.activity().transferring
+}

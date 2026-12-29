@@ -17,6 +17,7 @@ static id g_mi_joy2 = nil;
 static id g_mi_joy1 = nil;
 static id g_mi_joy_off = nil;
 static id g_mi_warp = nil;
+static id g_mi_auto_warp = nil;
 static id g_mi_help = nil;
 static uint8_t g_icon_rgba[256 * 256 * 4];
 
@@ -157,7 +158,9 @@ static void u64x_setup_macos_menu(void) {
     id mach_item = u64x_make_menu_item("Machine", nil, NULL, "", 0ULL, 0);
     id mach_menu = u64x_make_submenu("Machine");
     g_mi_warp = u64x_make_menu_item("Warp Speed", g_menu_target, act, "w", CMD, 6);
+    g_mi_auto_warp = u64x_make_menu_item("Auto-Warp on Disk Load", g_menu_target, act, "", 0ULL, 14);
     u64x_menu_add(mach_menu, g_mi_warp);
+    u64x_menu_add(mach_menu, g_mi_auto_warp);
     u64x_menu_add_sep(mach_menu);
     u64x_menu_add(mach_menu, u64x_make_menu_item("Restore (NMI)", g_menu_target, act, "\x08", CMD, 7));
     u64x_menu_add(mach_menu, u64x_make_menu_item("Hardware Reset", g_menu_target, act, "r", CMD, 5));
@@ -491,7 +494,7 @@ int32_t u64x_sdl_init(const char *title, int32_t width, int32_t height, int32_t 
     return 0;
 }
 
-void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t show_help) {
+void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32_t show_help) {
 #if defined(__APPLE__)
     SEL set_state = sel_registerName("setState:");
     if (g_mi_joy2 != nil) {
@@ -506,12 +509,16 @@ void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t show_help) {
     if (g_mi_warp != nil) {
         ((void (*)(id, SEL, long))objc_msgSend)(g_mi_warp, set_state, warp != 0 ? 1L : 0L);
     }
+    if (g_mi_auto_warp != nil) {
+        ((void (*)(id, SEL, long))objc_msgSend)(g_mi_auto_warp, set_state, auto_warp != 0 ? 1L : 0L);
+    }
     if (g_mi_help != nil) {
         ((void (*)(id, SEL, long))objc_msgSend)(g_mi_help, set_state, show_help != 0 ? 1L : 0L);
     }
 #else
     (void)joy_mode;
     (void)warp;
+    (void)auto_warp;
     (void)show_help;
 #endif
 }
