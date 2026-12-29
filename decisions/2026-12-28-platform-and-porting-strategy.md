@@ -17,18 +17,19 @@
 
 3. **Defer `UE2-C64U-Emulator` RISC-V firmware host layer.**
    - Do **not** port [`Jondalar/UE2-C64U-Emulator`](https://github.com/Jondalar/UE2-C64U-Emulator)'s `rv32` RISC-V CPU and board peripheral stack (`ue2-core`: flash, SD, USB, Wi-Fi, Ethernet RMII, Ultimate OS menu overlay) up front.
-   - **Why:** Our goal is to run and develop C64, C64 Ultimate, and Ultimate X software—not to emulate the Ultimate board's management SoC just to draw BIOS menus. `TRX64` already exposes the C64 + Ultimate hardware extensions (REU, UCI, turbo, audio/palette hooks). We can revisit the `UE2` firmware host layer only if real software requires the unmodified Ultimate OS firmware.
+   - **Why:** Our goal is to run and develop C64 Ultimate software (in Standard and X mode)—not to emulate the Ultimate board's management SoC just to draw BIOS menus. `TRX64` already exposes the C64 + Ultimate hardware extensions (REU, UCI, turbo, audio/palette hooks). We can revisit the `UE2` firmware host layer only if real software requires the unmodified Ultimate OS firmware.
 
 4. **License and copyrighted ROM policy.**
    - License `u64x` under **GPL-3.0-or-later**, preserving upstream copyright and attribution notices from `TRX64` (`GPL-3.0-or-later`) and `VICE` (`GPL-2.0-or-later`).
    - Copyrighted Commodore ROM images (BASIC, KERNAL, CHARGEN, drive ROMs) and commercial media are **never** committed to this repository; they are loaded from user-supplied local paths at runtime and test time.
 
-5. **Machine profiles and Ultimate X design rules.**
-   - Support three profiles sharing one deterministic hardware core:
-     1. **C64** — cycle-accurate stock Commodore 64 reference.
-     2. **C64 Ultimate** — stock C64 plus Ultimate hardware capabilities used by software (turbo up to 64 MHz, REU, runtime-programmable 16-color palette, Ultimate Audio, UCI).
-     3. **Ultimate X** — opt-in experimental extensions layered on top of Ultimate mode.
-   - **Graceful degradation is mandatory for X mode:** a single PRG runs identically in gameplay, game state, and save files on both stock C64 Ultimate and Ultimate X. Every X-mode addition must obey six rules:
+5. **Modes, naming, and X-mode design rules.**
+   - **Guiding principle:** *Preserve the constraints that inspire creativity. Remove the ones that merely cause inconvenience.*
+   - **Repository and CLI:** `u64x`.
+   - **Modes:** Two user-facing modes sharing one deterministic hardware core:
+     - **Standard mode** — faithful C64 Ultimate emulation (cycle-accurate stock C64 core plus Ultimate hardware capabilities used by software: turbo up to 64 MHz, REU, runtime-programmable 16-color palette, Ultimate Audio, UCI).
+     - **X mode** — optional enhancements with graceful fallback layered on top of Standard mode.
+   - **Graceful degradation is mandatory for X mode:** a single PRG runs identically in gameplay, game state, and save files in both Standard mode (and on real C64 Ultimate hardware) and X mode. Every X-mode addition must obey six rules:
      1. Standard mode remains faithful to C64 Ultimate hardware.
      2. X mode is opt-in.
      3. Every enhanced feature has a defined fallback.
