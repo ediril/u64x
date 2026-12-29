@@ -1,4 +1,4 @@
-# ultimate-emu
+# u64x
 
 A cycle-accurate Commodore 64, C64 Ultimate, and experimental **Ultimate X** emulator written in [Blood](https://github.com/anomalyco/blood), ported incrementally from [`Jondalar/TRX64`](https://github.com/Jondalar/TRX64) (itself a source-faithful Rust port of [VICE](https://vice-emu.sourceforge.io/)).
 

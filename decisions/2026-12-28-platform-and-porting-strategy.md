@@ -6,7 +6,7 @@
 ## Decisions
 
 1. **Implementation language: Blood (`anomalyco/blood`).**
-   - Build `ultimate-emu` in Blood on Apple Silicon macOS (macOS 15+, currently v0.0.26 pre-alpha).
+   - Build `u64x` in Blood on Apple Silicon macOS (macOS 15+, currently v0.0.26 pre-alpha).
    - **Why:** Blood combines no-GC native LLVM compilation, a WebAssembly target (aligning with future browser playability), explicit capability effects (`needs`/`provide` with no hidden globals—a strong fit for deterministic, headless-testable emulation), and sub-second incremental checks (`blood check` / `blood test`) suited to agent-driven differential testing. As a hobby project, gaining real-world experience with a new systems language is an explicit goal alongside building the emulator.
    - **Boundary / gate:** Because Blood is pre-alpha with no pre-1.0 backward-compatibility guarantee, Milestone 0 validates the toolchain, fixed-width arithmetic/bit-ops ergonomics, inner-loop cycle throughput (checking whether 64 MHz Ultimate turbo is feasible), and macOS audio/framebuffer or C FFI options before committing the full architecture.
 
@@ -20,7 +20,7 @@
    - **Why:** Our goal is to run and develop C64, C64 Ultimate, and Ultimate X software—not to emulate the Ultimate board's management SoC just to draw BIOS menus. `TRX64` already exposes the C64 + Ultimate hardware extensions (REU, UCI, turbo, audio/palette hooks). We can revisit the `UE2` firmware host layer only if real software requires the unmodified Ultimate OS firmware.
 
 4. **License and copyrighted ROM policy.**
-   - License `ultimate-emu` under **GPL-3.0-or-later**, preserving upstream copyright and attribution notices from `TRX64` (`GPL-3.0-or-later`) and `VICE` (`GPL-2.0-or-later`).
+   - License `u64x` under **GPL-3.0-or-later**, preserving upstream copyright and attribution notices from `TRX64` (`GPL-3.0-or-later`) and `VICE` (`GPL-2.0-or-later`).
    - Copyrighted Commodore ROM images (BASIC, KERNAL, CHARGEN, drive ROMs) and commercial media are **never** committed to this repository; they are loaded from user-supplied local paths at runtime and test time.
 
 5. **Machine profiles and Ultimate X design rules.**

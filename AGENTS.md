@@ -1,4 +1,4 @@
-# ultimate-emu
+# u64x
 
 ## Design And Implementation
 
@@ -226,3 +226,9 @@
   `research/` holds reports informing open work. Create them when needed.
 - `social/` holds public-facing post drafts and demo narration.
 - Keep `README.md` current, with no stale or unsupported claims.
+
+## Public Repository
+
+- The repository is public (`github.com/ediril/u64x`). Never commit secrets,
+  credentials, personal local paths, copyrighted Commodore ROM images, or
+  commercial media; keep docs and commit messages public-ready.
