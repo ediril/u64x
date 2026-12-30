@@ -62,8 +62,10 @@ pub fn sprite_enable(_mask: u8) {}
 pub fn sprite_expand(_x_mask: u8, _y_mask: u8) {}
 pub fn sprite_collisions() -> u8 { 0u8 }
 
-// Minimal SID sound effect trigger (Voice 1)
+// Minimal SID sound effect triggers (Voice 1 / Voice 2)
 pub fn sfx_beep(_freq_hi: u8, _wave: u8) {}
+pub fn sfx_laser() {}
+pub fn sfx_explode() {}
 
 // Ultimate X capability probe & presentation-layer enhancements (UCI Target $58)
 pub fn xmode_probe() -> bool { false }

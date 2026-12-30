@@ -43,7 +43,9 @@ Games import `std64` (defined in `std64/src/std64.blood`). During `blood check` 
 
 | Function | Behavior on 6502 |
 | --- | --- |
-| `sfx_beep(freq_hi: u8, wave: u8)` | Triggers a quick Voice 1 note (`$D400–$D406`) with fast attack and medium decay (e.g. `wave = 0x20` sawtooth, `0x10` triangle, `0x40` pulse). |
+| `sfx_beep(freq_hi: u8, wave: u8)` | Triggers a Voice 1 note (`$D400–$D406`, 50% pulse width set on `$D403=$08`) with fast attack and medium decay (e.g. `wave = 0x20` sawtooth, `0x10` triangle, `0x40` pulse). |
+| `sfx_laser()` | Plays a crisp sci-fi laser pulse on SID Voice 2 (`$D407–$D40D`). |
+| `sfx_explode()` | Plays a booming low-frequency noise explosion on SID Voice 3 (`$D40E–$D414`). |
 
 ## Ultimate X Presentation Enhancements (UCI Target `$58`)
 

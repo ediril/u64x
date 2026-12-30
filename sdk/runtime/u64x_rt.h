@@ -206,12 +206,39 @@ static inline uint8_t std64_sprite_collisions(void) {
 }
 
 static void std64_sfx_beep(uint8_t freq_hi, uint8_t wave) {
-    U64X_MMIO(0xD404u) = 0x00u; /* gate off */
+    U64X_MMIO(0xD418u) = 0x0Fu; /* master volume max */
+    U64X_MMIO(0xD404u) = 0x00u; /* gate off to retrigger ADSR */
     U64X_MMIO(0xD400u) = 0x00u;
     U64X_MMIO(0xD401u) = freq_hi;
+    U64X_MMIO(0xD402u) = 0x00u;
+    U64X_MMIO(0xD403u) = 0x08u; /* 50% pulse width (PW=0 silences pulse wave!) */
     U64X_MMIO(0xD405u) = 0x08u; /* fast attack, medium decay */
-    U64X_MMIO(0xD406u) = 0x00u; /* sustain 0, quick release */
+    U64X_MMIO(0xD406u) = 0x00u; /* sustain 0, crisp decay */
     U64X_MMIO(0xD404u) = (uint8_t)(wave | 0x01u); /* gate on */
+}
+
+/* Crisp laser pew on SID Voice 2 (pulse 50% duty, short punchy decay) */
+static void std64_sfx_laser(void) {
+    U64X_MMIO(0xD418u) = 0x0Fu;
+    U64X_MMIO(0xD40Bu) = 0x00u; /* Voice 2 gate off */
+    U64X_MMIO(0xD407u) = 0x00u;
+    U64X_MMIO(0xD408u) = 0x48u; /* high sci-fi laser pitch */
+    U64X_MMIO(0xD409u) = 0x00u;
+    U64X_MMIO(0xD40Au) = 0x06u; /* bright narrow pulse width */
+    U64X_MMIO(0xD40Cu) = 0x06u; /* instant attack, snappy decay */
+    U64X_MMIO(0xD40Du) = 0x00u;
+    U64X_MMIO(0xD40Bu) = 0x41u; /* pulse + gate on */
+}
+
+/* Booming noise explosion on SID Voice 3 */
+static void std64_sfx_explode(void) {
+    U64X_MMIO(0xD418u) = 0x0Fu;
+    U64X_MMIO(0xD412u) = 0x00u; /* Voice 3 gate off */
+    U64X_MMIO(0xD40Eu) = 0x00u;
+    U64X_MMIO(0xD40Fu) = 0x0Eu; /* deep low-frequency noise rumble */
+    U64X_MMIO(0xD413u) = 0x0Bu; /* instant attack, long boom decay */
+    U64X_MMIO(0xD414u) = 0x08u; /* sustain 0, long tail release */
+    U64X_MMIO(0xD412u) = 0x81u; /* noise waveform + gate on */
 }
 
 /* --- Clean-room UCI Target $58 ('X') protocol helpers --- */

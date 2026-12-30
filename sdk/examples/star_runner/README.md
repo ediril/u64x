@@ -5,7 +5,7 @@ A minimal playable game written in valid [Blood](https://github.com/anomalyco/bl
 ## What It Demonstrates
 
 - **2-frame animated spaceship sprite** with plasma laser cannon (Sprite 2) controlled via Port 2 joystick or keyboard (`WASD` / Arrow keys + Fire).
-- **Collectible/target gem** that scores on ship collection or laser hit, updating the HUD (`SCORE:00`) with SID Voice 1 sound effects.
+- **Target jewel:** shoot it with your laser to score (`SCORE:00`) and hear a SID chime — crashing your ship directly into it triggers a 2-frame fireball explosion, border flash, SID noise boom, and respawn.
 - **Single-PRG graceful fallback (`std64.xmode_probe()`):**
   - **C64 / Standard Ultimate (`STD`):** 16-color palette, 63-byte single-color sprites, solid blue C64 character arena frame.
   - **Ultimate X (`ULX`):** 32-color palette, `24×21` 3-color hires spaceship (2 frames), `16×21` 7-color multicolor jewel, and `8×8` 4-color beveled steel tile border.
