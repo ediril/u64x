@@ -1,0 +1,1134 @@
+// u64x SDK — Restricted Blood-subset to clean C99 transpiler (MIT License).
+//
+// Assumes input is valid Blood (validated by `blood check` against `sdk/std64`).
+// Emits inspectable, standard C99 targeting `sdk/runtime/u64x_rt.h` (Oscar64 /
+// replaceable 6502 C backends) with file:line:col diagnostics for constructs
+// outside the documented 6502 subset (`sdk/SUBSET.md`).
+
+namespace u64x_sdk.transpile
+
+pub struct TranspileError {
+    pub file: str,
+    pub line: u32,
+    pub col: u32,
+    pub message: str,
+}
+
+priv struct TypeSpec {
+    c_base: str,     // e.g. "uint8_t", "Player", "const uint8_t *"
+    arr_len: str,    // empty unless fixed-size array `[T; N]`
+    is_slice: bool,  // true for `[u8]`
+}
+
+priv struct Parser {
+    file: str,
+    toks: Vec<u64x_sdk.lexer.Token>,
+    pos: u64,
+    // Collected output sections
+    types_out: Vec<u8>,
+    consts_out: Vec<u8>,
+    protos_out: Vec<u8>,
+    funcs_out: Vec<u8>,
+    // Known declarations (for type inference & enum/struct resolution)
+    struct_names: Vec<str>,
+    enum_names: Vec<str>,
+    fn_names: Vec<str>,
+    fn_ret_types: Vec<str>,
+    // Per-function scope
+    mut_params: Vec<str>,
+    array_locals: Vec<str>,
+    local_names: Vec<str>,
+    local_types: Vec<str>,
+}
+
+priv fn push_s(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn push_indent(mut out: Vec<u8>, level: u32) {
+    for _ in 0..level {
+        push_s(mut out, "    ")
+    }
+}
+
+priv fn contains_str(list: [str], name: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == name { return true }
+    }
+    false
+}
+
+priv fn lookup_str(keys: [str], vals: [str], key: str) -> str {
+    for i in 0..keys.len() {
+        if keys[i] == key { return vals[i].clone() }
+    }
+    ""
+}
+
+priv fn Parser.cur(p: Parser) -> u64x_sdk.lexer.Token {
+    if p.pos < p.toks.len() {
+        let t = p.toks[p.pos]
+        u64x_sdk.lexer.Token { kind: t.kind, text: t.text.clone(), line: t.line, col: t.col }
+    } else {
+        u64x_sdk.lexer.Token { kind: .Eof, text: "", line: 1u32, col: 1u32 }
+    }
+}
+
+priv fn Parser.fail_here(p: Parser, msg: str) -> TranspileError {
+    let t = p.cur()
+    TranspileError { file: p.file.clone(), line: t.line, col: t.col, message: msg.clone() }
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    let t = p.cur()
+    t.kind is .Ident && t.text == kw
+}
+
+priv fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect_ident(mut p: Parser, what: str) -> str fails { TranspileError } {
+    let t = p.cur()
+    if !(t.kind is .Ident) {
+        fail p.fail_here("expected ${what}, got '${t.text}'")
+    }
+    p.pos += 1u64
+    t.text
+}
+
+priv fn Parser.expect_kind(mut p: Parser, want: u64x_sdk.lexer.TokKind, desc: str) fails { TranspileError } {
+    let t = p.cur()
+    let ok = match want {
+        .LParen => t.kind is .LParen
+        .RParen => t.kind is .RParen
+        .LBrace => t.kind is .LBrace
+        .RBrace => t.kind is .RBrace
+        .LBracket => t.kind is .LBracket
+        .RBracket => t.kind is .RBracket
+        .Colon => t.kind is .Colon
+        .Semi => t.kind is .Semi
+        .Comma => t.kind is .Comma
+        .Assign => t.kind is .Assign
+        .Arrow => t.kind is .Arrow
+        .FatArrow => t.kind is .FatArrow
+        .DotDot => t.kind is .DotDot
+        .Dot => t.kind is .Dot
+        _ => false
+    }
+    if !ok {
+        fail p.fail_here("expected ${desc}, got '${t.text}'")
+    }
+    p.pos += 1u64
+}
+
+priv fn map_scalar_type(name: str) -> str {
+    if name == "bool" { "bool" }
+    else if name == "u8" { "uint8_t" }
+    else if name == "i8" { "int8_t" }
+    else if name == "u16" { "uint16_t" }
+    else if name == "i16" { "int16_t" }
+    else if name == "u32" { "uint32_t" }
+    else if name == "i32" { "int32_t" }
+    else { "" }
+}
+
+priv fn is_unsupported_type(name: str) -> bool {
+    name == "Vec" || name == "str" || name == "String" || name == "Bytes"
+        || name == "f32" || name == "f64" || name == "u64" || name == "i64"
+        || name == "Option" || name == "Result" || name == "Map" || name == "Set"
+}
+
+priv fn Parser.parse_type(mut p: Parser) -> TypeSpec fails { TranspileError } {
+    let t = p.cur()
+    if t.kind is .LBracket {
+        p.pos += 1u64
+        let inner = p.parse_type()?
+        if inner.arr_len.len() > 0u64 {
+            fail p.fail_here("nested fixed arrays are not supported in Milestone 0 subset")
+        }
+        if p.cur().kind is .Semi {
+            p.pos += 1u64
+            let len_tok = p.cur()
+            if !(len_tok.kind is .IntLit) && !(len_tok.kind is .Ident) {
+                fail p.fail_here("expected array length, got '${len_tok.text}'")
+            }
+            let len_c = if len_tok.kind is .IntLit {
+                let (lit_c, _) = format_int_literal(len_tok.text, p.file, len_tok.line, len_tok.col)?
+                lit_c
+            } else {
+                len_tok.text.clone()
+            }
+            p.pos += 1u64
+            p.expect_kind(.RBracket, "']'")?
+            return TypeSpec { c_base: inner.c_base, arr_len: len_c, is_slice: false }
+        }
+        p.expect_kind(.RBracket, "']'")?
+        return TypeSpec { c_base: "const ${inner.c_base} *", arr_len: "", is_slice: true }
+    }
+    let name = p.expect_ident("type name")?
+    if is_unsupported_type(name) {
+        fail TranspileError {
+            file: p.file.clone(),
+            line: t.line,
+            col: t.col,
+            message: "type '${name}' is outside the 6502 Blood subset (see sdk/SUBSET.md)",
+        }
+    }
+    // Reject generic type args `<...>` cleanly
+    if p.cur().kind is .Lt {
+        fail p.fail_here("generic type arguments are not supported in the 6502 Blood subset")
+    }
+    let mapped = map_scalar_type(name)
+    if mapped.len() > 0u64 {
+        return TypeSpec { c_base: mapped, arr_len: "", is_slice: false }
+    }
+    TypeSpec { c_base: name, arr_len: "", is_slice: false }
+}
+
+priv fn ends_with(s: str, suf: str) -> bool {
+    if s.len() < suf.len() { return false }
+    let off = s.len() - suf.len()
+    for i in 0..suf.len() {
+        if s.byte(off + i) != suf.byte(i) { return false }
+    }
+    true
+}
+
+priv fn strip_suffix_str(s: str, n_drop: u64) -> str {
+    let keep = s.len() - n_drop
+    let out = Vec.with_capacity<u8>(keep)
+    for i in 0..keep { out.push(s.byte(i)) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_digit_char(n: u64) -> u8 {
+    if n < 10u64 { (48u64 + n).to_u8() } else { (65u64 + (n - 10u64)).to_u8() }
+}
+
+priv fn format_u64_hex(val: u64) -> str {
+    if val == 0u64 { return "0x0" }
+    let rev = Vec.with_capacity<u8>(16u64)
+    let v = val
+    while v > 0u64 {
+        rev.push(hex_digit_char(v & 0x0Fu64))
+        v = v >> 4u64
+    }
+    let out = Vec.with_capacity<u8>(rev.len() + 2u64)
+    out.push(48u8); out.push(120u8) // "0x"
+    for i in 0..rev.len() {
+        out.push(rev[rev.len() - 1u64 - i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Convert a Blood integer literal (decimal, 0x, 0b, `_`, type suffix) into C99 + inferred C type.
+priv fn format_int_literal(raw: str, file: str, line: u32, col: u32) -> (str, str) fails { TranspileError } {
+    if ends_with(raw, "u64") || ends_with(raw, "i64") {
+        fail TranspileError { file: file.clone(), line, col, message: "64-bit integer literal '${raw}' is not supported on 6502 (use u8/i8/u16/i16/u32/i32)" }
+    }
+    let c_type: str = ""
+    let is_unsigned = false
+    let body = raw.clone()
+    if ends_with(raw, "u8") { c_type = "uint8_t"; is_unsigned = true; body = strip_suffix_str(raw, 2u64) }
+    else if ends_with(raw, "i8") { c_type = "int8_t"; body = strip_suffix_str(raw, 2u64) }
+    else if ends_with(raw, "u16") { c_type = "uint16_t"; is_unsigned = true; body = strip_suffix_str(raw, 3u64) }
+    else if ends_with(raw, "i16") { c_type = "int16_t"; body = strip_suffix_str(raw, 3u64) }
+    else if ends_with(raw, "u32") { c_type = "uint32_t"; is_unsigned = true; body = strip_suffix_str(raw, 3u64) }
+    else if ends_with(raw, "i32") { c_type = "int32_t"; body = strip_suffix_str(raw, 3u64) }
+
+    // Strip '_' separators
+    let clean_buf = Vec.with_capacity<u8>(body.len())
+    for i in 0..body.len() {
+        let ch = body.byte(i)
+        if ch != 95u8 { clean_buf.push(ch) }
+    }
+    let clean = std.text.from_utf8_lossy(clean_buf)
+
+    // Convert 0b... binary literal to portable C99 hex
+    let lit = if clean.len() >= 2u64 && clean.byte(0u64) == 48u8 && (clean.byte(1u64) == 98u8 || clean.byte(1u64) == 66u8) {
+        let val: u64 = 0u64
+        for i in 2..clean.len() {
+            let b = clean.byte(i)
+            if b != 48u8 && b != 49u8 {
+                fail TranspileError { file: file.clone(), line, col, message: "invalid binary literal '${raw}'" }
+            }
+            val = (val << 1u64) | (b - 48u8).to_u64()
+        }
+        format_u64_hex(val)
+    } else {
+        clean
+    }
+
+    let c_lit = if is_unsigned {
+        if c_type == "uint32_t" { "${lit}UL" } else { "${lit}u" }
+    } else if c_type == "int32_t" {
+        "${lit}L"
+    } else {
+        lit
+    }
+    (c_lit, c_type)
+}
+
+priv fn std64_ret_type(name: str) -> str {
+    if name == "peek" || name == "read_input" || name == "sprite_collisions" { "uint8_t" }
+    else if name == "xmode_probe" { "bool" }
+    else { "void" }
+}
+
+// =============================================================================
+// Expression parser (returns `(c_expr, inferred_c_type)`)
+// =============================================================================
+
+priv fn Parser.parse_expr(mut p: Parser) -> (str, str) fails { TranspileError } {
+    p.parse_or()?
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_and()?
+    while p.cur().kind is .OrOr {
+        p.pos += 1u64
+        let (rhs, _) = p.parse_and()?
+        lhs = "(${lhs} || ${rhs})"
+        ty = "bool"
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_bitor()?
+    while p.cur().kind is .AndAnd {
+        p.pos += 1u64
+        let (rhs, _) = p.parse_bitor()?
+        lhs = "(${lhs} && ${rhs})"
+        ty = "bool"
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_bitor(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_bitxor()?
+    while p.cur().kind is .Pipe {
+        p.pos += 1u64
+        let (rhs, rty) = p.parse_bitxor()?
+        lhs = "(${lhs} | ${rhs})"
+        if ty.len() == 0u64 { ty = rty }
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_bitxor(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_bitand()?
+    while p.cur().kind is .Caret {
+        p.pos += 1u64
+        let (rhs, rty) = p.parse_bitand()?
+        lhs = "(${lhs} ^ ${rhs})"
+        if ty.len() == 0u64 { ty = rty }
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_bitand(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_cmp()?
+    while p.cur().kind is .Amp {
+        p.pos += 1u64
+        let (rhs, rty) = p.parse_cmp()?
+        lhs = "(${lhs} & ${rhs})"
+        if ty.len() == 0u64 { ty = rty }
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_shift()?
+    while true {
+        let op = match p.cur().kind {
+            .EqEq => "=="
+            .NotEq => "!="
+            .Lt => "<"
+            .LtEq => "<="
+            .Gt => ">"
+            .GtEq => ">="
+            _ => ""
+        }
+        if op.len() == 0u64 { break }
+        p.pos += 1u64
+        let (rhs, _) = p.parse_shift()?
+        lhs = "(${lhs} ${op} ${rhs})"
+        ty = "bool"
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_shift(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_add()?
+    while true {
+        let op = match p.cur().kind {
+            .Shl => "<<"
+            .Shr => ">>"
+            _ => ""
+        }
+        if op.len() == 0u64 { break }
+        p.pos += 1u64
+        let (rhs, _) = p.parse_add()?
+        lhs = "(${lhs} ${op} ${rhs})"
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_mul()?
+    while true {
+        let op = match p.cur().kind {
+            .Plus => "+"
+            .Minus => "-"
+            _ => ""
+        }
+        if op.len() == 0u64 { break }
+        p.pos += 1u64
+        let (rhs, rty) = p.parse_mul()?
+        let res_ty = if ty.len() > 0u64 { ty.clone() } else { rty.clone() }
+        // Cast back to target width for narrow unsigned/signed wrapping parity with Blood @overflow(wrap)
+        if res_ty == "uint8_t" || res_ty == "uint16_t" {
+            lhs = "((${res_ty})(${lhs} ${op} ${rhs}))"
+        } else if res_ty == "int8_t" {
+            lhs = "((int8_t)((uint8_t)(${lhs}) ${op} (uint8_t)(${rhs})))"
+        } else if res_ty == "int16_t" {
+            lhs = "((int16_t)((uint16_t)(${lhs}) ${op} (uint16_t)(${rhs})))"
+        } else {
+            lhs = "(${lhs} ${op} ${rhs})"
+        }
+        ty = res_ty
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (lhs, ty) = p.parse_unary()?
+    while true {
+        let op = match p.cur().kind {
+            .Star => "*"
+            .Slash => "/"
+            .Percent => "%"
+            _ => ""
+        }
+        if op.len() == 0u64 { break }
+        p.pos += 1u64
+        let (rhs, rty) = p.parse_unary()?
+        let res_ty = if ty.len() > 0u64 { ty.clone() } else { rty.clone() }
+        lhs = "(${lhs} ${op} ${rhs})"
+        ty = res_ty
+    }
+    (lhs, ty)
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let k = p.cur().kind
+    if k is .Minus {
+        p.pos += 1u64
+        let (e, ty) = p.parse_unary()?
+        if ty == "int8_t" {
+            return ("((int8_t)(-(uint8_t)(${e})))", ty)
+        } else if ty == "int16_t" {
+            return ("((int16_t)(-(uint16_t)(${e})))", ty)
+        }
+        return ("(-(${e}))", ty)
+    }
+    if k is .Bang {
+        p.pos += 1u64
+        let (e, _) = p.parse_unary()?
+        return ("(!(${e}))", "bool")
+    }
+    if k is .Tilde {
+        p.pos += 1u64
+        let (e, ty) = p.parse_unary()?
+        if ty == "uint8_t" || ty == "uint16_t" {
+            return ("((${ty})(~(${e})))", ty)
+        }
+        return ("(~(${e}))", ty)
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_call_args(mut p: Parser) -> str fails { TranspileError } {
+    p.expect_kind(.LParen, "'('")?
+    let out = Vec.new<u8>()
+    let first = true
+    while !(p.cur().kind is .RParen) && !(p.cur().kind is .Eof) {
+        if !first { push_s(mut out, ", ") }
+        first = false
+        if p.eat_kw("mut") {
+            let arg_name = p.expect_ident("mutable argument")?
+            if contains_str(p.mut_params, arg_name) || contains_str(p.array_locals, arg_name) {
+                push_s(mut out, arg_name)
+            } else {
+                push_s(mut out, "&${arg_name}")
+            }
+        } else {
+            let (e, _) = p.parse_expr()?
+            push_s(mut out, e)
+        }
+        if p.cur().kind is .Comma { p.pos += 1u64 } else { break }
+    }
+    p.expect_kind(.RParen, "')'")?
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let (expr, ty) = p.parse_primary()?
+    // Track whether base is a raw mut-param struct pointer so `.field` uses `->`
+    let is_mut_ptr = false
+    if expr.len() >= 2u64 && expr.byte(0u64) == 64u8 {
+        // Internal marker `@name` for mut_param base before deref/arrow decision
+        is_mut_ptr = true
+    }
+
+    while true {
+        if p.cur().kind is .Dot {
+            p.pos += 1u64
+            let member = p.expect_ident("field or method name")?
+            // Built-in scalar casts: .to_u8(), .to_i8(), .to_u16(), .to_i16(), .to_u32(), .to_i32()
+            if p.cur().kind is .LParen {
+                let cast_ty = if member == "to_u8" { "uint8_t" }
+                    else if member == "to_i8" { "int8_t" }
+                    else if member == "to_u16" { "uint16_t" }
+                    else if member == "to_i16" { "int16_t" }
+                    else if member == "to_u32" { "uint32_t" }
+                    else if member == "to_i32" { "int32_t" }
+                    else { "" }
+                if cast_ty.len() > 0u64 {
+                    p.expect_kind(.LParen, "'('")?
+                    p.expect_kind(.RParen, "')'")?
+                    let resolved = if is_mut_ptr { "(*${strip_at(expr)})" } else { expr }
+                    is_mut_ptr = false
+                    expr = "((${cast_ty})(${resolved}))"
+                    ty = cast_ty
+                    continue
+                }
+                fail p.fail_here("unsupported method call '.${member}(...)' in 6502 subset")
+            }
+            if is_mut_ptr {
+                expr = "${strip_at(expr)}->${member}"
+                is_mut_ptr = false
+            } else {
+                expr = "${expr}.${member}"
+            }
+            ty = ""
+            continue
+        }
+        if p.cur().kind is .LBracket {
+            p.pos += 1u64
+            let (idx_e, _) = p.parse_expr()?
+            p.expect_kind(.RBracket, "']'")?
+            let base = if is_mut_ptr { strip_at(expr) } else { expr }
+            is_mut_ptr = false
+            expr = "${base}[${idx_e}]"
+            ty = ""
+            continue
+        }
+        break
+    }
+
+    if is_mut_ptr {
+        expr = "(*${strip_at(expr)})"
+    }
+    (expr, ty)
+}
+
+priv fn strip_at(s: str) -> str {
+    let out = Vec.with_capacity<u8>(s.len() - 1u64)
+    for i in 1..s.len() { out.push(s.byte(i)) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> (str, str) fails { TranspileError } {
+    let t = p.cur()
+
+    // Parenthesized expression
+    if t.kind is .LParen {
+        p.pos += 1u64
+        let (e, ty) = p.parse_expr()?
+        p.expect_kind(.RParen, "')'")?
+        return ("(${e})", ty)
+    }
+
+    // Array literal: [e0, e1, ...]
+    if t.kind is .LBracket {
+        p.pos += 1u64
+        let out = Vec.new<u8>()
+        push_s(mut out, "{ ")
+        let first = true
+        while !(p.cur().kind is .RBracket) && !(p.cur().kind is .Eof) {
+            if !first { push_s(mut out, ", ") }
+            first = false
+            let (el, _) = p.parse_expr()?
+            push_s(mut out, el)
+            if p.cur().kind is .Comma { p.pos += 1u64 } else { break }
+        }
+        push_s(mut out, " }")
+        p.expect_kind(.RBracket, "']'")?
+        return (std.text.from_utf8_lossy(out), "")
+    }
+
+    // Integer literal
+    if t.kind is .IntLit {
+        p.pos += 1u64
+        return format_int_literal(t.text, p.file, t.line, t.col)?
+    }
+
+    // String literal
+    if t.kind is .StrLit {
+        p.pos += 1u64
+        return ("\"${t.text}\"", "const char *")
+    }
+
+    // Inline if-expression: `if cond { a } else { b }` -> `(cond ? (a) : (b))`
+    if p.eat_kw("if") {
+        let (cond, _) = p.parse_expr()?
+        p.expect_kind(.LBrace, "'{'")?
+        let (then_e, ty_a) = p.parse_expr()?
+        p.expect_kind(.RBrace, "'}'")?
+        if !p.eat_kw("else") {
+            fail p.fail_here("if-expression requires an 'else' branch")
+        }
+        p.expect_kind(.LBrace, "'{'")?
+        let (else_e, ty_b) = p.parse_expr()?
+        p.expect_kind(.RBrace, "'}'")?
+        let rty = if ty_a.len() > 0u64 { ty_a } else { ty_b }
+        return ("((${cond}) ? (${then_e}) : (${else_e}))", rty)
+    }
+
+    // Identifier, bool, `std64.*`, enum variant, struct literal, or call
+    if t.kind is .Ident {
+        if t.text == "true" || t.text == "false" {
+            p.pos += 1u64
+            return (t.text, "bool")
+        }
+        if t.text == "try" || t.text == "provide" || t.text == "fail" {
+            fail p.fail_here("'${t.text}' effect expressions are not supported in the 6502 subset")
+        }
+        let name = t.text.clone()
+        p.pos += 1u64
+
+        // `std64.member` (SDK call or constant)
+        if name == "std64" && (p.cur().kind is .Dot) {
+            p.pos += 1u64
+            let member = p.expect_ident("std64 symbol")?
+            if p.cur().kind is .LParen {
+                let args = p.parse_call_args()?
+                return ("std64_${member}(${args})", std64_ret_type(member))
+            }
+            return ("STD64_${member}", "uint8_t")
+        }
+
+        // `EnumName.Variant`
+        if contains_str(p.enum_names, name) && (p.cur().kind is .Dot) {
+            p.pos += 1u64
+            let variant = p.expect_ident("enum variant")?
+            return ("${name}_${variant}", name)
+        }
+
+        // Struct literal `TypeName { field: expr, ... }`
+        if contains_str(p.struct_names, name) && (p.cur().kind is .LBrace) {
+            p.pos += 1u64
+            let out = Vec.new<u8>()
+            push_s(mut out, "{ ")
+            let first = true
+            while !(p.cur().kind is .RBrace) && !(p.cur().kind is .Eof) {
+                if !first { push_s(mut out, ", ") }
+                first = false
+                let fname = p.expect_ident("struct field name")?
+                if p.cur().kind is .Colon {
+                    p.pos += 1u64
+                    let (fval, _) = p.parse_expr()?
+                    push_s(mut out, ".${fname} = ${fval}")
+                } else {
+                    // Blood shorthand `Pt { x, y }`
+                    let val_c = if contains_str(p.mut_params, fname) { "(*${fname})" } else { fname.clone() }
+                    push_s(mut out, ".${fname} = ${val_c}")
+                }
+                if p.cur().kind is .Comma { p.pos += 1u64 } else { break }
+            }
+            push_s(mut out, " }")
+            p.expect_kind(.RBrace, "'}'")?
+            return (std.text.from_utf8_lossy(out), name)
+        }
+
+        // Function call `foo(...)`
+        if p.cur().kind is .LParen {
+            let args = p.parse_call_args()?
+            let rty = lookup_str(p.fn_names, p.fn_ret_types, name)
+            return ("${name}(${args})", rty)
+        }
+
+        // Mutable pointer parameter (marked with `@` so postfix `.field` can emit `->`)
+        if contains_str(p.mut_params, name) {
+            let lty = lookup_str(p.local_names, p.local_types, name)
+            return ("@${name}", lty)
+        }
+
+        let lty = lookup_str(p.local_names, p.local_types, name)
+        return (name, lty)
+    }
+
+    fail p.fail_here("unexpected token '${t.text}' in expression")
+}
+
+// =============================================================================
+// Statements & Blocks
+// =============================================================================
+
+priv fn is_assign_op(k: u64x_sdk.lexer.TokKind) -> str {
+    match k {
+        .Assign => "="
+        .PlusEq => "+="
+        .MinusEq => "-="
+        .AndEq => "&="
+        .OrEq => "|="
+        .XorEq => "^="
+        .ShlEq => "<<="
+        .ShrEq => ">>="
+        _ => ""
+    }
+}
+
+priv fn Parser.parse_block(mut p: Parser, mut out: Vec<u8>, indent: u32, tail_ret_type: str) fails { TranspileError } {
+    p.expect_kind(.LBrace, "'{'")?
+    while !(p.cur().kind is .RBrace) && !(p.cur().kind is .Eof) {
+        p.parse_stmt(mut out, indent, tail_ret_type)?
+    }
+    p.expect_kind(.RBrace, "'}'")?
+}
+
+priv fn Parser.parse_stmt(mut p: Parser, mut out: Vec<u8>, indent: u32, tail_ret_type: str) fails { TranspileError } {
+    // `let x [: Type] = expr`
+    if p.eat_kw("let") {
+        let name = p.expect_ident("local variable name")?
+        let explicit = false
+        let tspec = TypeSpec { c_base: "", arr_len: "", is_slice: false }
+        if p.cur().kind is .Colon {
+            p.pos += 1u64
+            tspec = p.parse_type()?
+            explicit = true
+        }
+        p.expect_kind(.Assign, "'='")?
+        let (rhs, inferred) = p.parse_expr()?
+        let c_ty = if explicit { tspec.c_base.clone() } else { inferred }
+        if c_ty.len() == 0u64 {
+            fail p.fail_here("cannot infer C type for local '${name}'; add an explicit type annotation")
+        }
+        p.local_names.push(name.clone())
+        p.local_types.push(c_ty.clone())
+        push_indent(mut out, indent)
+        if explicit && tspec.arr_len.len() > 0u64 {
+            p.array_locals.push(name.clone())
+            push_s(mut out, "${c_ty} ${name}[${tspec.arr_len}] = ${rhs};\n")
+        } else {
+            push_s(mut out, "${c_ty} ${name} = ${rhs};\n")
+        }
+        return
+    }
+
+    // `return [expr]`
+    if p.eat_kw("return") {
+        push_indent(mut out, indent)
+        if (p.cur().kind is .RBrace) || (p.cur().kind is .Semi) {
+            if p.cur().kind is .Semi { p.pos += 1u64 }
+            push_s(mut out, "return;\n")
+        } else {
+            let (e, ety) = p.parse_expr()?
+            if e.len() > 0u64 && e.byte(0u64) == 123u8 {
+                let rty = if ety.len() > 0u64 { ety } else { tail_ret_type.clone() }
+                push_s(mut out, "${rty} _ret = ${e}; return _ret;\n")
+            } else {
+                push_s(mut out, "return ${e};\n")
+            }
+        }
+        return
+    }
+
+    if p.eat_kw("break") {
+        push_indent(mut out, indent)
+        push_s(mut out, "break;\n")
+        return
+    }
+
+    if p.eat_kw("continue") {
+        push_indent(mut out, indent)
+        push_s(mut out, "continue;\n")
+        return
+    }
+
+    // `if cond { ... } [else if ... | else { ... }]`
+    if p.eat_kw("if") {
+        let (cond, _) = p.parse_expr()?
+        push_indent(mut out, indent)
+        push_s(mut out, "if (${cond}) {\n")
+        p.parse_block(mut out, indent + 1u32, "")?
+        push_indent(mut out, indent)
+        push_s(mut out, "}")
+        while p.eat_kw("else") {
+            if p.eat_kw("if") {
+                let (econd, _) = p.parse_expr()?
+                push_s(mut out, " else if (${econd}) {\n")
+                p.parse_block(mut out, indent + 1u32, "")?
+                push_indent(mut out, indent)
+                push_s(mut out, "}")
+            } else {
+                push_s(mut out, " else {\n")
+                p.parse_block(mut out, indent + 1u32, "")?
+                push_indent(mut out, indent)
+                push_s(mut out, "}")
+                break
+            }
+        }
+        push_s(mut out, "\n")
+        return
+    }
+
+    // `while cond { ... }`
+    if p.eat_kw("while") {
+        let (cond, _) = p.parse_expr()?
+        push_indent(mut out, indent)
+        push_s(mut out, "while (${cond}) {\n")
+        p.parse_block(mut out, indent + 1u32, "")?
+        push_indent(mut out, indent)
+        push_s(mut out, "}\n")
+        return
+    }
+
+    // `for i in start..end { ... }`
+    if p.eat_kw("for") {
+        let ivar = p.expect_ident("loop variable")?
+        if !p.eat_kw("in") {
+            fail p.fail_here("expected 'in' in for-loop")
+        }
+        let (lo_e, lo_ty) = p.parse_expr()?
+        p.expect_kind(.DotDot, "'..'")?
+        let (hi_e, hi_ty) = p.parse_expr()?
+        let loop_ty = if hi_ty.len() > 0u64 { hi_ty } else if lo_ty.len() > 0u64 { lo_ty } else { "uint16_t" }
+        p.local_names.push(ivar.clone())
+        p.local_types.push(loop_ty.clone())
+        push_indent(mut out, indent)
+        push_s(mut out, "for (${loop_ty} ${ivar} = ${lo_e}; ${ivar} < ${hi_e}; ++${ivar}) {\n")
+        p.parse_block(mut out, indent + 1u32, "")?
+        push_indent(mut out, indent)
+        push_s(mut out, "}\n")
+        return
+    }
+
+    // `match scrutinee { pat => body, ... }`
+    if p.eat_kw("match") {
+        let (scrut, scrut_ty) = p.parse_expr()?
+        p.expect_kind(.LBrace, "'{'")?
+        push_indent(mut out, indent)
+        push_s(mut out, "switch (${scrut}) {\n")
+        while !(p.cur().kind is .RBrace) && !(p.cur().kind is .Eof) {
+            push_indent(mut out, indent + 1u32)
+            if p.eat_kw("_") {
+                push_s(mut out, "default:\n")
+            } else {
+                // Support `.Variant`, `Enum.Variant`, or integer literal
+                if p.cur().kind is .Dot {
+                    p.pos += 1u64
+                    let v = p.expect_ident("enum variant")?
+                    if scrut_ty.len() == 0u64 {
+                        fail p.fail_here("cannot resolve '.${v}' without known enum type; write 'EnumName.${v}'")
+                    }
+                    push_s(mut out, "case ${scrut_ty}_${v}:\n")
+                } else {
+                    let (pat_e, _) = p.parse_expr()?
+                    push_s(mut out, "case ${pat_e}:\n")
+                }
+            }
+            p.expect_kind(.FatArrow, "'=>'")?
+            if p.cur().kind is .LBrace {
+                p.parse_block(mut out, indent + 2u32, "")?
+            } else {
+                p.parse_stmt(mut out, indent + 2u32, "")?
+            }
+            push_indent(mut out, indent + 2u32)
+            push_s(mut out, "break;\n")
+            if p.cur().kind is .Comma { p.pos += 1u64 }
+        }
+        p.expect_kind(.RBrace, "'}'")?
+        push_indent(mut out, indent)
+        push_s(mut out, "}\n")
+        return
+    }
+
+    // Expression statement, assignment, or implicit tail return
+    let (lhs, _) = p.parse_expr()?
+    let aop = is_assign_op(p.cur().kind)
+    if aop.len() > 0u64 {
+        p.pos += 1u64
+        let (rhs, _) = p.parse_expr()?
+        push_indent(mut out, indent)
+        push_s(mut out, "${lhs} ${aop} ${rhs};\n")
+        return
+    }
+
+    // Implicit tail expression return if this is the last token before `}` of a non-void fn
+    if tail_ret_type.len() > 0u64 && tail_ret_type != "void" && (p.cur().kind is .RBrace) {
+        push_indent(mut out, indent)
+        if lhs.len() > 0u64 && lhs.byte(0u64) == 123u8 {
+            push_s(mut out, "${tail_ret_type} _ret = ${lhs}; return _ret;\n")
+        } else {
+            push_s(mut out, "return ${lhs};\n")
+        }
+        return
+    }
+
+    push_indent(mut out, indent)
+    push_s(mut out, "${lhs};\n")
+}
+
+// =============================================================================
+// Top-level declarations
+// =============================================================================
+
+priv fn Parser.skip_balanced_braces(mut p: Parser) fails { TranspileError } {
+    p.expect_kind(.LBrace, "'{'")?
+    let depth: u32 = 1u32
+    while depth > 0u32 && !(p.cur().kind is .Eof) {
+        if p.cur().kind is .LBrace { depth += 1u32 }
+        else if p.cur().kind is .RBrace { depth -= 1u32 }
+        p.pos += 1u64
+    }
+}
+
+priv fn Parser.parse_top_level(mut p: Parser) fails { TranspileError } {
+    // Skip attributes like `@overflow(wrap)` / `@inline`
+    while p.cur().kind is .At {
+        p.pos += 1u64
+        let attr = p.expect_ident("attribute name")?
+        if p.cur().kind is .LParen {
+            p.pos += 1u64
+            let depth: u32 = 1u32
+            while depth > 0u32 && !(p.cur().kind is .Eof) {
+                if p.cur().kind is .LParen { depth += 1u32 }
+                else if p.cur().kind is .RParen { depth -= 1u32 }
+                p.pos += 1u64
+            }
+        }
+        if attr != "overflow" && attr != "inline" && attr != "derive" {
+            fail p.fail_here("attribute '@${attr}' is not supported in the 6502 subset")
+        }
+    }
+
+    // `namespace a.b.c`
+    if p.eat_kw("namespace") {
+        let _ = p.expect_ident("namespace")?
+        while p.cur().kind is .Dot {
+            p.pos += 1u64
+            let _ = p.expect_ident("namespace segment")?
+        }
+        return
+    }
+
+    // Skip `test "..." { ... }` blocks (run natively via `blood test`)
+    if p.eat_kw("test") {
+        if p.cur().kind is .StrLit { p.pos += 1u64 }
+        p.skip_balanced_braces()?
+        return
+    }
+
+    let _ = p.eat_kw("pub") || p.eat_kw("priv")
+
+    if p.is_kw("trait") || p.is_kw("impl") || p.is_kw("extern") || p.is_kw("service") {
+        let kw = p.cur().text
+        fail p.fail_here("'${kw}' declarations are not supported in the 6502 Blood subset (see sdk/SUBSET.md)")
+    }
+
+    // `const NAME: TYPE = EXPR`
+    if p.eat_kw("const") {
+        let name = p.expect_ident("const name")?
+        p.expect_kind(.Colon, "':'")?
+        let tspec = p.parse_type()?
+        p.expect_kind(.Assign, "'='")?
+        let (val, _) = p.parse_expr()?
+        if tspec.arr_len.len() > 0u64 {
+            push_s(mut p.consts_out, "static const ${tspec.c_base} ${name}[${tspec.arr_len}] = ${val};\n")
+        } else {
+            push_s(mut p.consts_out, "static const ${tspec.c_base} ${name} = ${val};\n")
+        }
+        return
+    }
+
+    // `struct Name { field: Type, ... }`
+    if p.eat_kw("struct") {
+        let name = p.expect_ident("struct name")?
+        p.struct_names.push(name.clone())
+        p.expect_kind(.LBrace, "'{'")?
+        push_s(mut p.types_out, "typedef struct {\n")
+        while !(p.cur().kind is .RBrace) && !(p.cur().kind is .Eof) {
+            let _ = p.eat_kw("pub") || p.eat_kw("priv")
+            let fname = p.expect_ident("field name")?
+            p.expect_kind(.Colon, "':'")?
+            let ft = p.parse_type()?
+            if ft.arr_len.len() > 0u64 {
+                push_s(mut p.types_out, "    ${ft.c_base} ${fname}[${ft.arr_len}];\n")
+            } else {
+                push_s(mut p.types_out, "    ${ft.c_base} ${fname};\n")
+            }
+            if p.cur().kind is .Comma { p.pos += 1u64 }
+        }
+        p.expect_kind(.RBrace, "'}'")?
+        push_s(mut p.types_out, "} ${name};\n\n")
+        return
+    }
+
+    // `enum Name { A, B, ... }`
+    if p.eat_kw("enum") {
+        let name = p.expect_ident("enum name")?
+        p.enum_names.push(name.clone())
+        p.expect_kind(.LBrace, "'{'")?
+        push_s(mut p.types_out, "typedef enum {\n")
+        let idx: u32 = 0u32
+        while !(p.cur().kind is .RBrace) && !(p.cur().kind is .Eof) {
+            let vname = p.expect_ident("enum variant")?
+            if (p.cur().kind is .LParen) || (p.cur().kind is .LBrace) {
+                fail p.fail_here("payload enum variant '${name}.${vname}' is not supported in the 6502 subset")
+            }
+            push_s(mut p.types_out, "    ${name}_${vname} = ${idx},\n")
+            idx += 1u32
+            if p.cur().kind is .Comma { p.pos += 1u64 }
+        }
+        p.expect_kind(.RBrace, "'}'")?
+        push_s(mut p.types_out, "} ${name};\n\n")
+        return
+    }
+
+    // `fn name(params...) [-> RetType] { body }`
+    if p.eat_kw("fn") {
+        let name = p.expect_ident("function name")?
+        if p.cur().kind is .Lt {
+            fail p.fail_here("generic functions are not supported in the 6502 subset")
+        }
+        p.mut_params.clear()
+        p.array_locals.clear()
+        p.local_names.clear()
+        p.local_types.clear()
+
+        p.expect_kind(.LParen, "'('")?
+        let params_buf = Vec.new<u8>()
+        let first = true
+        while !(p.cur().kind is .RParen) && !(p.cur().kind is .Eof) {
+            if !first { push_s(mut params_buf, ", ") }
+            first = false
+            let is_mut = p.eat_kw("mut")
+            let pname = p.expect_ident("parameter name")?
+            p.expect_kind(.Colon, "':'")?
+            let pt = p.parse_type()?
+            p.local_names.push(pname.clone())
+            p.local_types.push(pt.c_base.clone())
+            if pt.arr_len.len() > 0u64 {
+                p.array_locals.push(pname.clone())
+                if is_mut {
+                    push_s(mut params_buf, "${pt.c_base} *${pname}")
+                } else {
+                    push_s(mut params_buf, "const ${pt.c_base} *${pname}")
+                }
+            } else if is_mut {
+                p.mut_params.push(pname.clone())
+                push_s(mut params_buf, "${pt.c_base} *${pname}")
+            } else {
+                push_s(mut params_buf, "${pt.c_base} ${pname}")
+            }
+            if p.cur().kind is .Comma { p.pos += 1u64 } else { break }
+        }
+        p.expect_kind(.RParen, "')'")?
+
+        let ret_ty: str = "void"
+        if p.cur().kind is .Arrow {
+            p.pos += 1u64
+            let rt = p.parse_type()?
+            ret_ty = rt.c_base
+        }
+
+        if p.is_kw("needs") || p.is_kw("fails") {
+            let kw = p.cur().text
+            fail p.fail_here("'${kw}' effect clauses are not supported in the 6502 subset")
+        }
+
+        p.fn_names.push(name.clone())
+        p.fn_ret_types.push(ret_ty.clone())
+
+        let params_str = if params_buf.len() == 0u64 { "void" } else { std.text.from_utf8_lossy(params_buf) }
+        let body_buf = Vec.new<u8>()
+        if name == "main" {
+            p.parse_block(mut body_buf, 1u32, "")?
+            push_s(mut p.funcs_out, "int main(void) {\n")
+            for b in body_buf { p.funcs_out.push(b) }
+            push_s(mut p.funcs_out, "    return 0;\n}\n\n")
+        } else {
+            let sig = "static ${ret_ty} ${name}(${params_str})"
+            push_s(mut p.protos_out, "${sig};\n")
+            p.parse_block(mut body_buf, 1u32, ret_ty)?
+            push_s(mut p.funcs_out, "${sig} {\n")
+            for b in body_buf { p.funcs_out.push(b) }
+            push_s(mut p.funcs_out, "}\n\n")
+        }
+        return
+    }
+
+    let t = p.cur()
+    fail p.fail_here("unexpected top-level token '${t.text}'")
+}
+
+/// Transpile a valid 6502-subset Blood source file into inspectable C99 targeting `u64x_rt.h`.
+pub fn transpile_blood_to_c(file: str, src: str) -> str fails { TranspileError } {
+    let toks = try {
+        u64x_sdk.lexer.tokenize(file, src)?
+    } catch {
+        u64x_sdk.lexer.LexError { file: err_file, line, col, message } => {
+            fail TranspileError { file: err_file, line, col, message }
+        }
+    }
+
+    let p = Parser {
+        file: file.clone(),
+        toks,
+        pos: 0u64,
+        types_out: [],
+        consts_out: [],
+        protos_out: [],
+        funcs_out: [],
+        struct_names: [],
+        enum_names: [],
+        fn_names: [],
+        fn_ret_types: [],
+        mut_params: [],
+        array_locals: [],
+        local_names: [],
+        local_types: [],
+    }
+
+    while !(p.cur().kind is .Eof) {
+        p.parse_top_level()?
+    }
+
+    let out = Vec.with_capacity<u8>(
+        p.types_out.len() + p.consts_out.len() + p.protos_out.len() + p.funcs_out.len() + 256u64
+    )
+    push_s(mut out, "/* Generated by u64x_sdk from ${file} */\n")
+    push_s(mut out, "#include \"u64x_rt.h\"\n\n")
+    for b in p.types_out { out.push(b) }
+    if p.consts_out.len() > 0u64 {
+        for b in p.consts_out { out.push(b) }
+        push_s(mut out, "\n")
+    }
+    if p.protos_out.len() > 0u64 {
+        for b in p.protos_out { out.push(b) }
+        push_s(mut out, "\n")
+    }
+    for b in p.funcs_out { out.push(b) }
+    std.text.from_utf8_lossy(out)
+}

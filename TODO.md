@@ -2,14 +2,14 @@
 
 Ordered work queue and milestone roadmap. The first unchecked item is next.
 
-**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`), Milestone 3 SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS SDL2 frontend, Milestone 4 `.crt` cartridges & cycle-accurate 1541 disk drive (`.d64`), Milestone 5 C64 Ultimate hardware extensions + real-world Ultimate software validation, Milestone 6 opt-in Ultimate X sprites/32-color mode, and Milestone 7 Ultimate X Tile Mode & per-scanline raster palettes (see `CHANGELOG.md`).
+**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), SDK architecture (`decisions/2026-12-29-sdk-architecture.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`), Milestone 3 SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS SDL2 frontend, Milestone 4 `.crt` cartridges & cycle-accurate 1541 disk drive (`.d64`), Milestone 5 C64 Ultimate hardware extensions + real-world Ultimate software validation, Milestone 6 opt-in Ultimate X sprites/32-color mode, Milestone 7 Ultimate X Tile Mode & per-scanline raster palettes, and SDK Milestone 0 end-to-end Blood → 6502 PRG + `u64x.wasm` browser proof of concept (see `CHANGELOG.md`).
 
 ## Active Milestones
 
-- [ ] **Amiga-benchmark single-scene showcases & SDK exploration**
-  - Build small C64 / Standard Ultimate / Ultimate X single-scene prototypes (Turrican-inspired shooter, Shadow of the Beast-inspired parallax forest, Lotus-inspired raster racer, Kick Off II-inspired top-down pitch) to validate hardware sufficiency and separate SDK conveniences (REU-backed scrolling, REU paging, camera/animation helpers) from genuine emulator needs.
-- [ ] **WebAssembly browser build**
-  - Compile `u64x` core to `wasm32` with a minimal HTML5 Canvas + WebAudio + keyboard/gamepad shell so C64, C64 Ultimate, and Ultimate X `.prg` games and showcases run directly in a browser.
+- [ ] **SDK Milestone 1 — `u64x` CLI integration (`new`/`build`/`run`/`package`), `u64x.toml`, asset fallback pipeline & AI agent skill**
+  - Integrate `u64x new|build|run|package` with `[hardware]` vs `[deployment]` manifest, common-artwork fallback generator (standard + enhanced sprites/tiles + palette reduction with overrides), memory/performance build reports, offline itch.io ZIP packaging, and `sdk/skill/SKILL.md`.
+- [ ] **Amiga-benchmark single-scene showcases & incremental SDK expansion**
+  - Build small C64 / Standard Ultimate / Ultimate X single-scene prototypes in Blood using `sdk/` (Turrican-inspired shooter, Shadow of the Beast-inspired parallax forest, Lotus-inspired raster racer, Kick Off II-inspired top-down pitch) to validate hardware sufficiency and drive SDK modules (REU-backed scrolling, REU paging, SID SFX, camera/animation helpers).
 
 ## Deferred / Optional (Only When Needed)
 

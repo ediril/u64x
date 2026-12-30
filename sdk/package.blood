@@ -1,0 +1,4 @@
+Package {
+    name: "u64x_sdk"
+    entry: "u64x_sdk.main"
+}

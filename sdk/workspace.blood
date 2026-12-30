@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "."
+        "std64"
+        "examples/*"
+    ]
+}

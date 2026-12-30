@@ -1,0 +1,7 @@
+Package {
+    name: "star_runner"
+    entry: "star_runner.main"
+    deps: [
+        Dep { name: "std64", source: .Path { path: "../../std64" } }
+    ]
+}

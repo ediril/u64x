@@ -1,0 +1,199 @@
+// u64x SDK — `u64x.toml` project manifest parser (MIT License).
+// Separates `[hardware]` profiles (c64, ultimate, ultimatex) from
+// `[deployment]` formats (prg, browser).
+
+namespace u64x_sdk.config
+
+pub struct ProjectConfig {
+    pub name: str,
+    pub version: str,
+    pub entry: str,
+    pub hw_development: str,
+    pub hw_supported: Vec<str>,
+    pub deploy_formats: Vec<str>,
+    pub browser_hardware: str,
+    pub browser_distribution: str,
+}
+
+pub struct ConfigError {
+    pub line: u32,
+    pub message: str,
+}
+
+priv fn trim_bytes(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0u64
+    let b: u64 = n
+    while a < b && (s.byte(a) == 32u8 || s.byte(a) == 9u8 || s.byte(a) == 13u8) { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == 32u8 || s.byte(b - 1u64) == 9u8 || s.byte(b - 1u64) == 13u8) { b -= 1u64 }
+    let out = Vec.with_capacity<u8>(b - a)
+    for i in a..b { out.push(s.byte(i)) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn strip_comment(line: str) -> str {
+    let in_str = false
+    let end = line.len()
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == 34u8 {
+            in_str = !in_str
+        } else if c == 35u8 && !in_str {
+            end = i
+            break
+        }
+    }
+    let out = Vec.with_capacity<u8>(end)
+    for i in 0..end { out.push(line.byte(i)) }
+    trim_bytes(std.text.from_utf8_lossy(out))
+}
+
+priv fn unquote(s: str, line_no: u32) -> str fails { ConfigError } {
+    if s.len() < 2u64 || s.byte(0u64) != 34u8 || s.byte(s.len() - 1u64) != 34u8 {
+        fail ConfigError { line: line_no, message: "expected quoted string, got '${s}'" }
+    }
+    let out = Vec.with_capacity<u8>(s.len() - 2u64)
+    for i in 1..(s.len() - 1u64) { out.push(s.byte(i)) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn parse_str_list(s: str, line_no: u32) -> Vec<str> fails { ConfigError } {
+    if s.len() < 2u64 || s.byte(0u64) != 91u8 || s.byte(s.len() - 1u64) != 93u8 {
+        fail ConfigError { line: line_no, message: "expected string array [...], got '${s}'" }
+    }
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i: u64 = 1u64
+    let end = s.len() - 1u64
+    while i < end {
+        let c = s.byte(i)
+        if c == 44u8 {
+            let item = trim_bytes(std.text.from_utf8_lossy(cur))
+            cur.clear()
+            if item.len() > 0u64 {
+                out.push(unquote(item, line_no)?)
+            }
+        } else {
+            cur.push(c)
+        }
+        i += 1u64
+    }
+    let last = trim_bytes(std.text.from_utf8_lossy(cur))
+    if last.len() > 0u64 {
+        out.push(unquote(last, line_no)?)
+    }
+    out
+}
+
+priv fn is_valid_hw(h: str) -> bool {
+    h == "c64" || h == "ultimate" || h == "ultimatex"
+}
+
+priv fn is_valid_deploy(d: str) -> bool {
+    d == "prg" || d == "browser"
+}
+
+/// Parse and validate a `u64x.toml` project manifest.
+pub fn parse_manifest(text: str) -> ProjectConfig fails { ConfigError } {
+    let cfg = ProjectConfig {
+        name: "",
+        version: "0.1.0",
+        entry: "src/main.blood",
+        hw_development: "ultimatex",
+        hw_supported: [],
+        deploy_formats: [],
+        browser_hardware: "ultimatex",
+        browser_distribution: "itch",
+    }
+    let section: str = ""
+    let line_no: u32 = 0u32
+    let pos: u64 = 0u64
+    let n = text.len()
+
+    while pos <= n {
+        let start = pos
+        while pos < n && text.byte(pos) != 10u8 { pos += 1u64 }
+        let raw_buf = Vec.with_capacity<u8>(pos - start)
+        for k in start..pos { raw_buf.push(text.byte(k)) }
+        let line = strip_comment(std.text.from_utf8_lossy(raw_buf))
+        line_no += 1u32
+        pos += 1u64
+
+        if line.len() == 0u64 { continue }
+        if line.byte(0u64) == 91u8 && line.byte(line.len() - 1u64) == 93u8 {
+            let sb = Vec.with_capacity<u8>(line.len() - 2u64)
+            for k in 1..(line.len() - 1u64) { sb.push(line.byte(k)) }
+            section = trim_bytes(std.text.from_utf8_lossy(sb))
+            continue
+        }
+        // key = value
+        let eq_idx: u64 = 0u64
+        let found_eq = for k in 0..line.len() {
+            if line.byte(k) == 61u8 { eq_idx = k; break true }
+        } else {
+            false
+        }
+        if !found_eq {
+            fail ConfigError { line: line_no, message: "expected 'key = value' in [${section}]" }
+        }
+        let kb = Vec.with_capacity<u8>(eq_idx)
+        for k in 0..eq_idx { kb.push(line.byte(k)) }
+        let vb = Vec.with_capacity<u8>(line.len() - eq_idx - 1u64)
+        for k in (eq_idx + 1u64)..line.len() { vb.push(line.byte(k)) }
+        let key = trim_bytes(std.text.from_utf8_lossy(kb))
+        let val = trim_bytes(std.text.from_utf8_lossy(vb))
+
+        if section == "project" {
+            if key == "name" { cfg.name = unquote(val, line_no)? }
+            else if key == "version" { cfg.version = unquote(val, line_no)? }
+            else if key == "entry" { cfg.entry = unquote(val, line_no)? }
+        } else if section == "hardware" {
+            if key == "development" {
+                let hw = unquote(val, line_no)?
+                if !is_valid_hw(hw) {
+                    fail ConfigError { line: line_no, message: "unknown hardware profile '${hw}' (expected c64, ultimate, or ultimatex)" }
+                }
+                cfg.hw_development = hw
+            } else if key == "supported" {
+                let items = parse_str_list(val, line_no)?
+                for item in items {
+                    if !is_valid_hw(item) {
+                        fail ConfigError { line: line_no, message: "unknown supported hardware profile '${item}'" }
+                    }
+                    cfg.hw_supported.push(item.clone())
+                }
+            }
+        } else if section == "deployment" {
+            if key == "formats" {
+                let items = parse_str_list(val, line_no)?
+                for item in items {
+                    if !is_valid_deploy(item) {
+                        fail ConfigError { line: line_no, message: "unknown deployment format '${item}' (expected prg or browser)" }
+                    }
+                    cfg.deploy_formats.push(item.clone())
+                }
+            }
+        } else if section == "browser" {
+            if key == "hardware" {
+                let hw = unquote(val, line_no)?
+                if !is_valid_hw(hw) {
+                    fail ConfigError { line: line_no, message: "unknown browser hardware profile '${hw}'" }
+                }
+                cfg.browser_hardware = hw
+            } else if key == "distribution" {
+                cfg.browser_distribution = unquote(val, line_no)?
+            }
+        }
+    }
+
+    if cfg.name.len() == 0u64 {
+        fail ConfigError { line: 1u32, message: "missing required [project] name" }
+    }
+    if cfg.hw_supported.len() == 0u64 {
+        cfg.hw_supported.push(cfg.hw_development.clone())
+    }
+    if cfg.deploy_formats.len() == 0u64 {
+        cfg.deploy_formats.push("prg")
+    }
+    cfg
+}

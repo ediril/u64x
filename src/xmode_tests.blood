@@ -624,3 +624,26 @@ priv fn run_raster_pal_frame_zero_alloc(mut b: u64x.bus.C64Bus, pal_cmd: [u8], m
     }
     b.vic.render_rgba(mut rgba)
 }
+
+test "clean-room boot stub parses BASIC SYS entry and executes standalone PRG without Commodore ROMs" {
+    // Minimal PRG at $0801: `10 SYS 2061` ($080D) -> LDA #$42; STA $0400; JMP $0812
+    let prg: [u8; 22] = [
+        0x01u8, 0x08u8,                         // load addr $0801
+        0x0Bu8, 0x08u8, 0x0Au8, 0x00u8,         // next line, line 10
+        0x9Eu8, 0x32u8, 0x30u8, 0x36u8, 0x31u8, // SYS 2061
+        0x00u8, 0x00u8, 0x00u8,                 // end of BASIC
+        0xA9u8, 0x42u8,                         // $080D: LDA #$42
+        0x8Du8, 0x00u8, 0x04u8,                 // $080F: STA $0400
+        0x4Cu8, 0x12u8, 0x08u8,                 // $0812: JMP $0812
+    ]
+    let (la, ea) = u64x.clean_roms.parse_prg_entry(prg)
+    assert la == 0x0801u16
+    assert ea == 0x080Du16
+
+    let m = u64x.C64Machine.new()
+    assert u64x.clean_roms.load_and_boot_standalone_prg(mut m, prg)
+    let _ = m.run_cycles(500u64)
+    assert m.bus.ram[0x0400u64] == 0x42u8
+    // Clean-room CHARGEN has solid reverse-video block at screen code $A0 (offset 0xA0*8 = 1280)
+    assert m.bus.char_rom[0xA0u64 * 8u64] == 0xFFu8
+}

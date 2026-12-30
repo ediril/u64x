@@ -1,0 +1,346 @@
+// Star Runner — End-to-end u64x SDK Proof of Concept (MIT License).
+//
+// Valid Blood (validated by `blood check` & unit-tested natively via `blood test`),
+// transpiled by `u64x_sdk` -> clean C99 -> Oscar64 -> native 6502 `.prg`:
+// - Moving 2-frame animated spaceship sprite (WASD / Port 2 joystick)
+// - Collectible spinning star/gem with AABB + hardware collision detection & score HUD
+// - Single `.prg` runtime capability probe (`std64.xmode_probe()`):
+//   * C64 / Standard Ultimate: 16-color palette, 63-byte sprites, C64 char border/stars
+//   * Ultimate X: 32-color palette, 24x21 3-color hires ship (2 frames), 16x21 7-color
+//     multicolor gem, and 8x8 4-color tiled border frame
+// - Runs identically in native `u64x` and in a browser via `u64x.wasm`!
+
+namespace star_runner
+
+@derive(Copy)
+struct GameState {
+    ship_x: u16,
+    ship_y: u8,
+    star_x: u16,
+    star_y: u8,
+    score: u8,
+    frame: u8,
+    anim: u8,
+    xmode: bool,
+}
+
+// Lookup table for deterministic star respawn positions (X in 64..260, Y in 96..196)
+const STAR_XS: [u16; 8] = [232u16, 88u16, 200u16, 120u16, 248u16, 152u16, 96u16, 216u16]
+const STAR_YS: [u8; 8] = [132u8, 108u8, 176u8, 148u8, 104u8, 184u8, 160u8, 116u8]
+
+// Base 63-byte fallback spaceship (frame 0 & frame 1) — drives Standard mode & collisions
+const SHIP_63_A: [u8; 63] = [
+    0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8,
+    0x00u8, 0x7Eu8, 0x00u8, 0x00u8, 0x7Eu8, 0x00u8, 0x00u8, 0xFFu8, 0x00u8,
+    0x00u8, 0xFFu8, 0x00u8, 0x01u8, 0xFFu8, 0x80u8, 0x03u8, 0xFFu8, 0xC0u8,
+    0x07u8, 0xFFu8, 0xE0u8, 0x0Eu8, 0x7Eu8, 0x70u8, 0x1Cu8, 0x7Eu8, 0x38u8,
+    0x38u8, 0x7Eu8, 0x1Cu8, 0x70u8, 0x7Eu8, 0x0Eu8, 0x7Fu8, 0xFFu8, 0xFEu8,
+    0x60u8, 0xFFu8, 0x06u8, 0x00u8, 0xFFu8, 0x00u8, 0x00u8, 0x66u8, 0x00u8,
+    0x00u8, 0xE7u8, 0x00u8, 0x00u8, 0x66u8, 0x00u8, 0x00u8, 0x24u8, 0x00u8,
+]
+
+const SHIP_63_B: [u8; 63] = [
+    0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8,
+    0x00u8, 0x7Eu8, 0x00u8, 0x00u8, 0x7Eu8, 0x00u8, 0x00u8, 0xFFu8, 0x00u8,
+    0x00u8, 0xFFu8, 0x00u8, 0x01u8, 0xFFu8, 0x80u8, 0x03u8, 0xFFu8, 0xC0u8,
+    0x07u8, 0xFFu8, 0xE0u8, 0x0Eu8, 0x7Eu8, 0x70u8, 0x1Cu8, 0x7Eu8, 0x38u8,
+    0x38u8, 0x7Eu8, 0x1Cu8, 0x70u8, 0x7Eu8, 0x0Eu8, 0x7Fu8, 0xFFu8, 0xFEu8,
+    0x60u8, 0xFFu8, 0x06u8, 0x00u8, 0xFFu8, 0x00u8, 0x00u8, 0xE7u8, 0x00u8,
+    0x00u8, 0x66u8, 0x00u8, 0x00u8, 0x24u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+// Base 63-byte fallback gem/star (16x21 diamond)
+const GEM_63: [u8; 63] = [
+    0x03u8, 0xC0u8, 0x00u8, 0x07u8, 0xE0u8, 0x00u8, 0x0Fu8, 0xF0u8, 0x00u8,
+    0x1Fu8, 0xF8u8, 0x00u8, 0x3Fu8, 0xFCu8, 0x00u8, 0x7Fu8, 0xFEu8, 0x00u8,
+    0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8,
+    0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8,
+    0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8,
+    0x7Fu8, 0xFEu8, 0x00u8, 0x3Fu8, 0xFCu8, 0x00u8, 0x1Fu8, 0xF8u8, 0x00u8,
+    0x0Fu8, 0xF0u8, 0x00u8, 0x07u8, 0xE0u8, 0x00u8, 0x03u8, 0xC0u8, 0x00u8,
+]
+
+// Ultimate X 126-byte 24x21 3-color hires spaceship (frame 0: long flame, frame 1: short flame)
+// 2bpp: 01 = chrome silver, 10 = neon cyan canopy, 11 = thruster orange
+const SHIP_X_A: [u8; 126] = [
+    0x00u8, 0x00u8, 0x05u8, 0x40u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x15u8, 0x50u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x1Au8, 0x90u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x5Au8, 0x94u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x6Au8, 0xA4u8, 0x00u8, 0x00u8,
+    0x00u8, 0x01u8, 0x6Au8, 0xA5u8, 0x00u8, 0x00u8,
+    0x00u8, 0x01u8, 0x6Au8, 0xA5u8, 0x00u8, 0x00u8,
+    0x00u8, 0x05u8, 0x5Au8, 0x95u8, 0x40u8, 0x00u8,
+    0x00u8, 0x15u8, 0x55u8, 0x55u8, 0x50u8, 0x00u8,
+    0x00u8, 0x55u8, 0x55u8, 0x55u8, 0x54u8, 0x00u8,
+    0x01u8, 0x54u8, 0x15u8, 0x55u8, 0x05u8, 0x40u8,
+    0x05u8, 0x50u8, 0x15u8, 0x55u8, 0x01u8, 0x50u8,
+    0x15u8, 0x40u8, 0x15u8, 0x55u8, 0x00u8, 0x54u8,
+    0x55u8, 0x00u8, 0x15u8, 0x55u8, 0x00u8, 0x15u8,
+    0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8,
+    0x54u8, 0x00u8, 0x55u8, 0x55u8, 0x40u8, 0x15u8,
+    0x00u8, 0x01u8, 0x55u8, 0x55u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0xF0u8, 0x3Cu8, 0x00u8, 0x00u8,
+    0x00u8, 0x03u8, 0xF0u8, 0x3Fu8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0xF0u8, 0x3Cu8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x30u8, 0x0Cu8, 0x00u8, 0x00u8,
+]
+
+const SHIP_X_B: [u8; 126] = [
+    0x00u8, 0x00u8, 0x05u8, 0x40u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x15u8, 0x50u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x1Au8, 0x90u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x5Au8, 0x94u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x6Au8, 0xA4u8, 0x00u8, 0x00u8,
+    0x00u8, 0x01u8, 0x6Au8, 0xA5u8, 0x00u8, 0x00u8,
+    0x00u8, 0x01u8, 0x6Au8, 0xA5u8, 0x00u8, 0x00u8,
+    0x00u8, 0x05u8, 0x5Au8, 0x95u8, 0x40u8, 0x00u8,
+    0x00u8, 0x15u8, 0x55u8, 0x55u8, 0x50u8, 0x00u8,
+    0x00u8, 0x55u8, 0x55u8, 0x55u8, 0x54u8, 0x00u8,
+    0x01u8, 0x54u8, 0x15u8, 0x55u8, 0x05u8, 0x40u8,
+    0x05u8, 0x50u8, 0x15u8, 0x55u8, 0x01u8, 0x50u8,
+    0x15u8, 0x40u8, 0x15u8, 0x55u8, 0x00u8, 0x54u8,
+    0x55u8, 0x00u8, 0x15u8, 0x55u8, 0x00u8, 0x15u8,
+    0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8,
+    0x54u8, 0x00u8, 0x55u8, 0x55u8, 0x40u8, 0x15u8,
+    0x00u8, 0x01u8, 0x55u8, 0x55u8, 0x00u8, 0x00u8,
+    0x00u8, 0x03u8, 0xF0u8, 0x3Fu8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0xF0u8, 0x3Cu8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x30u8, 0x0Cu8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+// Ultimate X 126-byte 16x21 7-color multicolor jewel
+const GEM_X: [u8; 126] = [
+    0x00u8, 0x00u8, 0x09u8, 0x24u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x52u8, 0x49u8, 0x00u8, 0x00u8,
+    0x00u8, 0x02u8, 0x9Cu8, 0xE7u8, 0x10u8, 0x00u8,
+    0x00u8, 0x14u8, 0xF2u8, 0x4Bu8, 0x92u8, 0x00u8,
+    0x00u8, 0xA7u8, 0x9Au8, 0xD6u8, 0x79u8, 0x00u8,
+    0x05u8, 0x3Cu8, 0xDBu8, 0x6Du8, 0xBEu8, 0x80u8,
+    0x29u8, 0xE6u8, 0xFFu8, 0xFDu8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFCu8, 0x9Du8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFCu8, 0x9Du8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFFu8, 0xFDu8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFFu8, 0xFDu8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFFu8, 0xFDu8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFCu8, 0x9Du8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFCu8, 0x9Du8, 0xDCu8, 0xC8u8,
+    0x29u8, 0xE6u8, 0xFFu8, 0xFDu8, 0xDCu8, 0xC8u8,
+    0x05u8, 0x3Cu8, 0xDBu8, 0x6Du8, 0xBEu8, 0x80u8,
+    0x00u8, 0xA7u8, 0x9Au8, 0xD6u8, 0x79u8, 0x00u8,
+    0x00u8, 0x14u8, 0xF2u8, 0x4Bu8, 0x92u8, 0x00u8,
+    0x00u8, 0x02u8, 0x9Cu8, 0xE7u8, 0x10u8, 0x00u8,
+    0x00u8, 0x00u8, 0x52u8, 0x49u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x09u8, 0x24u8, 0x00u8, 0x00u8,
+]
+
+// Ultimate X 16-byte 8x8 4-color beveled sci-fi border tile
+const TILE_WALL: [u8; 16] = [
+    0xFFu8, 0xFEu8, 0xEAu8, 0xA9u8, 0xEAu8, 0xA9u8, 0xEAu8, 0xA9u8,
+    0xEAu8, 0xA9u8, 0xEAu8, 0xA9u8, 0xD5u8, 0x55u8, 0x55u8, 0x54u8,
+]
+
+// Screen-code HUD labels ("STAR RUNNER", "SCORE:00", "STD", "ULX")
+const TITLE_SC: [u8; 11] = [19u8, 20u8, 1u8, 18u8, 32u8, 18u8, 21u8, 14u8, 14u8, 5u8, 18u8]
+const SCORE_SC: [u8; 6] = [19u8, 3u8, 15u8, 18u8, 5u8, 58u8]
+
+/// Pure differential checksum exercising unsigned wrap, signed arithmetic, casts, and array indexing.
+@overflow(wrap)
+pub fn diff_checksum(seed: u8) -> u8 {
+    let acc: u8 = seed + 250u8
+    let signed_delta: i8 = -15i8
+    let adj: i16 = acc.to_i16() + signed_delta.to_i16()
+    let idx: u8 = (acc & 7u8)
+    let mixed: u16 = adj.to_u16() ^ STAR_XS[idx]
+    (mixed.to_u8() + STAR_YS[idx])
+}
+
+/// Pure game-state creation (testable natively via `blood test`!).
+pub fn new_state(xmode: bool) -> GameState {
+    GameState {
+        ship_x: 112u16,
+        ship_y: 132u8,
+        star_x: STAR_XS[0u8],
+        star_y: STAR_YS[0u8],
+        score: 0u8,
+        frame: 0u8,
+        anim: 0u8,
+        xmode,
+    }
+}
+
+/// Check axis-aligned overlap between ship (24x21) and gem (16x21).
+pub fn sprites_overlap(ax: u16, ay: u8, bx: u16, by: u8) -> bool {
+    let dx: i16 = ax.to_i16() - bx.to_i16()
+    let dy: i16 = ay.to_i16() - by.to_i16()
+    dx > -22i16 && dx < 22i16 && dy > -19i16 && dy < 19i16
+}
+
+/// Advance game simulation by one frame for `input` bitmask; returns `true` when a gem is collected.
+@overflow(wrap)
+pub fn step_game(mut g: GameState, input: u8) -> bool {
+    if (input & std64.INPUT_LEFT) != 0u8 && g.ship_x > 34u16 {
+        g.ship_x -= 2u16
+    }
+    if (input & std64.INPUT_RIGHT) != 0u8 && g.ship_x < 284u16 {
+        g.ship_x += 2u16
+    }
+    if (input & std64.INPUT_UP) != 0u8 && g.ship_y > 76u8 {
+        g.ship_y -= 2u8
+    }
+    if (input & std64.INPUT_DOWN) != 0u8 && g.ship_y < 210u8 {
+        g.ship_y += 2u8
+    }
+    g.frame += 1u8
+    if (g.frame & 7u8) == 0u8 {
+        g.anim ^= 1u8
+    }
+    if sprites_overlap(g.ship_x, g.ship_y, g.star_x, g.star_y) {
+        g.score += 1u8
+        let next_idx: u8 = g.score & 7u8
+        g.star_x = STAR_XS[next_idx]
+        g.star_y = STAR_YS[next_idx]
+        return true
+    }
+    false
+}
+
+priv fn draw_hud(score: u8, xmode: bool) {
+    for i in 0u8..11u8 {
+        std64.screen_put(2u8 + i, 1u8, TITLE_SC[i], std64.COL_WHITE)
+    }
+    for i in 0u8..6u8 {
+        std64.screen_put(28u8 + i, 1u8, SCORE_SC[i], std64.COL_YELLOW)
+    }
+    let tens: u8 = score / 10u8
+    let ones: u8 = score % 10u8
+    std64.screen_put(34u8, 1u8, 48u8 + tens, std64.COL_WHITE)
+    std64.screen_put(35u8, 1u8, 48u8 + ones, std64.COL_WHITE)
+    if xmode {
+        // "ULX"
+        std64.screen_put(17u8, 1u8, 21u8, std64.COL_CYAN)
+        std64.screen_put(18u8, 1u8, 12u8, std64.COL_CYAN)
+        std64.screen_put(19u8, 1u8, 24u8, std64.COL_CYAN)
+    } else {
+        // "STD"
+        std64.screen_put(17u8, 1u8, 19u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(18u8, 1u8, 20u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(19u8, 1u8, 4u8, std64.COL_LIGHT_BLUE)
+    }
+}
+
+priv fn draw_arena(xmode: bool) {
+    let wall_attr: u16 = std64.TILE_ATTR_ENABLE | 1u16
+    for c in 0u8..40u8 {
+        // Standard C64 fallback wall (block char $A0) on rows 3 and 24
+        std64.screen_put(c, 3u8, 0xA0u8, std64.COL_BLUE)
+        std64.screen_put(c, 24u8, 0xA0u8, std64.COL_BLUE)
+        if xmode {
+            std64.xmode_set_tile_cell(c, 3u8, wall_attr)
+            std64.xmode_set_tile_cell(c, 24u8, wall_attr)
+        }
+    }
+    for r in 4u8..24u8 {
+        std64.screen_put(0u8, r, 0xA0u8, std64.COL_BLUE)
+        std64.screen_put(39u8, r, 0xA0u8, std64.COL_BLUE)
+        if xmode {
+            std64.xmode_set_tile_cell(0u8, r, wall_attr)
+            std64.xmode_set_tile_cell(39u8, r, wall_attr)
+        }
+    }
+    // Subtle background stars (standard C64 dots)
+    std64.screen_put(6u8, 8u8, 46u8, std64.COL_DARK_GREY)
+    std64.screen_put(14u8, 12u8, 42u8, std64.COL_GREY)
+    std64.screen_put(25u8, 9u8, 46u8, std64.COL_DARK_GREY)
+    std64.screen_put(31u8, 17u8, 42u8, std64.COL_GREY)
+    std64.screen_put(10u8, 20u8, 46u8, std64.COL_DARK_GREY)
+    std64.screen_put(22u8, 19u8, 46u8, std64.COL_LIGHT_BLUE)
+}
+
+pub fn main() {
+    std64.screen_init(std64.COL_BLACK, std64.COL_BLACK)
+    std64.screen_clear(32u8, std64.COL_WHITE)
+
+    // Store differential arithmetic proof bytes at $033C..$033F (tape buffer RAM)
+    std64.poke(0x033Cu16, diff_checksum(0u8))
+    std64.poke(0x033Du16, diff_checksum(13u8))
+    std64.poke(0x033Eu16, diff_checksum(255u8))
+
+    // Copy base 63-byte sprites into VIC bank 0 ($2000=ptr $80, $2040=$81, $2080=$82)
+    std64.sprite_copy_63(0x80u8, SHIP_63_A)
+    std64.sprite_copy_63(0x81u8, SHIP_63_B)
+    std64.sprite_copy_63(0x82u8, GEM_63)
+
+    // Runtime capability detection: upgrade presentation if Ultimate X is present
+    let xmode: bool = std64.xmode_probe()
+    if xmode {
+        std64.xmode_enable(true)
+        std64.xmode_set_ext_color(16u8, 0xE8u8, 0xECu8, 0xF8u8) // chrome silver
+        std64.xmode_set_ext_color(17u8, 0x20u8, 0xE8u8, 0xFFu8) // neon cyan
+        std64.xmode_set_ext_color(18u8, 0xFFu8, 0x78u8, 0x18u8) // thruster orange
+        std64.xmode_set_ext_color(19u8, 0xFFu8, 0x28u8, 0x80u8) // hot magenta
+        std64.xmode_set_ext_color(20u8, 0xB8u8, 0x38u8, 0xFFu8) // vivid violet
+        std64.xmode_set_ext_color(21u8, 0x30u8, 0xFFu8, 0x70u8) // emerald mint
+        std64.xmode_set_ext_color(22u8, 0xFFu8, 0xE8u8, 0x30u8) // bright gold
+        std64.xmode_set_ext_color(23u8, 0x22u8, 0x32u8, 0x58u8) // steel wall dark
+        std64.xmode_set_ext_color(24u8, 0x4Cu8, 0x6Cu8, 0xA8u8) // steel wall mid
+        std64.xmode_set_ext_color(25u8, 0x98u8, 0xC4u8, 0xFFu8) // steel wall bevel
+        std64.xmode_set_sprite_palette(0u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8)
+        std64.xmode_bind_sprite(0u8, 0x80u8, std64.SPR_MODE_HIRES_3COLOR, 0u8, SHIP_X_A)
+        std64.xmode_bind_sprite(0u8, 0x81u8, std64.SPR_MODE_HIRES_3COLOR, 0u8, SHIP_X_B)
+        std64.xmode_bind_sprite(0u8, 0x82u8, std64.SPR_MODE_MULTICOLOR_7COLOR, 0u8, GEM_X)
+        std64.xmode_set_tile_palette(0u8, std64.COL_BLACK, 23u8, 24u8, 25u8)
+        std64.xmode_set_tile(1u16, TILE_WALL)
+    }
+
+    let g = new_state(xmode)
+    draw_arena(xmode)
+    draw_hud(g.score, xmode)
+
+    std64.sprite_set_color(0u8, std64.COL_LIGHT_BLUE)
+    std64.sprite_set_color(1u8, std64.COL_YELLOW)
+    std64.sprite_set_ptr(0u8, 0x80u8)
+    std64.sprite_set_ptr(1u8, 0x82u8)
+    std64.sprite_expand(0x00u8, 0x00u8)
+    std64.sprite_enable(0x03u8)
+
+    while true {
+        std64.wait_vblank()
+        let inp: u8 = std64.read_input()
+        let scored: bool = step_game(mut g, inp)
+        let _hw_col: u8 = std64.sprite_collisions()
+        if scored {
+            draw_hud(g.score, g.xmode)
+            std64.sfx_beep(0x28u8, 0x20u8)
+        }
+        let ship_ptr: u8 = if g.anim == 0u8 { 0x80u8 } else { 0x81u8 }
+        std64.sprite_set_ptr(0u8, ship_ptr)
+        std64.sprite_set_pos(0u8, g.ship_x, g.ship_y)
+        std64.sprite_set_pos(1u8, g.star_x, g.star_y)
+    }
+}
+
+test "game movement, animation, collision, and differential arithmetic work identically on host" {
+    let g = new_state(false)
+    assert g.ship_x == 112u16 && g.ship_y == 132u8
+    assert g.star_x == 232u16 && g.star_y == 132u8
+
+    // Move right 60 frames (+2 px/frame) -> collects star at X=232
+    let collected = false
+    for _ in 0..60u64 {
+        if step_game(mut g, std64.INPUT_RIGHT) {
+            collected = true
+            break
+        }
+    }
+    assert collected
+    assert g.score == 1u8
+    assert g.star_x == 88u16 && g.star_y == 108u8
+    assert g.anim == 0u8 || g.anim == 1u8
+
+    // Pin differential checksum outputs (also verified bit-for-bit on 6502 inside u64x!)
+    assert diff_checksum(0u8) == 211u8
+    assert diff_checksum(13u8) == 148u8
+    assert diff_checksum(255u8) == 30u8
+}

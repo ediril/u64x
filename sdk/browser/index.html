@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>u64x WebAssembly Player</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #0c0d14;
+      color: #e6eaf2;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      gap: 12px;
+      padding: 16px;
+    }
+    canvas {
+      width: 768px;
+      height: 544px;
+      max-width: 100%;
+      image-rendering: pixelated;
+      border: 2px solid #2b3248;
+      background: #000;
+    }
+    .bar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    button {
+      background: #1c2235;
+      color: #e6eaf2;
+      border: 1px solid #3c486b;
+      padding: 5px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+      font: inherit;
+    }
+    button.active {
+      background: #2f5cf2;
+      border-color: #6b90ff;
+    }
+    #status { color: #9aa6c4; }
+  </style>
+</head>
+<body>
+  <canvas id="screen" width="384" height="272"></canvas>
+  <div class="bar">
+    <span>Hardware:</span>
+    <button id="btn-c64" data-mode="0">C64</button>
+    <button id="btn-ult" data-mode="1">Ultimate</button>
+    <button id="btn-ulx" data-mode="2" class="active">Ultimate X</button>
+    <span id="status">Loading u64x.wasm...</span>
+  </div>
+  <div class="bar" style="color:#7c87a6">
+    Controls: WASD or Arrow keys to move &middot; Space = Fire &middot; Click canvas for audio
+  </div>
+  <script type="module">
+    import { U64xWebPlayer } from "./u64x_web.js";
+
+    const params = new URLSearchParams(location.search);
+    const prgUrl = params.get("prg") || "game.prg";
+    const initMode = Number(params.get("mode") ?? "2");
+    const canvas = document.getElementById("screen");
+    const statusEl = document.getElementById("status");
+    const buttons = Array.from(document.querySelectorAll("button[data-mode]"));
+
+    const prgBytes = new Uint8Array(await (await fetch(prgUrl)).arrayBuffer());
+    const player = await U64xWebPlayer.load("./u64x.wasm", canvas, initMode);
+    player.loadPrg(prgBytes);
+    player.attachKeyboard(window);
+    canvas.addEventListener("pointerdown", () => player.enableAudio());
+    window.u64xPlayer = player; // exposed for automated browser verification
+
+    const setActiveBtn = (m) => {
+      buttons.forEach((b) => b.classList.toggle("active", Number(b.dataset.mode) === m));
+    };
+    setActiveBtn(initMode);
+
+    buttons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = Number(btn.dataset.mode);
+        player.setHardwareMode(m, prgBytes);
+        setActiveBtn(m);
+      });
+    });
+
+    player.start();
+    setInterval(() => {
+      const ms = player.avgFrameMs();
+      const maxFps = ms > 0 ? Math.round(1000 / ms) : 0;
+      statusEl.textContent = `50 Hz PAL · ${ms.toFixed(2)} ms/frame (max ~${maxFps} fps) · ${prgUrl}`;
+    }, 500);
+  </script>
+</body>
+</html>

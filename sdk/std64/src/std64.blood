@@ -1,0 +1,76 @@
+// u64x SDK — `std64` Blood API surface (MIT License).
+//
+// Games import `std64` so `blood check` validates every hardware/SDK call and
+// `blood test` can run pure game-logic tests natively on the host. When
+// transpiled to C99 by `u64x_sdk`, calls into `std64` map directly to
+// `sdk/runtime/u64x_rt.h` (Oscar64 / replaceable 6502 C backend).
+
+namespace std64
+
+// Input bitmask returned by `read_input()` (combines Port 2 joystick + WASD/arrows/Space)
+pub const INPUT_UP: u8 = 0x01u8
+pub const INPUT_DOWN: u8 = 0x02u8
+pub const INPUT_LEFT: u8 = 0x04u8
+pub const INPUT_RIGHT: u8 = 0x08u8
+pub const INPUT_FIRE: u8 = 0x10u8
+
+// Standard C64 palette indices (0..15)
+pub const COL_BLACK: u8 = 0u8
+pub const COL_WHITE: u8 = 1u8
+pub const COL_RED: u8 = 2u8
+pub const COL_CYAN: u8 = 3u8
+pub const COL_PURPLE: u8 = 4u8
+pub const COL_GREEN: u8 = 5u8
+pub const COL_BLUE: u8 = 6u8
+pub const COL_YELLOW: u8 = 7u8
+pub const COL_ORANGE: u8 = 8u8
+pub const COL_BROWN: u8 = 9u8
+pub const COL_LIGHT_RED: u8 = 10u8
+pub const COL_DARK_GREY: u8 = 11u8
+pub const COL_GREY: u8 = 12u8
+pub const COL_LIGHT_GREEN: u8 = 13u8
+pub const COL_LIGHT_BLUE: u8 = 14u8
+pub const COL_LIGHT_GREY: u8 = 15u8
+
+// Ultimate X sprite modes & tile attribute flags
+pub const SPR_MODE_HIRES_3COLOR: u8 = 1u8
+pub const SPR_MODE_MULTICOLOR_7COLOR: u8 = 2u8
+pub const TILE_COLOR_BG: u8 = 0xFFu8
+pub const TILE_ATTR_HFLIP: u16 = 0x2000u16
+pub const TILE_ATTR_VFLIP: u16 = 0x4000u16
+pub const TILE_ATTR_ENABLE: u16 = 0x8000u16
+
+// Low-level memory-mapped I/O
+pub fn poke(_addr: u16, _val: u8) {}
+pub fn peek(_addr: u16) -> u8 { 0u8 }
+
+// Screen, timing, and input
+pub fn screen_init(_border: u8, _bg: u8) {}
+pub fn screen_clear(_ch: u8, _color: u8) {}
+pub fn screen_put(_col: u8, _row: u8, _ch: u8, _color: u8) {}
+pub fn set_border(_color: u8) {}
+pub fn set_bg(_color: u8) {}
+pub fn wait_vblank() {}
+pub fn read_input() -> u8 { 0u8 }
+
+// Hardware sprites (standard 63-byte base sprites — drive fallback & collisions)
+pub fn sprite_copy_63(_ptr: u8, _data: [u8]) {}
+pub fn sprite_set_ptr(_slot: u8, _ptr: u8) {}
+pub fn sprite_set_pos(_slot: u8, _x: u16, _y: u8) {}
+pub fn sprite_set_color(_slot: u8, _color: u8) {}
+pub fn sprite_enable(_mask: u8) {}
+pub fn sprite_expand(_x_mask: u8, _y_mask: u8) {}
+pub fn sprite_collisions() -> u8 { 0u8 }
+
+// Minimal SID sound effect trigger (Voice 1)
+pub fn sfx_beep(_freq_hi: u8, _wave: u8) {}
+
+// Ultimate X capability probe & presentation-layer enhancements (UCI Target $58)
+pub fn xmode_probe() -> bool { false }
+pub fn xmode_enable(_on: bool) {}
+pub fn xmode_set_ext_color(_idx: u8, _r: u8, _g: u8, _b: u8) {}
+pub fn xmode_set_sprite_palette(_pal: u8, _c1: u8, _c2: u8, _c3: u8, _c4: u8, _c5: u8, _c6: u8, _c7: u8) {}
+pub fn xmode_bind_sprite(_bank: u8, _ptr: u8, _mode: u8, _pal: u8, _data: [u8]) {}
+pub fn xmode_set_tile_palette(_pal: u8, _c0: u8, _c1: u8, _c2: u8, _c3: u8) {}
+pub fn xmode_set_tile(_tile_id: u16, _data: [u8]) {}
+pub fn xmode_set_tile_cell(_col: u8, _row: u8, _attr: u16) {}

@@ -1,0 +1,89 @@
+// Unit tests for u64x_sdk manifest parser, lexer, and Blood-subset -> C99 transpiler (MIT License).
+
+namespace u64x_sdk.sdk_tests
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "manifest parser separates hardware profiles from deployment formats and validates entries" {
+    let toml = "[project]\nname = \"star_runner\"\nversion = \"0.1.0\"\n\n[hardware]\ndevelopment = \"ultimatex\"\nsupported = [\"c64\", \"ultimate\", \"ultimatex\"]\n\n[deployment]\nformats = [\"prg\", \"browser\"]\n\n[browser]\nhardware = \"ultimatex\"\ndistribution = \"itch\"\n"
+    let ok = try {
+        let cfg = u64x_sdk.config.parse_manifest(toml)?
+        assert cfg.name == "star_runner"
+        assert cfg.hw_development == "ultimatex"
+        assert cfg.hw_supported.len() == 3u64
+        assert cfg.deploy_formats.len() == 2u64
+        assert cfg.browser_hardware == "ultimatex"
+        true
+    } catch {
+        u64x_sdk.config.ConfigError { .. } => false
+    }
+    assert ok
+
+    // Invalid hardware profile rejected with line number
+    let bad = "[project]\nname = \"bad\"\n[hardware]\ndevelopment = \"amiga\"\n"
+    let rejected_line: u32 = 0u32
+    try {
+        let _ = u64x_sdk.config.parse_manifest(bad)?
+    } catch {
+        u64x_sdk.config.ConfigError { line, .. } => { rejected_line = line }
+    }
+    assert rejected_line == 4u32
+}
+
+test "transpiler converts valid 6502 Blood subset to clean C99 and skips test blocks" {
+    let src = "namespace demo\n\nenum Dir { Left, Right }\n\nstruct Ship { x: u16, y: u8, dx: i8 }\n\nconst LUT: [u8; 4] = [0b0000_0001u8, 0x02u8, 3u8, 4u8]\n\n@overflow(wrap)\npub fn step(mut s: Ship, d: Dir) -> u8 {\n    match d {\n        .Left => { s.x = s.x - 1u16 }\n        .Right => { s.x = s.x + 1u16 }\n    }\n    let sum: u8 = (s.x.to_u8() + LUT[1u8])\n    sum\n}\n\ntest \"host only\" {\n    let v = Vec.new<u8>()\n    assert v.len() == 0u64\n}\n\npub fn main() {\n    std64.screen_init(std64.COL_BLACK, std64.COL_BLUE)\n    let s = Ship { x: 100u16, y: 120u8, dx: -1i8 }\n    let _r = step(mut s, Dir.Right)\n}\n"
+
+    let c_out = u64x_sdk.transpile.transpile_blood_to_c("demo.blood", src)?
+    assert c_out.len() > 0u64
+    assert str_contains(c_out, "typedef enum {")
+    assert str_contains(c_out, "Dir_Left = 0,")
+    assert str_contains(c_out, "typedef struct {")
+    assert str_contains(c_out, "static const uint8_t LUT[4] = { 0x1u, 0x02u, 3u, 4u };")
+    assert str_contains(c_out, "static uint8_t step(Ship *s, Dir d)")
+    assert str_contains(c_out, "s->x = ((uint16_t)(s->x - 1u));")
+    assert str_contains(c_out, "return sum;")
+    assert str_contains(c_out, "int main(void)")
+    assert str_contains(c_out, "std64_screen_init(STD64_COL_BLACK, STD64_COL_BLUE);")
+    assert str_contains(c_out, "step(&s, Dir_Right)")
+    assert !str_contains(c_out, "Vec")
+}
+
+test "transpiler reports actionable file:line:col diagnostics for unsupported constructs" {
+    let bad_vec = "namespace bad\npub fn f() {\n    let v: Vec = 0u8\n}\n"
+    let err_line: u32 = 0u32
+    let err_msg: str = ""
+    try {
+        let _ = u64x_sdk.transpile.transpile_blood_to_c("bad.blood", bad_vec)?
+    } catch {
+        u64x_sdk.transpile.TranspileError { line, message, .. } => {
+            err_line = line
+            err_msg = message
+        }
+    }
+    assert err_line == 3u32
+    assert str_contains(err_msg, "Vec")
+
+    let bad_u64 = "namespace bad\npub fn f() -> u64 { 1u64 }\n"
+    let err2_line: u32 = 0u32
+    try {
+        let _ = u64x_sdk.transpile.transpile_blood_to_c("bad2.blood", bad_u64)?
+    } catch {
+        u64x_sdk.transpile.TranspileError { line, .. } => { err2_line = line }
+    }
+    assert err2_line == 2u32
+}

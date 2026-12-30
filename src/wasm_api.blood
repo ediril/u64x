@@ -1,0 +1,133 @@
+// WebAssembly C-ABI exports for running `u64x` (C64, Ultimate, Ultimate X)
+// directly in a browser with zero `std.Unsafe` and zero copyrighted ROMs.
+
+namespace u64x.wasm_api
+
+priv struct WasmInstance {
+    machine: u64x.C64Machine,
+    pcm_scratch: Vec<i16>,
+    stereo: bool,
+}
+
+/// Create a new emulator instance (`hw_mode`: 0=C64, 1=Ultimate, 2=Ultimate X).
+/// Returns an opaque handle (`0` on allocation failure).
+@export("u64x_wasm_create")
+pub fn u64x_wasm_create(hw_mode: u32) -> u64 {
+    let m = u64x.C64Machine.new()
+    let stereo = false
+    if hw_mode == 2u32 {
+        m.bus.configure_xmode(true)
+        stereo = true
+    } else if hw_mode == 1u32 {
+        m.bus.configure_ultimate_defaults()
+        stereo = true
+    }
+    u64x.clean_roms.install_clean_chargen(mut m.bus)
+    u64x.clean_roms.install_boot_kernal(mut m.bus, 0xE010u16)
+    m.cold_reset()
+    let inst = WasmInstance {
+        machine: move m,
+        pcm_scratch: Vec.with_capacity<i16>(4096u64),
+        stereo,
+    }
+    match std.hot.try_box_new<WasmInstance>(move inst) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+/// Load and cold-boot a standalone `.prg` using the clean-room boot stub (no Commodore ROMs).
+/// Returns `1` on success, `0` on failure.
+@export("u64x_wasm_load_prg")
+pub fn u64x_wasm_load_prg(handle: u64, prg: [u8]) -> u32 {
+    match std.hot.try_with_box_mut<WasmInstance, u32>(handle, |inst| {
+        if u64x.clean_roms.load_and_boot_standalone_prg(mut inst.machine, prg) {
+            1u32
+        } else {
+            0u32
+        }
+    }) {
+        .Some(v) => v
+        .None => 0u32
+    }
+}
+
+/// Advance one PAL frame (50 Hz), write 384x272 RGBA8888 pixels into `rgba_out`,
+/// and write interleaved stereo (or mono) 44.1 kHz i16 PCM into `pcm_out`.
+/// Returns number of `i16` samples written into `pcm_out`.
+@export("u64x_wasm_step_frame")
+pub fn u64x_wasm_step_frame(handle: u64, mut rgba_out: [u8], mut pcm_out: [i16]) -> u32 {
+    let inst = match std.hot.try_box_take<WasmInstance>(handle) {
+        .Some(v) => v
+        .None => return 0u32
+    }
+    let _ = inst.machine.run_frame()
+    if rgba_out.len() >= u64x.vic.PAL_RGBA_LEN {
+        inst.machine.render_rgba(mut rgba_out)
+    }
+    inst.pcm_scratch.clear()
+    let count = if inst.stereo {
+        inst.machine.drain_audio_stereo(mut inst.pcm_scratch)
+    } else {
+        inst.machine.drain_audio(mut inst.pcm_scratch)
+    }
+    let n = if count < pcm_out.len() { count } else { pcm_out.len() }
+    for i in 0..n {
+        pcm_out[i] = inst.pcm_scratch[i]
+    }
+    let _ = std.hot.try_box_put<WasmInstance>(handle, move inst)
+    n.to_u32()
+}
+
+/// Press or release a key in the C64 8x8 keyboard matrix (`col: 0..7`, `row: 0..7`).
+@export("u64x_wasm_set_key")
+pub fn u64x_wasm_set_key(handle: u64, col: u32, row: u32, pressed: u32) {
+    let _ = std.hot.try_with_box_mut<WasmInstance, u32>(handle, |inst| {
+        if col < 8u32 && row < 8u32 {
+            let bit: u8 = 1u8 << row.to_u8()
+            if pressed != 0u32 {
+                inst.machine.bus.keyboard.live_cols[col.to_u64()] |= bit
+            } else {
+                inst.machine.bus.keyboard.live_cols[col.to_u64()] &= ~bit
+            }
+        }
+        0u32
+    })
+}
+
+/// Set Joystick Port 1 or Port 2 state (`mask`: b0=up, b1=down, b2=left, b3=right, b4=fire).
+@export("u64x_wasm_set_joy")
+pub fn u64x_wasm_set_joy(handle: u64, port: u32, mask: u32) {
+    let _ = std.hot.try_with_box_mut<WasmInstance, u32>(handle, |inst| {
+        let js = u64x.input.JoystickState {
+            up: (mask & 0x01u32) != 0u32,
+            down: (mask & 0x02u32) != 0u32,
+            left: (mask & 0x04u32) != 0u32,
+            right: (mask & 0x08u32) != 0u32,
+            fire: (mask & 0x10u32) != 0u32,
+        }
+        if port == 1u32 {
+            inst.machine.bus.joy1 = js
+        } else {
+            inst.machine.bus.joy2 = js
+        }
+        0u32
+    })
+}
+
+/// Read one byte from C64 RAM (for diagnostics and differential browser verification).
+@export("u64x_wasm_peek_ram")
+pub fn u64x_wasm_peek_ram(handle: u64, addr: u32) -> u32 {
+    match std.hot.try_with_box_mut<WasmInstance, u32>(handle, |inst| {
+        inst.machine.bus.ram[(addr & 0xFFFFu32).to_u64()].to_u32()
+    }) {
+        .Some(v) => v
+        .None => 0u32
+    }
+}
+
+/// Destroy an emulator instance and free its resources.
+@export("u64x_wasm_destroy")
+pub fn u64x_wasm_destroy(handle: u64) {
+    let _ = std.hot.try_box_drop<WasmInstance>(handle)
+}

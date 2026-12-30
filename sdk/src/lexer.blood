@@ -1,0 +1,292 @@
+// u64x SDK — Blood-subset lexer with file:line:col source spans (MIT License).
+
+namespace u64x_sdk.lexer
+
+@derive(Copy)
+pub enum TokKind {
+    Eof,
+    Ident,
+    IntLit,
+    StrLit,
+    At,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    DotDot,
+    Arrow,
+    FatArrow,
+    Assign,
+    PlusEq,
+    MinusEq,
+    AndEq,
+    OrEq,
+    XorEq,
+    ShlEq,
+    ShrEq,
+    EqEq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    AndAnd,
+    OrOr,
+    Shl,
+    Shr,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Bang,
+    Tilde,
+}
+
+pub struct Token {
+    pub kind: TokKind,
+    pub text: str,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub struct LexError {
+    pub file: str,
+    pub line: u32,
+    pub col: u32,
+    pub message: str,
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn is_hex_or_ident(b: u8) -> bool {
+    is_ident_cont(b)
+}
+
+priv fn slice_str(src: str, start: u64, end_excl: u64) -> str {
+    let n = if end_excl > start { end_excl - start } else { 0u64 }
+    let out = Vec.with_capacity<u8>(n)
+    for i in start..end_excl {
+        out.push(src.byte(i))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Tokenize Blood source text into tokens with 1-based line and column numbers.
+pub fn tokenize(file: str, src: str) -> Vec<Token> fails { LexError } {
+    let toks = Vec.new<Token>()
+    let n = src.len()
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+
+    while i < n {
+        let b = src.byte(i)
+        // Whitespace
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i += 1u64
+            col += 1u32
+            continue
+        }
+        if b == 10u8 {
+            i += 1u64
+            line += 1u32
+            col = 1u32
+            continue
+        }
+        // Line comment //
+        if b == 47u8 && (i + 1u64) < n && src.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            col += 2u32
+            while i < n && src.byte(i) != 10u8 {
+                i += 1u64
+                col += 1u32
+            }
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47u8 && (i + 1u64) < n && src.byte(i + 1u64) == 42u8 {
+            let sl = line
+            let sc = col
+            i += 2u64
+            col += 2u32
+            let closed = false
+            while (i + 1u64) < n {
+                if src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    col += 2u32
+                    closed = true
+                    break
+                }
+                if src.byte(i) == 10u8 {
+                    line += 1u32
+                    col = 1u32
+                } else {
+                    col += 1u32
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail LexError { file: file.clone(), line: sl, col: sc, message: "unterminated block comment" }
+            }
+            continue
+        }
+
+        let start = i
+        let sline = line
+        let scol = col
+
+        // Identifier / keyword
+        if is_alpha(b) {
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1u64
+                col += 1u32
+            }
+            toks.push(Token { kind: .Ident, text: slice_str(src, start, i), line: sline, col: scol })
+            continue
+        }
+
+        // Integer literal (decimal, 0x hex, 0b binary, with optional _ and type suffix like u8/i16)
+        if is_digit(b) {
+            while i < n && is_hex_or_ident(src.byte(i)) {
+                i += 1u64
+                col += 1u32
+            }
+            toks.push(Token { kind: .IntLit, text: slice_str(src, start, i), line: sline, col: scol })
+            continue
+        }
+
+        // String literal
+        if b == 34u8 {
+            i += 1u64
+            col += 1u32
+            let closed = false
+            while i < n {
+                let c = src.byte(i)
+                if c == 92u8 && (i + 1u64) < n {
+                    i += 2u64
+                    col += 2u32
+                    continue
+                }
+                if c == 34u8 {
+                    i += 1u64
+                    col += 1u32
+                    closed = true
+                    break
+                }
+                if c == 10u8 {
+                    break
+                }
+                i += 1u64
+                col += 1u32
+            }
+            if !closed {
+                fail LexError { file: file.clone(), line: sline, col: scol, message: "unterminated string literal" }
+            }
+            toks.push(Token { kind: .StrLit, text: slice_str(src, start + 1u64, i - 1u64), line: sline, col: scol })
+            continue
+        }
+
+        // 3-char operators: <<= >>=
+        if (i + 2u64) < n {
+            let b1 = src.byte(i + 1u64)
+            let b2 = src.byte(i + 2u64)
+            if b == 60u8 && b1 == 60u8 && b2 == 61u8 {
+                toks.push(Token { kind: .ShlEq, text: "<<=", line: sline, col: scol })
+                i += 3u64; col += 3u32; continue
+            }
+            if b == 62u8 && b1 == 62u8 && b2 == 61u8 {
+                toks.push(Token { kind: .ShrEq, text: ">>=", line: sline, col: scol })
+                i += 3u64; col += 3u32; continue
+            }
+        }
+
+        // 2-char operators
+        if (i + 1u64) < n {
+            let b1 = src.byte(i + 1u64)
+            let matched2 = true
+            let k2: TokKind = .Eof
+            let t2: str = ""
+            if b == 46u8 && b1 == 46u8 { k2 = .DotDot; t2 = ".." }
+            else if b == 45u8 && b1 == 62u8 { k2 = .Arrow; t2 = "->" }
+            else if b == 61u8 && b1 == 62u8 { k2 = .FatArrow; t2 = "=>" }
+            else if b == 61u8 && b1 == 61u8 { k2 = .EqEq; t2 = "==" }
+            else if b == 33u8 && b1 == 61u8 { k2 = .NotEq; t2 = "!=" }
+            else if b == 60u8 && b1 == 61u8 { k2 = .LtEq; t2 = "<=" }
+            else if b == 62u8 && b1 == 61u8 { k2 = .GtEq; t2 = ">=" }
+            else if b == 38u8 && b1 == 38u8 { k2 = .AndAnd; t2 = "&&" }
+            else if b == 124u8 && b1 == 124u8 { k2 = .OrOr; t2 = "||" }
+            else if b == 60u8 && b1 == 60u8 { k2 = .Shl; t2 = "<<" }
+            else if b == 62u8 && b1 == 62u8 { k2 = .Shr; t2 = ">>" }
+            else if b == 43u8 && b1 == 61u8 { k2 = .PlusEq; t2 = "+=" }
+            else if b == 45u8 && b1 == 61u8 { k2 = .MinusEq; t2 = "-=" }
+            else if b == 38u8 && b1 == 61u8 { k2 = .AndEq; t2 = "&=" }
+            else if b == 124u8 && b1 == 61u8 { k2 = .OrEq; t2 = "|=" }
+            else if b == 94u8 && b1 == 61u8 { k2 = .XorEq; t2 = "^=" }
+            else { matched2 = false }
+            if matched2 {
+                toks.push(Token { kind: k2, text: t2, line: sline, col: scol })
+                i += 2u64; col += 2u32; continue
+            }
+        }
+
+        // Single-char tokens
+        let k1: TokKind = match b {
+            64u8 => .At
+            40u8 => .LParen
+            41u8 => .RParen
+            123u8 => .LBrace
+            125u8 => .RBrace
+            91u8 => .LBracket
+            93u8 => .RBracket
+            44u8 => .Comma
+            58u8 => .Colon
+            59u8 => .Semi
+            46u8 => .Dot
+            61u8 => .Assign
+            60u8 => .Lt
+            62u8 => .Gt
+            43u8 => .Plus
+            45u8 => .Minus
+            42u8 => .Star
+            47u8 => .Slash
+            37u8 => .Percent
+            38u8 => .Amp
+            124u8 => .Pipe
+            94u8 => .Caret
+            33u8 => .Bang
+            126u8 => .Tilde
+            _ => fail LexError {
+                file: file.clone(),
+                line: sline,
+                col: scol,
+                message: "unexpected character '${slice_str(src, start, start + 1u64)}'",
+            }
+        }
+        toks.push(Token { kind: k1, text: slice_str(src, start, start + 1u64), line: sline, col: scol })
+        i += 1u64
+        col += 1u32
+    }
+
+    toks.push(Token { kind: .Eof, text: "", line, col })
+    toks
+}

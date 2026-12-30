@@ -43,7 +43,7 @@ A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [
 | **CRT video filter / PAL emulation shader** | | | |
 | **Save states / snapshots & history recording** | | | |
 | **Built-in machine-language & remote/binary monitor** | | | |
-| **WebAssembly browser build** | | | |
+| **WebAssembly browser build** | `u64x.wasm` (217 KB, clean-room boot stub, 50 Hz PAL Canvas + WebAudio) | ✅ | ✅ |
 | **MCP server / JSON-RPC agent interface** | | | |
 
 Individual hardware overrides (`--reu`, `--sid2`, `--turbo`, `--palette`, `--uci-dir`) can be combined with any mode. See [TODO.md](TODO.md) for the ordered roadmap and [CHANGELOG.md](CHANGELOG.md) for completed milestones.
@@ -74,7 +74,8 @@ You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`
 
 ## Repository Layout
 
-- `package.blood` / `src/` — Blood implementation and black-box `*_tests.blood` suites.
+- `package.blood` / `src/` — Blood emulator core, WebAssembly exports (`src/wasm_api.blood`, `src/clean_roms.blood`), and black-box `*_tests.blood` suites.
+- `sdk/` — Independent MIT-licensed Blood-to-C99 6502 SDK (`std64/`, clean-room `runtime/u64x_rt.h`, transpiler, `browser/` WebAssembly shell, and `examples/star_runner`).
 - `c/sdl_host.c` — minimal C11 SDL2 video/input/audio host shim for macOS.
 - `AGENTS.md` — working, testing, and documentation directives.
 - `decisions/` — dated architectural and strategy decisions.

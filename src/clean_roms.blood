@@ -1,0 +1,153 @@
+// Clean-room minimal boot ROM stub & 8x8 bitmap font (CHARGEN) for standalone
+// SDK `.prg` executables — zero copyrighted Commodore ROM images required.
+
+namespace u64x.clean_roms
+
+/// Parse the 2-byte PRG load address and optional `10 SYS <addr>` BASIC stub entry point.
+/// Returns `(load_addr, entry_addr)` or `(0, 0)` if `prg` is too short.
+pub fn parse_prg_entry(prg: [u8]) -> (u16, u16) {
+    if prg.len() < 3u64 {
+        return (0u16, 0u16)
+    }
+    let load_addr = prg[0u64].to_u16() | (prg[1u64].to_u16() << 8u16)
+    if load_addr == 0x0801u16 {
+        // Scan first BASIC line (bytes 6..32) for token $9E (SYS) followed by ASCII decimal digits
+        let limit = if prg.len() < 36u64 { prg.len() } else { 36u64 }
+        for i in 4..limit {
+            if prg[i] == 0x9Eu8 {
+                let p = i + 1u64
+                while p < limit && prg[p] == 32u8 { p += 1u64 }
+                let val: u32 = 0u32
+                let digits = false
+                while p < limit && prg[p] >= 48u8 && prg[p] <= 57u8 {
+                    val = val * 10u32 + (prg[p] - 48u8).to_u32()
+                    digits = true
+                    p += 1u64
+                }
+                if digits && val <= 0xFFFFu32 {
+                    return (load_addr, val.to_u16())
+                }
+            }
+        }
+    }
+    (load_addr, load_addr)
+}
+
+/// Write a minimal clean-room 8 KB KERNAL stub ($E000-$FFFF) into `b.kernal_rom`
+/// that initializes CPU flags/stack/PLA port ($00=$2F, $01=$36) and calls `entry_addr`.
+pub fn install_boot_kernal(mut b: u64x.bus.C64Bus, entry_addr: u16) {
+    for i in 0..u64x.bus.KERNAL_ROM_SIZE {
+        b.kernal_rom[i] = 0xEAu8 // NOP
+    }
+    // $E000: SEI; CLD; LDX #$FF; TXS; LDA #$36; STA $01; LDA #$2F; STA $00; JSR entry; JMP $E010
+    // Note: latch $01 BEFORE setting $00 output direction so KERNAL stays banked in!
+    let boot: [u8; 22] = [
+        0x78u8,                                 // $E000: SEI
+        0xD8u8,                                 // $E001: CLD
+        0xA2u8, 0xFFu8,                         // $E002: LDX #$FF
+        0x9Au8,                                 // $E004: TXS
+        0xA9u8, 0x36u8,                         // $E005: LDA #$36
+        0x85u8, 0x01u8,                         // $E007: STA $01
+        0xA9u8, 0x2Fu8,                         // $E009: LDA #$2F
+        0x85u8, 0x00u8,                         // $E00B: STA $00
+        0x20u8, (entry_addr & 0xFFu16).to_u8(), (entry_addr >> 8u16).to_u8(), // $E00D: JSR entry
+        0x4Cu8, 0x10u8, 0xE0u8,                 // $E010: JMP $E010 (clean idle halt)
+        0x40u8,                                 // $E013: RTI (NMI / IRQ handler)
+        0x60u8,                                 // $E014: RTS (stub)
+        0xEAu8,
+    ]
+    for i in 0..22u64 {
+        b.kernal_rom[i] = boot[i]
+    }
+    // Hardware vectors at $FFFA-$FFFF (offsets $1FFA-$1FFF in 8 KB KERNAL)
+    b.kernal_rom[0x1FFAu64] = 0x13u8; b.kernal_rom[0x1FFBu64] = 0xE0u8 // NMI -> $E013 (RTI)
+    b.kernal_rom[0x1FFCu64] = 0x00u8; b.kernal_rom[0x1FFDu64] = 0xE0u8 // RESET -> $E000
+    b.kernal_rom[0x1FFEu64] = 0x13u8; b.kernal_rom[0x1FFFu64] = 0xE0u8 // IRQ -> $E013 (RTI)
+}
+
+priv fn set_glyph(mut chr: Vec<u8>, code: u64, r0: u8, r1: u8, r2: u8, r3: u8, r4: u8, r5: u8, r6: u8, r7: u8) {
+    let off = code * 8u64
+    chr[off + 0u64] = r0; chr[off + 1u64] = r1; chr[off + 2u64] = r2; chr[off + 3u64] = r3
+    chr[off + 4u64] = r4; chr[off + 5u64] = r5; chr[off + 6u64] = r6; chr[off + 7u64] = r7
+}
+
+/// Install a clean-room 4 KB 8x8 bitmap font (CHARGEN) covering uppercase A-Z,
+/// digits 0-9, punctuation, space, and inverted reverse-video glyphs ($80-$FF).
+pub fn install_clean_chargen(mut b: u64x.bus.C64Bus) {
+    for i in 0..u64x.bus.CHARGEN_ROM_SIZE {
+        b.char_rom[i] = 0u8
+    }
+    // Screen codes $01..$1A = 'A'..'Z'
+    set_glyph(mut b.char_rom, 1u64,  0x3Cu8, 0x66u8, 0x66u8, 0x7Eu8, 0x66u8, 0x66u8, 0x66u8, 0x00u8) // A
+    set_glyph(mut b.char_rom, 2u64,  0x7Cu8, 0x66u8, 0x66u8, 0x7Cu8, 0x66u8, 0x66u8, 0x7Cu8, 0x00u8) // B
+    set_glyph(mut b.char_rom, 3u64,  0x3Cu8, 0x66u8, 0x60u8, 0x60u8, 0x60u8, 0x66u8, 0x3Cu8, 0x00u8) // C
+    set_glyph(mut b.char_rom, 4u64,  0x78u8, 0x6Cu8, 0x66u8, 0x66u8, 0x66u8, 0x6Cu8, 0x78u8, 0x00u8) // D
+    set_glyph(mut b.char_rom, 5u64,  0x7Eu8, 0x60u8, 0x60u8, 0x78u8, 0x60u8, 0x60u8, 0x7Eu8, 0x00u8) // E
+    set_glyph(mut b.char_rom, 6u64,  0x7Eu8, 0x60u8, 0x60u8, 0x78u8, 0x60u8, 0x60u8, 0x60u8, 0x00u8) // F
+    set_glyph(mut b.char_rom, 7u64,  0x3Cu8, 0x66u8, 0x60u8, 0x6Eu8, 0x66u8, 0x66u8, 0x3Eu8, 0x00u8) // G
+    set_glyph(mut b.char_rom, 8u64,  0x66u8, 0x66u8, 0x66u8, 0x7Eu8, 0x66u8, 0x66u8, 0x66u8, 0x00u8) // H
+    set_glyph(mut b.char_rom, 9u64,  0x3Cu8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x3Cu8, 0x00u8) // I
+    set_glyph(mut b.char_rom, 10u64, 0x1Eu8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x6Cu8, 0x6Cu8, 0x38u8, 0x00u8) // J
+    set_glyph(mut b.char_rom, 11u64, 0x66u8, 0x6Cu8, 0x78u8, 0x70u8, 0x78u8, 0x6Cu8, 0x66u8, 0x00u8) // K
+    set_glyph(mut b.char_rom, 12u64, 0x60u8, 0x60u8, 0x60u8, 0x60u8, 0x60u8, 0x60u8, 0x7Eu8, 0x00u8) // L
+    set_glyph(mut b.char_rom, 13u64, 0x63u8, 0x77u8, 0x7Fu8, 0x6Bu8, 0x63u8, 0x63u8, 0x63u8, 0x00u8) // M
+    set_glyph(mut b.char_rom, 14u64, 0x66u8, 0x76u8, 0x7Eu8, 0x7Eu8, 0x6Eu8, 0x66u8, 0x66u8, 0x00u8) // N
+    set_glyph(mut b.char_rom, 15u64, 0x3Cu8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8) // O
+    set_glyph(mut b.char_rom, 16u64, 0x7Cu8, 0x66u8, 0x66u8, 0x7Cu8, 0x60u8, 0x60u8, 0x60u8, 0x00u8) // P
+    set_glyph(mut b.char_rom, 17u64, 0x3Cu8, 0x66u8, 0x66u8, 0x66u8, 0x6Au8, 0x6Cu8, 0x36u8, 0x00u8) // Q
+    set_glyph(mut b.char_rom, 18u64, 0x7Cu8, 0x66u8, 0x66u8, 0x7Cu8, 0x6Cu8, 0x66u8, 0x66u8, 0x00u8) // R
+    set_glyph(mut b.char_rom, 19u64, 0x3Cu8, 0x66u8, 0x60u8, 0x3Cu8, 0x06u8, 0x66u8, 0x3Cu8, 0x00u8) // S
+    set_glyph(mut b.char_rom, 20u64, 0x7Eu8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x00u8) // T
+    set_glyph(mut b.char_rom, 21u64, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8) // U
+    set_glyph(mut b.char_rom, 22u64, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8, 0x18u8, 0x00u8) // V
+    set_glyph(mut b.char_rom, 23u64, 0x63u8, 0x63u8, 0x63u8, 0x6Bu8, 0x7Fu8, 0x77u8, 0x63u8, 0x00u8) // W
+    set_glyph(mut b.char_rom, 24u64, 0x66u8, 0x66u8, 0x3Cu8, 0x18u8, 0x3Cu8, 0x66u8, 0x66u8, 0x00u8) // X
+    set_glyph(mut b.char_rom, 25u64, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8, 0x18u8, 0x18u8, 0x18u8, 0x00u8) // Y
+    set_glyph(mut b.char_rom, 26u64, 0x7Eu8, 0x06u8, 0x0Cu8, 0x18u8, 0x30u8, 0x60u8, 0x7Eu8, 0x00u8) // Z
+
+    // Punctuation & digits ($20..$3F)
+    set_glyph(mut b.char_rom, 33u64, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x00u8, 0x18u8, 0x00u8) // !
+    set_glyph(mut b.char_rom, 42u64, 0x00u8, 0x66u8, 0x3Cu8, 0xFFu8, 0x3Cu8, 0x66u8, 0x00u8, 0x00u8) // *
+    set_glyph(mut b.char_rom, 43u64, 0x00u8, 0x18u8, 0x18u8, 0x7Eu8, 0x18u8, 0x18u8, 0x00u8, 0x00u8) // +
+    set_glyph(mut b.char_rom, 45u64, 0x00u8, 0x00u8, 0x00u8, 0x7Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) // -
+    set_glyph(mut b.char_rom, 46u64, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x18u8, 0x00u8) // .
+    set_glyph(mut b.char_rom, 47u64, 0x06u8, 0x0Cu8, 0x18u8, 0x30u8, 0x60u8, 0x40u8, 0x00u8, 0x00u8) // /
+    set_glyph(mut b.char_rom, 48u64, 0x3Cu8, 0x66u8, 0x6Eu8, 0x76u8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8) // 0
+    set_glyph(mut b.char_rom, 49u64, 0x18u8, 0x38u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x7Eu8, 0x00u8) // 1
+    set_glyph(mut b.char_rom, 50u64, 0x3Cu8, 0x66u8, 0x06u8, 0x1Cu8, 0x30u8, 0x60u8, 0x7Eu8, 0x00u8) // 2
+    set_glyph(mut b.char_rom, 51u64, 0x3Cu8, 0x66u8, 0x06u8, 0x1Cu8, 0x06u8, 0x66u8, 0x3Cu8, 0x00u8) // 3
+    set_glyph(mut b.char_rom, 52u64, 0x0Cu8, 0x1Cu8, 0x3Cu8, 0x6Cu8, 0x7Eu8, 0x0Cu8, 0x0Cu8, 0x00u8) // 4
+    set_glyph(mut b.char_rom, 53u64, 0x7Eu8, 0x60u8, 0x7Cu8, 0x06u8, 0x06u8, 0x66u8, 0x3Cu8, 0x00u8) // 5
+    set_glyph(mut b.char_rom, 54u64, 0x3Cu8, 0x60u8, 0x7Cu8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8) // 6
+    set_glyph(mut b.char_rom, 55u64, 0x7Eu8, 0x06u8, 0x0Cu8, 0x18u8, 0x30u8, 0x30u8, 0x30u8, 0x00u8) // 7
+    set_glyph(mut b.char_rom, 56u64, 0x3Cu8, 0x66u8, 0x66u8, 0x3Cu8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8) // 8
+    set_glyph(mut b.char_rom, 57u64, 0x3Cu8, 0x66u8, 0x66u8, 0x3Eu8, 0x06u8, 0x66u8, 0x3Cu8, 0x00u8) // 9
+    set_glyph(mut b.char_rom, 58u64, 0x00u8, 0x18u8, 0x18u8, 0x00u8, 0x18u8, 0x18u8, 0x00u8, 0x00u8) // :
+
+    // Reverse-video bank ($80..$FF = bitwise invert of $00..$7F; gives $A0 solid block for free!)
+    for i in 0..1024u64 {
+        b.char_rom[1024u64 + i] = ~b.char_rom[i]
+    }
+    // Mirror into second 2 KB bank ($0800..$0FFF)
+    for i in 0..2048u64 {
+        b.char_rom[2048u64 + i] = b.char_rom[i]
+    }
+}
+
+/// Boot a standalone `.prg` directly using the clean-room KERNAL stub and bitmap font
+/// (no copyrighted Commodore ROMs required). Returns `true` on valid PRG.
+pub fn load_and_boot_standalone_prg(mut m: u64x.C64Machine, prg: [u8]) -> bool {
+    let (load_addr, entry_addr) = parse_prg_entry(prg)
+    if prg.len() < 3u64 {
+        return false
+    }
+    install_clean_chargen(mut m.bus)
+    install_boot_kernal(mut m.bus, entry_addr)
+    m.cold_reset()
+    let payload_len = prg.len() - 2u64
+    for i in 0..payload_len {
+        let dst = (load_addr.to_u64() + i) & 0xFFFFu64
+        m.bus.ram[dst] = prg[2u64 + i]
+    }
+    true
+}

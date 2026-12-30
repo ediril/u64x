@@ -4,6 +4,16 @@ All notable completed milestones and changes to `u64x` are recorded here.
 
 ## Unreleased
 
+### SDK Milestone 0 — End-to-End Blood → 6502 PRG & `u64x.wasm` Browser Proof of Concept (2026-12-29)
+- Created independent, **MIT-licensed** SDK workspace under `sdk/` (`sdk/LICENSE`, `sdk/README.md`, `sdk/SUBSET.md`, `sdk/workspace.blood`, `sdk/package.blood`) with zero dependency on emulator internals:
+  - `sdk/std64/` — valid Blood hardware/SDK API package (`vic`, `sprite`, `tile`, `input`, `sfx`, `xmode`) so game code is validated directly by `blood check` and unit-tested natively via `blood test`.
+  - `sdk/runtime/u64x_rt.h` — clean-room MIT-licensed C99/6502 runtime isolating backend specifics (Oscar64 today, replaceable with `cc65`/`llvm-mos`) and clean-room UCI Target `$58` helpers.
+  - `sdk/src/` — `u64x.toml` manifest parser separating `[hardware]` profiles (`c64`, `ultimate`, `ultimatex`) from `[deployment]` formats (`prg`, `browser`), Blood-subset lexer, and recursive-descent Blood-subset → inspectable C99 transpiler with `file:line:col` diagnostics for unsupported constructs (`Vec`, `u64`, floats, effects, etc.).
+  - `sdk/examples/star_runner/` — playable mini-game written in valid Blood (2-frame animated spaceship, WASD/joystick movement, tiled arena background, collision detection & scoring, differential arithmetic checksum, and single-PRG Standard vs Ultimate X runtime fallback).
+  - `sdk/browser/` — minimal HTML5 Canvas + WebAudio + keyboard player with live C64 / Ultimate / Ultimate X hardware profile switcher.
+- Added clean-room minimal boot stub & 4 KB bitmap font (`src/clean_roms.blood`) and WebAssembly C-ABI exports (`src/wasm_api.blood`, zero `std.Unsafe`) compiling the full cycle-accurate `u64x` core to a **217 KB** `wasm32-unknown-unknown` `cdylib` (`u64x.wasm`, zero copyrighted Commodore ROMs required).
+- Verified end-to-end across native `blood test`, transpiled Oscar64 `.prg` in `--ultimate` / `--ultimate-x`, Node WASM differential harness, and real headless Google Chrome (`~2.8 ms/frame`, `~350 max fps`, `diff=[211,148,30]`, live `ArrowRight` collision scoring `00 -> 01`, live mode switching, 0 console errors).
+
 ### Milestone 7 — Ultimate X Tile Mode & Per-Scanline Raster Palettes (2026-12-29)
 - Added presentation-only **X Tile Mode** to `src/xmode.blood` over UCI Target `$58`:
   - **1,024 `8×8` 4-color tiles** (`16 bytes/tile`, `16 KB` pattern VRAM) loadable inline (`$41` `X_CMD_SET_TILE_INLINE`) or via bulk REU DMA (`$42` `X_CMD_LOAD_TILES_REU`), plus clear (`$43`).

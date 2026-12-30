@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "u64x.main"
     ffi: Ffi {
-        symbols: ["u64x_sdl_*"]
+        symbols: ["u64x_sdl_*", "u64x_wasm_*"]
         macos: Link {
             c_sources: ["c/sdl_host.c"]
             c_flags: ["-I/opt/homebrew/include"]

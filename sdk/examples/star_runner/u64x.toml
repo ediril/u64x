@@ -1,0 +1,15 @@
+[project]
+name = "star_runner"
+version = "0.1.0"
+entry = "src/main.blood"
+
+[hardware]
+development = "ultimatex"
+supported = ["c64", "ultimate", "ultimatex"]
+
+[deployment]
+formats = ["prg", "browser"]
+
+[browser]
+hardware = "ultimatex"
+distribution = "itch"
