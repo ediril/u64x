@@ -32,6 +32,9 @@ pub const COL_LIGHT_GREEN: u8 = 13u8
 pub const COL_LIGHT_BLUE: u8 = 14u8
 pub const COL_LIGHT_GREY: u8 = 15u8
 
+// Active VIC-II bank managed by `screen_init` (Bank 2: $8000-$BFFF, leaving $0801-$7FFF free for code/data)
+pub const VIC_BANK: u8 = 2u8
+
 // Ultimate X sprite modes & tile attribute flags
 pub const SPR_MODE_HIRES_3COLOR: u8 = 1u8
 pub const SPR_MODE_MULTICOLOR_7COLOR: u8 = 2u8
@@ -58,16 +61,19 @@ pub fn sprite_copy_63(_ptr: u8, _data: [u8]) {}
 pub fn sprite_set_ptr(_slot: u8, _ptr: u8) {}
 pub fn sprite_set_pos(_slot: u8, _x: u16, _y: u8) {}
 pub fn sprite_set_color(_slot: u8, _color: u8) {}
+pub fn sprite_set_multicolor(_mask: u8, _mc0: u8, _mc1: u8) {}
 pub fn sprite_enable(_mask: u8) {}
 pub fn sprite_expand(_x_mask: u8, _y_mask: u8) {}
 pub fn sprite_collisions() -> u8 { 0u8 }
 
-// Minimal SID sound effect triggers (Voice 1 / Voice 2)
+// Minimal SID sound effect triggers (Voices 1-3)
 pub fn sfx_beep(_freq_hi: u8, _wave: u8) {}
 pub fn sfx_laser() {}
+pub fn sfx_hit() {}
 pub fn sfx_explode() {}
 
-// Ultimate X capability probe & presentation-layer enhancements (UCI Target $58)
+// Standard Ultimate & Ultimate X palette/UCI helpers
+pub fn uci_set_std_color(_idx: u8, _r: u8, _g: u8, _b: u8) {}
 pub fn xmode_probe() -> bool { false }
 pub fn xmode_enable(_on: bool) {}
 pub fn xmode_set_ext_color(_idx: u8, _r: u8, _g: u8, _b: u8) {}

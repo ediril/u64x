@@ -589,7 +589,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> (str, str) fails { TranspileError
         return ("\"${t.text}\"", "const char *")
     }
 
-    // Inline if-expression: `if cond { a } else { b }` -> `(cond ? (a) : (b))`
+    // Inline if-expression: `if cond { a } else if ... { b } else { c }` -> `(cond ? (a) : (b))`
     if p.eat_kw("if") {
         let (cond, _) = p.parse_expr()?
         p.expect_kind(.LBrace, "'{'")?
@@ -598,9 +598,14 @@ priv fn Parser.parse_primary(mut p: Parser) -> (str, str) fails { TranspileError
         if !p.eat_kw("else") {
             fail p.fail_here("if-expression requires an 'else' branch")
         }
-        p.expect_kind(.LBrace, "'{'")?
-        let (else_e, ty_b) = p.parse_expr()?
-        p.expect_kind(.RBrace, "'}'")?
+        let (else_e, ty_b) = if p.is_kw("if") {
+            p.parse_primary()?
+        } else {
+            p.expect_kind(.LBrace, "'{'")?
+            let (e, ty) = p.parse_expr()?
+            p.expect_kind(.RBrace, "'}'")?
+            (e, ty)
+        }
         let rty = if ty_a.len() > 0u64 { ty_a } else { ty_b }
         return ("((${cond}) ? (${then_e}) : (${else_e}))", rty)
     }

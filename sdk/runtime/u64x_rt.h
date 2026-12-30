@@ -12,6 +12,7 @@
 #include <stdbool.h>
 
 #ifdef __OSCAR64__
+#pragma region( main, 0x0801, 0x8000, , , {code, data, bss, heap, stack} )
 #pragma stacksize(512)
 #endif
 
@@ -40,6 +41,9 @@
 #define STD64_COL_LIGHT_BLUE  14u
 #define STD64_COL_LIGHT_GREY  15u
 
+/* Active VIC-II bank (Bank 2: $8000-$BFFF, CHARGEN mirror at $9000, 30 KB safe code RAM below) */
+#define STD64_VIC_BANK                   2u
+
 /* Ultimate X constants */
 #define STD64_SPR_MODE_HIRES_3COLOR      1u
 #define STD64_SPR_MODE_MULTICOLOR_7COLOR 2u
@@ -48,11 +52,12 @@
 #define STD64_TILE_ATTR_VFLIP            0x4000u
 #define STD64_TILE_ATTR_ENABLE           0x8000u
 
-/* Hardware register pointers */
+/* Hardware register pointers (VIC Bank 2: Screen at $8000, Sprite ptrs at $83F8) */
 #define U64X_MMIO(addr) (*(volatile uint8_t *)(uint16_t)(addr))
-#define U64X_SCREEN_RAM ((volatile uint8_t *)0x0400u)
+#define U64X_VIC_BASE   0x8000u
+#define U64X_SCREEN_RAM ((volatile uint8_t *)0x8000u)
 #define U64X_COLOR_RAM  ((volatile uint8_t *)0xD800u)
-#define U64X_SPR_PTRS   ((volatile uint8_t *)0x07F8u)
+#define U64X_SPR_PTRS   ((volatile uint8_t *)0x83F8u)
 
 /* UCI registers ($DF1C-$DF1F) */
 #define U64X_UCI_CTRL   U64X_MMIO(0xDF1Cu)
@@ -82,10 +87,13 @@ static void std64_screen_init(uint8_t border, uint8_t bg) {
 #endif
     /* Bank out BASIC ROM, keep I/O + KERNAL (or clean-room stub) active */
     U64X_MMIO(0x0001u) = 0x36u;
-    /* Standard 40x25 text screen at $0400, uppercase/graphics charset at $1000 */
+    /* Select VIC-II Bank 2 ($8000-$BFFF): CIA2 DDRA bits 0..1 out, PRA bits 0..1 = 01 */
+    U64X_MMIO(0xDD02u) |= 0x03u;
+    U64X_MMIO(0xDD00u) = (uint8_t)((U64X_MMIO(0xDD00u) & 0xFCu) | 0x01u);
+    /* Standard 40x25 text screen at $8000 (offset $0000), CHARGEN ROM mirror at $9000 ($1000) */
     U64X_MMIO(0xD011u) = 0x1Bu;
     U64X_MMIO(0xD016u) = 0x08u;
-    U64X_MMIO(0xD018u) = 0x14u;
+    U64X_MMIO(0xD018u) = 0x04u;
     U64X_MMIO(0xD015u) = 0x00u; /* sprites off initially */
     U64X_MMIO(0xD010u) = 0x00u;
     U64X_MMIO(0xD017u) = 0x00u;
@@ -166,7 +174,7 @@ static uint8_t std64_read_input(void) {
 }
 
 static void std64_sprite_copy_63(uint8_t ptr, const uint8_t *data) {
-    volatile uint8_t *dst = (volatile uint8_t *)((uint16_t)ptr << 6u);
+    volatile uint8_t *dst = (volatile uint8_t *)(U64X_VIC_BASE + ((uint16_t)ptr << 6u));
     for (uint8_t i = 0; i < 63u; ++i) {
         dst[i] = data[i];
     }
@@ -190,6 +198,12 @@ static void std64_sprite_set_pos(uint8_t slot, uint16_t x, uint8_t y) {
 
 static inline void std64_sprite_set_color(uint8_t slot, uint8_t color) {
     U64X_MMIO(0xD027u + (slot & 7u)) = color;
+}
+
+static inline void std64_sprite_set_multicolor(uint8_t mask, uint8_t mc0, uint8_t mc1) {
+    U64X_MMIO(0xD01Cu) = mask;
+    U64X_MMIO(0xD025u) = mc0;
+    U64X_MMIO(0xD026u) = mc1;
 }
 
 static inline void std64_sprite_enable(uint8_t mask) {
@@ -230,6 +244,17 @@ static void std64_sfx_laser(void) {
     U64X_MMIO(0xD40Bu) = 0x41u; /* pulse + gate on */
 }
 
+/* Punchy enemy kill pop/burst on SID Voice 1 (noise) */
+static void std64_sfx_hit(void) {
+    U64X_MMIO(0xD418u) = 0x0Fu;
+    U64X_MMIO(0xD404u) = 0x00u; /* Voice 1 gate off */
+    U64X_MMIO(0xD400u) = 0x00u;
+    U64X_MMIO(0xD401u) = 0x24u; /* crisp mid-high crunch */
+    U64X_MMIO(0xD405u) = 0x08u; /* instant attack, punchy decay */
+    U64X_MMIO(0xD406u) = 0x04u; /* short release tail */
+    U64X_MMIO(0xD404u) = 0x81u; /* noise waveform + gate on */
+}
+
 /* Booming noise explosion on SID Voice 3 */
 static void std64_sfx_explode(void) {
     U64X_MMIO(0xD418u) = 0x0Fu;
@@ -259,6 +284,20 @@ static uint8_t u64x_uci_finish_status0(void) {
     }
     U64X_UCI_CTRL = 0x02u; /* DATA_ACC */
     return st0;
+}
+
+/* Set a standard palette color (0..15) via UCI Target $04 ($53); no-op on stock C64. */
+static void std64_uci_set_std_color(uint8_t idx, uint8_t r, uint8_t g, uint8_t b) {
+    if (U64X_UCI_CMD != 0xC9u) {
+        return;
+    }
+    U64X_UCI_CMD = 0x04u;
+    U64X_UCI_CMD = 0x53u; /* CTRL_CMD_SET_PALETTE_COLOR */
+    U64X_UCI_CMD = idx;
+    U64X_UCI_CMD = r;
+    U64X_UCI_CMD = g;
+    U64X_UCI_CMD = b;
+    (void)u64x_uci_finish_status0();
 }
 
 static bool std64_xmode_probe(void) {
