@@ -1,0 +1,13 @@
+# SDK build outputs & local artifacts
+build/
+/u64x_sdk
+.blood/
+*.o
+*.obj
+*.exe
+*.dll
+*.dylib
+*.a
+*.prg
+*.wasm
+*.DS_Store
