@@ -712,15 +712,17 @@ priv fn draw_hud(score: u8, hi_score: u8, xmode: bool) {
         std64.screen_put(1u8 + i, 0u8, TITLE_SC[i], std64.COL_CYAN)
     }
     if xmode {
-        // "ULX"
+        // "U64X"
         std64.screen_put(14u8, 0u8, 21u8, std64.COL_YELLOW)
-        std64.screen_put(15u8, 0u8, 12u8, std64.COL_YELLOW)
-        std64.screen_put(16u8, 0u8, 24u8, std64.COL_YELLOW)
+        std64.screen_put(15u8, 0u8, 54u8, std64.COL_YELLOW)
+        std64.screen_put(16u8, 0u8, 52u8, std64.COL_YELLOW)
+        std64.screen_put(17u8, 0u8, 24u8, std64.COL_YELLOW)
     } else {
-        // "STD"
-        std64.screen_put(14u8, 0u8, 19u8, std64.COL_LIGHT_BLUE)
-        std64.screen_put(15u8, 0u8, 20u8, std64.COL_LIGHT_BLUE)
-        std64.screen_put(16u8, 0u8, 4u8, std64.COL_LIGHT_BLUE)
+        // "U64"
+        std64.screen_put(14u8, 0u8, 21u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(15u8, 0u8, 54u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(16u8, 0u8, 52u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(17u8, 0u8, 32u8, std64.COL_LIGHT_BLUE)
     }
     // "HI:00"
     for i in 0u8..3u8 {

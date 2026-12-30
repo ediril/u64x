@@ -7,9 +7,9 @@ A minimal playable game written in valid [Blood](https://github.com/anomalyco/bl
 - **Banking Hero Starfighter** with 2-frame flickering afterburners, left/right banking sprites, and twin wingtip plasma lasers (Port 2 joystick or `WASD` / Arrow keys + Fire).
 - **Two animated enemies & hazards:** a swooping **Cyber-Wasp Interceptor** that fires plasma orbs and a patrolling **Armored Star-Drone**. Shooting either triggers a dedicated 3-stage billowing fireball explosion (`SCORE:00` / `HI:00`) and SID crunch; crashing into an enemy or plasma orb explodes your ship with a border flash, SID noise boom, and respawn.
 - **Single-PRG graceful fallback (`std64.xmode_probe()`):**
-  - **Stock C64 (`STD`):** 16-color palette, 3-color multicolor 63-byte sprites (`$D01C`) + hires twin lasers, colorful C64 character starfield and arena frame.
-  - **Standard Ultimate (`STD`):** adds a deep-space midnight background via UCI Control (`$04/$53`).
-  - **Ultimate X (`ULX`):** 32-color palette, 13 bound `16×21` **7-color** enhanced sprites across 4 sprite palettes, and 60 `8×8` **4-color** background tiles across 8 tile palettes (beveled metallic bulkhead frame, shaded Saturn-like ringed gas giant, seamless dithered cosmic nebulae, twinkling starfield, and orbital dreadnought deck horizon).
+  - **Stock C64 (`U64`):** 16-color palette, 3-color multicolor 63-byte sprites (`$D01C`) + hires twin lasers, colorful C64 character starfield and arena frame.
+  - **Standard Ultimate (`U64`):** adds a deep-space midnight background via UCI Control (`$04/$53`).
+  - **Ultimate X (`U64X`):** 32-color palette, 13 bound `16×21` **7-color** enhanced sprites across 4 sprite palettes, and 60 `8×8` **4-color** background tiles across 8 tile palettes (beveled metallic bulkhead frame, shaded Saturn-like ringed gas giant, seamless dithered cosmic nebulae, twinkling starfield, and orbital dreadnought deck horizon).
 - **Differential arithmetic check:** `diff_checksum` runs in native `blood test` and on the 6502 at startup (`$033C–$033E`), verifying bit-for-bit identical wrapping/signed/cast/array results.
 
 ## Building & Running
