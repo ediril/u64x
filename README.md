@@ -4,7 +4,11 @@
 
 A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [Blood](https://github.com/anomalyco/blood), ported incrementally from [`Jondalar/TRX64`](https://github.com/Jondalar/TRX64) (itself a source-faithful Rust port of [VICE](https://vice-emu.sourceforge.io/)).
 
-![u64x booting and running International Karate+ from a 1541 .d64 disk image](social/u64x-ik-plus-demo.gif)
+| Stock C64 (`./u64x ik_plus.d64`) | C64 Ultimate (`./u64x --ultimate geoultra64.crt`) |
+| --- | --- |
+| ![u64x booting and running International Karate+ from a 1541 .d64 disk image](social/u64x-ik-plus-demo.gif) | ![u64x booting and running GeoUltra graphical desktop in C64 Ultimate mode](social/u64x-geoultra-demo.gif) |
+
+*Left: cycle-accurate 1541 disk load and gameplay in Stock C64 mode. Right: [GeoUltra](https://github.com/xahmol/geoultra) booting from Megabyter `.crt` into the 16 MB REU with 1351 mouse navigation, live Ultimate RGB theme switching, and the `gush` shell.*
 
 ## Features
 
