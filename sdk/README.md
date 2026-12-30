@@ -34,7 +34,7 @@ For a complete playable walkthrough (building a `.prg`, running across Stock C64
 - [docs/std64-api.md](docs/std64-api.md) — `std64` hardware & Ultimate X API reference (host stubs vs. 6502 runtime).
 - [docs/manifest.md](docs/manifest.md) — `u64x.toml` manifest schema separating `[hardware]` profiles from `[deployment]` formats.
 - [docs/browser.md](docs/browser.md) — WebAssembly browser shell (`u64x.wasm`), clean-room boot stub, and offline itch.io packaging.
-- [TODO.md](TODO.md), [CHANGELOG.md](CHANGELOG.md), and [decisions/](decisions/) — Independent SDK roadmap, changelog, and architecture notes.
+- [CHANGELOG.md](CHANGELOG.md) and [decisions/](decisions/) — Independent SDK changelog and architecture notes (unified project roadmap lives in the root `TODO.md`).
 
 ## Architecture
 

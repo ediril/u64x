@@ -84,7 +84,7 @@ You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`
 - `c/sdl_host.c` — minimal C11 SDL2 video/input/audio host shim for macOS.
 - `AGENTS.md` — working, testing, and documentation directives.
 - `decisions/` — dated emulator architecture and porting decisions.
-- `TODO.md` — ordered emulator roadmap.
+- `TODO.md` — unified ordered roadmap (emulator + SDK).
 - `CHANGELOG.md` — completed emulator milestones and changes.
 - `sdk/` — standalone MIT-licensed game SDK (temporarily co-located; see [sdk/README.md](sdk/README.md) for its own docs, roadmap, and license).
 
