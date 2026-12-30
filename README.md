@@ -74,13 +74,13 @@ You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`
 
 ## Repository Layout
 
-- `package.blood` / `src/` — Blood emulator core, WebAssembly exports (`src/wasm_api.blood`, `src/clean_roms.blood`), and black-box `*_tests.blood` suites.
-- `sdk/` — Independent MIT-licensed Blood-to-C99 6502 SDK (`std64/`, clean-room `runtime/u64x_rt.h`, transpiler, `browser/` WebAssembly shell, and `examples/star_runner`).
+- `package.blood` / `src/` — Blood emulator core, WebAssembly C-ABI exports (`src/wasm_api.blood`, `src/clean_roms.blood`), and black-box `*_tests.blood` suites.
 - `c/sdl_host.c` — minimal C11 SDL2 video/input/audio host shim for macOS.
 - `AGENTS.md` — working, testing, and documentation directives.
-- `decisions/` — dated architectural and strategy decisions.
-- `TODO.md` — ordered work queue and milestone roadmap.
-- `CHANGELOG.md` — completed milestones and changes.
+- `decisions/` — dated emulator architecture and porting decisions.
+- `TODO.md` — ordered emulator roadmap.
+- `CHANGELOG.md` — completed emulator milestones and changes.
+- `sdk/` — standalone MIT-licensed game SDK (temporarily co-located; see [sdk/README.md](sdk/README.md) for its own docs, roadmap, and license).
 
 ## License & ROMs
 

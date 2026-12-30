@@ -4,15 +4,10 @@ All notable completed milestones and changes to `u64x` are recorded here.
 
 ## Unreleased
 
-### SDK Milestone 0 — End-to-End Blood → 6502 PRG & `u64x.wasm` Browser Proof of Concept (2026-12-29)
-- Created independent, **MIT-licensed** SDK workspace under `sdk/` (`sdk/LICENSE`, `sdk/README.md`, `sdk/SUBSET.md`, `sdk/workspace.blood`, `sdk/package.blood`) with zero dependency on emulator internals:
-  - `sdk/std64/` — valid Blood hardware/SDK API package (`vic`, `sprite`, `tile`, `input`, `sfx`, `xmode`) so game code is validated directly by `blood check` and unit-tested natively via `blood test`.
-  - `sdk/runtime/u64x_rt.h` — clean-room MIT-licensed C99/6502 runtime isolating backend specifics (Oscar64 today, replaceable with `cc65`/`llvm-mos`) and clean-room UCI Target `$58` helpers.
-  - `sdk/src/` — `u64x.toml` manifest parser separating `[hardware]` profiles (`c64`, `ultimate`, `ultimatex`) from `[deployment]` formats (`prg`, `browser`), Blood-subset lexer, and recursive-descent Blood-subset → inspectable C99 transpiler with `file:line:col` diagnostics for unsupported constructs (`Vec`, `u64`, floats, effects, etc.).
-  - `sdk/examples/star_runner/` — playable mini-game written in valid Blood (2-frame animated spaceship, WASD/joystick movement, tiled arena background, collision detection & scoring, differential arithmetic checksum, and single-PRG Standard vs Ultimate X runtime fallback).
-  - `sdk/browser/` — minimal HTML5 Canvas + WebAudio + keyboard player with live C64 / Ultimate / Ultimate X hardware profile switcher.
-- Added clean-room minimal boot stub & 4 KB bitmap font (`src/clean_roms.blood`) and WebAssembly C-ABI exports (`src/wasm_api.blood`, zero `std.Unsafe`) compiling the full cycle-accurate `u64x` core to a **217 KB** `wasm32-unknown-unknown` `cdylib` (`u64x.wasm`, zero copyrighted Commodore ROMs required).
-- Verified end-to-end across native `blood test`, transpiled Oscar64 `.prg` in `--ultimate` / `--ultimate-x`, Node WASM differential harness, and real headless Google Chrome (`~2.8 ms/frame`, `~350 max fps`, `diff=[211,148,30]`, live `ArrowRight` collision scoring `00 -> 01`, live mode switching, 0 console errors).
+### WebAssembly Emulator Build (`u64x.wasm`) & Clean-Room Standalone Boot Stub (2026-12-29)
+- Added `src/clean_roms.blood` providing a 22-byte clean-room minimal KERNAL boot stub (`SYS` entry parser + safe `$01`/`$00` PLA init) and clean-room 4 KB 8×8 bitmap font (`CHARGEN`) so standalone `.prg` executables boot with zero copyrighted Commodore ROMs.
+- Added `src/wasm_api.blood` (zero `std.Unsafe`) exposing `u64x_wasm_{create,load_prg,step_frame,set_key,set_joy,peek_ram,destroy}` over the `wasm32-unknown-unknown` `cdylib` ABI (`package.blood`), compiling the full cycle-accurate C64 / Ultimate / Ultimate X core to a **217 KB** `u64x.wasm` running at `~2.8 ms/frame` (`~350 max fps`) in Google Chrome.
+- Added clean-room boot stub regression test in `src/xmode_tests.blood`. (See `sdk/CHANGELOG.md` for standalone SDK changes.)
 
 ### Milestone 7 — Ultimate X Tile Mode & Per-Scanline Raster Palettes (2026-12-29)
 - Added presentation-only **X Tile Mode** to `src/xmode.blood` over UCI Target `$58`:
