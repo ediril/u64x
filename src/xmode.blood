@@ -22,11 +22,20 @@ pub const X_CMD_SET_EXT_COLOR: u8 = 0x10u8
 pub const X_CMD_SET_EXT_PALETTE: u8 = 0x11u8
 pub const X_CMD_GET_FALLBACK: u8 = 0x12u8
 pub const X_CMD_RESET: u8 = 0x13u8
+pub const X_CMD_SET_PALETTE_ALL: u8 = 0x14u8
 pub const X_CMD_SET_SPRITE_PALETTE: u8 = 0x20u8
 pub const X_CMD_BIND_SPRITE_INLINE: u8 = 0x30u8
 pub const X_CMD_BIND_SPRITE_REU: u8 = 0x31u8
 pub const X_CMD_UNBIND_SPRITE: u8 = 0x32u8
 pub const X_CMD_CLEAR_SPRITES: u8 = 0x33u8
+pub const X_CMD_SET_TILE_PALETTE: u8 = 0x40u8
+pub const X_CMD_SET_TILE_INLINE: u8 = 0x41u8
+pub const X_CMD_LOAD_TILES_REU: u8 = 0x42u8
+pub const X_CMD_CLEAR_TILES: u8 = 0x43u8
+pub const X_CMD_SET_TILE_CELL: u8 = 0x50u8
+pub const X_CMD_SET_TILE_ROW: u8 = 0x51u8
+pub const X_CMD_LOAD_TILEMAP_REU: u8 = 0x52u8
+pub const X_CMD_CLEAR_TILEMAP: u8 = 0x53u8
 
 // Enhanced 126-byte sprite modes
 pub const SPR_MODE_NONE: u8 = 0u8
@@ -37,6 +46,18 @@ pub const ENH_SPRITE_BYTES: u64 = 126u64
 pub const ENH_ROW_BYTES: u64 = 6u64
 pub const BINDING_TABLE_LEN: u64 = 1024u64 // 4 VIC banks * 256 sprite pointers
 pub const MAX_ENH_SLOTS: u64 = 256u64
+
+// Enhanced 8x8 4-color tile mode (16 bytes/tile, 1,024 tiles = 16 KB, 8 tile palettes)
+pub const TILE_COUNT: u64 = 1024u64
+pub const TILE_BYTES: u64 = 16u64
+pub const TILE_VRAM_BYTES: u64 = 16384u64
+pub const TILE_MAP_CELLS: u64 = 1000u64 // 40x25 character grid
+pub const TILE_PAL_COUNT: u64 = 8u64
+pub const TILE_COLOR_BG: u8 = 0xFFu8    // pass-through to live VIC-II $D021 background
+pub const TILE_ATTR_ID_MASK: u16 = 0x03FFu16
+pub const TILE_ATTR_HFLIP: u16 = 0x2000u16
+pub const TILE_ATTR_VFLIP: u16 = 0x4000u16
+pub const TILE_ATTR_ENABLE: u16 = 0x8000u16
 
 // Default extended colors 16..31 (rich secondary tones for X mode until customized)
 const DEFAULT_EXT_RGB: [u8; 48] = [
@@ -62,29 +83,38 @@ const DEFAULT_EXT_RGB: [u8; 48] = [
 pub struct XModeState {
     pub host_enabled: bool,          // true when launched with `--ultimate-x`
     pub active: bool,                // true after guest opts in via X_CMD_ENABLE(1)
+    pub tiles_active: bool,          // true once any enabled 16-bit tile cell is populated
     pub ext_palette_rgb: [u8; 48],   // colors 16..31 (R, G, B triplets)
     pub ext_fallback: [u8; 16],      // fallback index (0..15) for each color 16..31
     pub sprite_palettes: [u8; 28],   // 4 palettes * 7 color entries (0..31) for pixel values 1..7
+    pub tile_palettes: [u8; 32],     // 8 palettes * 4 color entries (0..31 or 0xFF=$D021)
     pub binding_table: Vec<i16>,     // 1024 entries: (bank << 8) | ptr -> slot index or -1
     pub slot_mode: Vec<u8>,          // per-slot mode (SPR_MODE_*)
     pub slot_pal: Vec<u8>,           // per-slot palette id (0..3)
     pub slot_pixels: Vec<u8>,        // flat N * 126 bytes of enhanced sprite data
+    pub tile_pixels: Vec<u8>,        // 1,024 tiles * 16 bytes = 16 KB (2 bpp 8x8)
+    pub tile_attrs: Vec<u16>,        // 40*25 = 1,000 16-bit per-cell tile attributes
     pub bound_count: u16,
 }
 
 /// Disabled zero-allocation X-mode state (Stock C64 & Standard Ultimate default).
 pub fn XModeState.disabled() -> XModeState {
     let sp = default_sprite_palettes()
+    let tp = default_tile_palettes()
     XModeState {
         host_enabled: false,
         active: false,
+        tiles_active: false,
         ext_palette_rgb: DEFAULT_EXT_RGB,
         ext_fallback: [0u8; 16],
         sprite_palettes: sp,
+        tile_palettes: tp,
         binding_table: [],
         slot_mode: [],
         slot_pal: [],
         slot_pixels: [],
+        tile_pixels: [],
+        tile_attrs: [],
         bound_count: 0u16,
     }
 }
@@ -102,6 +132,18 @@ priv fn default_sprite_palettes() -> [u8; 28] {
         sp[base + 6u64] = 4u8  // purple
     }
     sp
+}
+
+priv fn default_tile_palettes() -> [u8; 32] {
+    let tp: [u8; 32] = [0u8; 32]
+    for p in 0..TILE_PAL_COUNT {
+        let base = p * 4u64
+        tp[base + 0u64] = TILE_COLOR_BG // transparent to live $D021 background
+        tp[base + 1u64] = 11u8          // dark grey
+        tp[base + 2u64] = 15u8          // light grey
+        tp[base + 3u64] = 1u8           // white
+    }
+    tp
 }
 
 /// Nearest-color match in a 16-color RGB palette (Euclidean RGB² distance).
@@ -135,6 +177,7 @@ pub fn XModeState.recompute_fallbacks(mut x: XModeState, base_pal: [u8; 48]) {
 pub fn XModeState.configure_host(mut x: XModeState, enabled: bool, base_pal: [u8; 48]) {
     x.host_enabled = enabled
     x.active = false
+    x.tiles_active = false
     if enabled {
         if x.binding_table.len() != BINDING_TABLE_LEN {
             x.binding_table = Vec.filled<i16>(BINDING_TABLE_LEN, -1i16)
@@ -143,18 +186,35 @@ pub fn XModeState.configure_host(mut x: XModeState, enabled: bool, base_pal: [u8
                 x.binding_table[i] = -1i16
             }
         }
+        if x.tile_pixels.len() != TILE_VRAM_BYTES {
+            x.tile_pixels = Vec.filled<u8>(TILE_VRAM_BYTES, 0u8)
+        } else {
+            for i in 0..TILE_VRAM_BYTES {
+                x.tile_pixels[i] = 0u8
+            }
+        }
+        if x.tile_attrs.len() != TILE_MAP_CELLS {
+            x.tile_attrs = Vec.filled<u16>(TILE_MAP_CELLS, 0u16)
+        } else {
+            for i in 0..TILE_MAP_CELLS {
+                x.tile_attrs[i] = 0u16
+            }
+        }
         x.slot_mode.clear()
         x.slot_pal.clear()
         x.slot_pixels.clear()
         x.bound_count = 0u16
         x.ext_palette_rgb = DEFAULT_EXT_RGB
         x.sprite_palettes = default_sprite_palettes()
+        x.tile_palettes = default_tile_palettes()
         x.recompute_fallbacks(base_pal)
     } else {
         x.binding_table.clear()
         x.slot_mode.clear()
         x.slot_pal.clear()
         x.slot_pixels.clear()
+        x.tile_pixels.clear()
+        x.tile_attrs.clear()
         x.bound_count = 0u16
     }
 }
@@ -162,13 +222,32 @@ pub fn XModeState.configure_host(mut x: XModeState, enabled: bool, base_pal: [u8
 /// Reset guest X-mode state on C64 hardware reset or `X_CMD_RESET` (preserves `host_enabled`).
 pub fn XModeState.reset_guest(mut x: XModeState, base_pal: [u8; 48]) {
     x.active = false
+    x.tiles_active = false
     if !x.host_enabled {
         return
     }
     x.ext_palette_rgb = DEFAULT_EXT_RGB
     x.sprite_palettes = default_sprite_palettes()
+    x.tile_palettes = default_tile_palettes()
     x.recompute_fallbacks(base_pal)
     x.clear_sprites()
+    x.clear_tiles()
+}
+
+/// Clear all tile patterns and tilemap attributes.
+pub fn XModeState.clear_tiles(mut x: XModeState) {
+    for i in 0..x.tile_pixels.len() {
+        x.tile_pixels[i] = 0u8
+    }
+    x.clear_tilemap()
+}
+
+/// Clear all 40x25 tilemap cell attributes (leaves 1,024 tile patterns loaded).
+pub fn XModeState.clear_tilemap(mut x: XModeState) {
+    for i in 0..x.tile_attrs.len() {
+        x.tile_attrs[i] = 0u16
+    }
+    x.tiles_active = false
 }
 
 /// Clear all enhanced sprite bindings.
@@ -303,11 +382,50 @@ pub fn XModeState.sample_sprite_pixel(x: XModeState, slot: u64, row: u64, px: u6
     x.sprite_palettes[pal_base + (pval - 1u8).to_u64()] & 0x1Fu8
 }
 
+/// O(1) lookup of the 16-bit tile attribute for screen cell `vc` (`0..999`, or `0` if disabled).
+@inline
+pub fn XModeState.lookup_tile_attr(x: XModeState, vc: u16) -> u16 {
+    if !x.active || !x.tiles_active || vc.to_u64() >= x.tile_attrs.len() {
+        return 0u16
+    }
+    x.tile_attrs[vc.to_u64()]
+}
+
+/// Sample one enhanced 8x8 4-color tile pixel for `attr` at `(row: 0..7, px: 0..7)`.
+/// Returns `0xFF` (`TILE_COLOR_BG`) for live `$D021` pass-through, or a 5-bit color index `0..31`.
+@inline
+pub fn XModeState.sample_tile_pixel(x: XModeState, attr: u16, row: u8, px: u8) -> u8 {
+    let tid = (attr & TILE_ATTR_ID_MASK).to_u64()
+    if tid >= TILE_COUNT || x.tile_pixels.len() != TILE_VRAM_BYTES {
+        return TILE_COLOR_BG
+    }
+    let sy = if (attr & TILE_ATTR_VFLIP) != 0u16 { 7u64 - (row & 7u8).to_u64() } else { (row & 7u8).to_u64() }
+    let sx = if (attr & TILE_ATTR_HFLIP) != 0u16 { 7u64 - (px & 7u8).to_u64() } else { (px & 7u8).to_u64() }
+    let byte_off = tid * TILE_BYTES + sy * 2u64 + (sx >> 2u64)
+    let b = x.tile_pixels[byte_off]
+    let shift = (6u64 - ((sx & 3u64) << 1u64)).to_u8()
+    let pval = ((b >> shift) & 0x03u8).to_u64()
+    let pal = ((attr >> 10u16) & 0x07u16).to_u64()
+    x.tile_palettes[pal * 4u64 + pval]
+}
+
+/// Return true if `cmd` is a well-formed Target `$58` command that mutates active RGB palette colors.
+pub fn cmd_changes_palette(cmd: [u8]) -> bool {
+    if cmd.len() < 2u64 {
+        return false
+    }
+    let op = cmd[1u64]
+    op == X_CMD_SET_EXT_COLOR
+        || op == X_CMD_SET_EXT_PALETTE
+        || op == X_CMD_SET_PALETTE_ALL
+        || op == X_CMD_RESET
+}
+
 /// Dispatch a UCI Target `$58` (`'X'`) command against `x`, `base_pal` (colors `0..15`), and `reu`.
 /// Returns `(reply_bytes, status_str)`.
 pub fn handle_uci_command(
     mut x: XModeState,
-    base_pal: [u8; 48],
+    mut base_pal: [u8; 48],
     reu: u64x.reu.Reu,
     cmd: [u8],
 ) -> (Vec<u8>, str) {
@@ -389,6 +507,17 @@ pub fn handle_uci_command(
         x.reset_guest(base_pal)
         return (empty, "00,OK")
     }
+    if op == X_CMD_SET_PALETTE_ALL {
+        if len != 98u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        for i in 0..48u64 {
+            base_pal[i] = cmd[2u64 + i]
+            x.ext_palette_rgb[i] = cmd[50u64 + i]
+        }
+        x.recompute_fallbacks(base_pal)
+        return (empty, "00,OK")
+    }
     if op == X_CMD_SET_SPRITE_PALETTE {
         if len != 10u64 || cmd[2u64] >= 4u8 {
             return (empty, "81,INVALID PARAMS")
@@ -448,6 +577,123 @@ pub fn handle_uci_command(
             return (empty, "81,INVALID PARAMS")
         }
         x.clear_sprites()
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_SET_TILE_PALETTE {
+        if len != 7u64 || cmd[2u64].to_u64() >= TILE_PAL_COUNT {
+            return (empty, "81,INVALID PARAMS")
+        }
+        for i in 0..4u64 {
+            let c = cmd[3u64 + i]
+            if c >= 32u8 && c != TILE_COLOR_BG {
+                return (empty, "81,INVALID PARAMS")
+            }
+        }
+        let base = cmd[2u64].to_u64() * 4u64
+        for i in 0..4u64 {
+            x.tile_palettes[base + i] = cmd[3u64 + i]
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_SET_TILE_INLINE {
+        if len != 4u64 + TILE_BYTES || x.tile_pixels.len() != TILE_VRAM_BYTES {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let tid = cmd[2u64].to_u64() | (cmd[3u64].to_u64() << 8u64)
+        if tid >= TILE_COUNT {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let off = tid * TILE_BYTES
+        for i in 0..TILE_BYTES {
+            x.tile_pixels[off + i] = cmd[4u64 + i]
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_LOAD_TILES_REU {
+        if len != 10u64 || !reu.enabled || x.tile_pixels.len() != TILE_VRAM_BYTES {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let first = cmd[2u64].to_u64() | (cmd[3u64].to_u64() << 8u64)
+        let count = cmd[4u64].to_u64() | (cmd[5u64].to_u64() << 8u64)
+        if count == 0u64 || first >= TILE_COUNT || first + count > TILE_COUNT {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let reu_addr = cmd[6u64].to_u32()
+            | (cmd[7u64].to_u32() << 8u32)
+            | (cmd[8u64].to_u32() << 16u32)
+            | (cmd[9u64].to_u32() << 24u32)
+        let total = count * TILE_BYTES
+        let dst = first * TILE_BYTES
+        for i in 0..total {
+            x.tile_pixels[dst + i] = reu.read_ram_byte(reu_addr + i.to_u32())
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_CLEAR_TILES {
+        if len != 2u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        x.clear_tiles()
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_SET_TILE_CELL {
+        if len != 6u64 || x.tile_attrs.len() != TILE_MAP_CELLS {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let cell = cmd[2u64].to_u64() | (cmd[3u64].to_u64() << 8u64)
+        if cell >= TILE_MAP_CELLS {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let attr = cmd[4u64].to_u16() | (cmd[5u64].to_u16() << 8u16)
+        x.tile_attrs[cell] = attr
+        if (attr & TILE_ATTR_ENABLE) != 0u16 {
+            x.tiles_active = true
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_SET_TILE_ROW {
+        if len != 83u64 || cmd[2u64] >= 25u8 || x.tile_attrs.len() != TILE_MAP_CELLS {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let base = cmd[2u64].to_u64() * 40u64
+        for col in 0..40u64 {
+            let attr = cmd[3u64 + col * 2u64].to_u16() | (cmd[4u64 + col * 2u64].to_u16() << 8u16)
+            x.tile_attrs[base + col] = attr
+            if (attr & TILE_ATTR_ENABLE) != 0u16 {
+                x.tiles_active = true
+            }
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_LOAD_TILEMAP_REU {
+        if len != 10u64 || !reu.enabled || x.tile_attrs.len() != TILE_MAP_CELLS {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let first = cmd[2u64].to_u64() | (cmd[3u64].to_u64() << 8u64)
+        let count = cmd[4u64].to_u64() | (cmd[5u64].to_u64() << 8u64)
+        if count == 0u64 || first >= TILE_MAP_CELLS || first + count > TILE_MAP_CELLS {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let reu_addr = cmd[6u64].to_u32()
+            | (cmd[7u64].to_u32() << 8u32)
+            | (cmd[8u64].to_u32() << 16u32)
+            | (cmd[9u64].to_u32() << 24u32)
+        for i in 0..count {
+            let lo = reu.read_ram_byte(reu_addr + (i * 2u64).to_u32()).to_u16()
+            let hi = reu.read_ram_byte(reu_addr + (i * 2u64 + 1u64).to_u32()).to_u16()
+            let attr = lo | (hi << 8u16)
+            x.tile_attrs[first + i] = attr
+            if (attr & TILE_ATTR_ENABLE) != 0u16 {
+                x.tiles_active = true
+            }
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_CLEAR_TILEMAP {
+        if len != 2u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        x.clear_tilemap()
         return (empty, "00,OK")
     }
     (empty, "21,UNKNOWN COMMAND")

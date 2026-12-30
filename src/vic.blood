@@ -441,7 +441,16 @@ pub struct VicII {
     // Initialized to Colodore; survives C64 reset until explicitly changed or reset.
     pub palette_rgb: [u8; 48],
 
-    // Optional presentation-only X mode (32 colors, 4 sprite palettes, 126-byte sprites)
+    // Per-scanline raster palette snapshots (zero per-line cost when palette is static).
+    // 312 lines * 32 colors * 3 RGB bytes = 29,952 bytes per buffer, O(1) swapped at frame end.
+    priv line_pal_dbuf: Vec<u8>,
+    priv line_pal_displayed: Vec<u8>,
+    priv pal_split_dbuf: bool,
+    priv pal_split_displayed: bool,
+    priv pal_synced_line: u16,
+
+    // Optional presentation-only X mode (32 colors, 4 sprite palettes, 126-byte sprites,
+    // 1,024 8x8 4-color tiles with H/V flip and 8 selectable tile palettes)
     pub xmode: u64x.xmode.XModeState,
     priv x_vbank_idx: u8,
     priv x_spr_slot: [i16; 8],
@@ -449,6 +458,14 @@ pub struct VicII {
     priv x_spr_px: [u8; 8],
     priv x_spr_active_bits: u8,
     priv x_spr_expx_flops: u8,
+    priv x_tbuf: [u16; 40],
+    priv x_tbuf_pipe0_reg: u16,
+    priv x_tbuf_pipe1_reg: u16,
+    priv x_tbuf_reg: u16,
+    priv x_rc_pipe0_reg: u8,
+    priv x_rc_pipe1_reg: u8,
+    priv x_rc_reg: u8,
+    priv x_tile_px: u8,
 
     // C64 Ultimate turbo registers & sub-cycle color state (TRX64 vic.rs / T29)
     pub u64_turbo_enabled: bool,
@@ -555,6 +572,11 @@ pub fn VicII.new_with_model(model: VideoModel) -> VicII {
         dbuf_offset: 0u64,
         dbuf_line: 0u64,
         palette_rgb: COLODORE_RGB,
+        line_pal_dbuf: Vec.filled<u8>(312u64 * 96u64, 0u8),
+        line_pal_displayed: Vec.filled<u8>(312u64 * 96u64, 0u8),
+        pal_split_dbuf: false,
+        pal_split_displayed: false,
+        pal_synced_line: 0u16,
         xmode: u64x.xmode.XModeState.disabled(),
         x_vbank_idx: 0u8,
         x_spr_slot: [-1i16; 8],
@@ -562,6 +584,14 @@ pub fn VicII.new_with_model(model: VideoModel) -> VicII {
         x_spr_px: [0u8; 8],
         x_spr_active_bits: 0u8,
         x_spr_expx_flops: 0u8,
+        x_tbuf: [0u16; 40],
+        x_tbuf_pipe0_reg: 0u16,
+        x_tbuf_pipe1_reg: 0u16,
+        x_tbuf_reg: 0u16,
+        x_rc_pipe0_reg: 0u8,
+        x_rc_pipe1_reg: 0u8,
+        x_rc_reg: 0u8,
+        x_tile_px: 0u8,
         u64_turbo_enabled: false,
         u64_regs_en: 0u8,
         u64_speed_prefer: 0x80u8,
@@ -632,6 +662,9 @@ pub fn VicII.reset(mut v: VicII) {
     v.vbuf_reg = 0u8
     v.dmli = 0u64
     v.xmode.reset_guest(v.palette_rgb)
+    v.pal_split_dbuf = false
+    v.pal_split_displayed = false
+    v.pal_synced_line = 0u16
     v.x_vbank_idx = 0u8
     for i in 0..8u64 {
         v.x_spr_slot[i] = -1i16
@@ -640,6 +673,16 @@ pub fn VicII.reset(mut v: VicII) {
     }
     v.x_spr_active_bits = 0u8
     v.x_spr_expx_flops = 0u8
+    for i in 0..40u64 {
+        v.x_tbuf[i] = 0u16
+    }
+    v.x_tbuf_pipe0_reg = 0u16
+    v.x_tbuf_pipe1_reg = 0u16
+    v.x_tbuf_reg = 0u16
+    v.x_rc_pipe0_reg = 0u8
+    v.x_rc_pipe1_reg = 0u8
+    v.x_rc_reg = 0u8
+    v.x_tile_px = 0u8
     v.turbo_div = 1u32
     v.turbo_phase = 0u32
     v.subcycle_mask = 0u16
@@ -819,6 +862,15 @@ priv fn VicII.start_of_frame_reset(mut v: VicII) {
     v.vcbase = 0u16
     v.vc = 0u16
     v.frame += 1u64
+    // Finalize any per-scanline raster palette snapshots for the completed frame
+    if v.pal_split_dbuf {
+        v.fill_line_palettes_to(FB_H.to_u16())
+    }
+    let finished_pal = std.mem.take(mut v.line_pal_dbuf)
+    v.line_pal_dbuf = std.mem.replace(mut v.line_pal_displayed, move finished_pal)
+    v.pal_split_displayed = v.pal_split_dbuf
+    v.pal_split_dbuf = false
+    v.pal_synced_line = 0u16
     // O(1) pointer swap: publish completed `dbuf` into `displayed` with zero allocation.
     let finished = std.mem.take(mut v.dbuf)
     v.dbuf = std.mem.replace(mut v.displayed, move finished)
@@ -995,9 +1047,15 @@ priv fn VicII.fetch_matrix(mut v: VicII, ram: [u8], char_rom: [u8], romh: [u8], 
     if v.prefetch_cycles != 0u8 {
         v.vbuf[vmli] = 0xFFu8
         v.cbuf[vmli] = vic_color_read(color_ram, v.vc)
+        v.x_tbuf[vmli] = 0u16
     } else {
         v.vbuf[vmli] = vic_phi1_read(ram, char_rom, romh, romh_off, ultimax_romh, vbank, v.v_fetch_addr(v.vc))
         v.cbuf[vmli] = vic_color_read(color_ram, v.vc)
+        v.x_tbuf[vmli] = if v.xmode.active && v.xmode.tiles_active {
+            v.xmode.lookup_tile_attr(v.vc)
+        } else {
+            0u16
+        }
     }
 }
 
@@ -1448,8 +1506,42 @@ pub fn VicII.read_reg_mut(mut v: VicII, offset: u8) -> u8 {
 }
 
 // =============================================================================
-// Runtime-programmable 16-color RGB palette (C64 Ultimate / VICE .vpl)
+// Runtime-programmable 16/32-color RGB palette & per-scanline raster snapshots
 // =============================================================================
+
+/// Fill `line_pal_dbuf[y]` for `y` in `pal_synced_line .. end_line` with the current 32-color RGB table.
+priv fn VicII.fill_line_palettes_to(mut v: VicII, end_line: u16) {
+    let limit = if end_line.to_u64() > FB_H { FB_H } else { end_line.to_u64() }
+    let start = v.pal_synced_line.to_u64()
+    if start >= limit {
+        return
+    }
+    for y in start..limit {
+        let base = y * 96u64
+        for i in 0..48u64 {
+            v.line_pal_dbuf[base + i] = v.palette_rgb[i]
+            v.line_pal_dbuf[base + 48u64 + i] = v.xmode.ext_palette_rgb[i]
+        }
+    }
+    v.pal_synced_line = limit.to_u16()
+}
+
+/// Snapshot the pre-change palette for all scanlines already completed in the current frame.
+priv fn VicII.snapshot_palette_before_change(mut v: VicII) {
+    if v.raster_line == 0u16 && v.raster_cycle == 0u16 && !v.pal_split_dbuf {
+        return
+    }
+    v.fill_line_palettes_to(v.raster_line)
+    v.pal_split_dbuf = true
+}
+
+/// Dispatch a UCI Target `$58` command with automatic per-scanline palette snapshotting.
+pub fn VicII.dispatch_xmode_uci(mut v: VicII, reu: u64x.reu.Reu, cmd: [u8]) -> (Vec<u8>, str) {
+    if u64x.xmode.cmd_changes_palette(cmd) {
+        v.snapshot_palette_before_change()
+    }
+    u64x.xmode.handle_uci_command(mut v.xmode, mut v.palette_rgb, reu, cmd)
+}
 
 /// Replace all 16 RGB palette entries from a 48-byte `[R0, G0, B0, ...]` slice.
 /// Returns `false` without mutating state if `rgb.len() != 48`.
@@ -1457,8 +1549,12 @@ pub fn VicII.set_palette_rgb(mut v: VicII, rgb: [u8]) -> bool {
     if rgb.len() != 48u64 {
         return false
     }
+    v.snapshot_palette_before_change()
     for i in 0..48u64 {
         v.palette_rgb[i] = rgb[i]
+    }
+    if v.xmode.host_enabled {
+        v.xmode.recompute_fallbacks(v.palette_rgb)
     }
     true
 }
@@ -1468,10 +1564,14 @@ pub fn VicII.set_palette_color(mut v: VicII, idx: u8, r: u8, g: u8, b: u8) -> bo
     if idx >= 16u8 {
         return false
     }
+    v.snapshot_palette_before_change()
     let off = idx.to_u64() * 3u64
     v.palette_rgb[off] = r
     v.palette_rgb[off + 1u64] = g
     v.palette_rgb[off + 2u64] = b
+    if v.xmode.host_enabled {
+        v.xmode.recompute_fallbacks(v.palette_rgb)
+    }
     true
 }
 
@@ -1484,8 +1584,12 @@ pub fn VicII.get_palette_rgb(v: VicII, mut out: [u8]) {
 
 /// Restore the default Colodore 16-color RGB palette.
 pub fn VicII.reset_palette(mut v: VicII) {
+    v.snapshot_palette_before_change()
     for i in 0..48u64 {
         v.palette_rgb[i] = COLODORE_RGB[i]
+    }
+    if v.xmode.host_enabled {
+        v.xmode.recompute_fallbacks(v.palette_rgb)
     }
 }
 
@@ -1584,6 +1688,22 @@ pub fn parse_vpl(text: str) -> Option<[u8; 48]> {
 /// `out` must have length >= `PAL_RGBA_LEN` (417,792 bytes). Zero heap allocation.
 pub fn VicII.render_rgba(v: VicII, mut out: [u8]) {
     let dst: u64 = 0u64
+    if v.pal_split_displayed {
+        for y in 0..PAL_CROP_H {
+            let line = PAL_CROP_Y0 + y
+            let row_base = line * FB_W + PAL_CROP_X0
+            let pal_base = line * 96u64
+            for x in 0..PAL_CROP_W {
+                let ci = pal_base + (v.displayed[row_base + x] & 0x1Fu8).to_u64() * 3u64
+                out[dst] = v.line_pal_displayed[ci]
+                out[dst + 1u64] = v.line_pal_displayed[ci + 1u64]
+                out[dst + 2u64] = v.line_pal_displayed[ci + 2u64]
+                out[dst + 3u64] = 0xFFu8
+                dst += 4u64
+            }
+        }
+        return
+    }
     if !v.xmode.active {
         for y in 0..PAL_CROP_H {
             let row_base = (PAL_CROP_Y0 + y) * FB_W + PAL_CROP_X0

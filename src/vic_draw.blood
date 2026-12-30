@@ -44,6 +44,9 @@ priv fn draw_graphics(mut v: VicII, i: u64) {
         v.cbuf_reg = v.cbuf_pipe1_reg
         v.gbuf_reg = v.gbuf_pipe1_reg
         v.gbuf_mc_flop = 1u8
+        v.x_tbuf_reg = v.x_tbuf_pipe1_reg
+        v.x_rc_reg = v.x_rc_pipe1_reg
+        v.x_tile_px = 0u8
     }
 
     if v.vmode16_pipe2 != 0u8 {
@@ -78,6 +81,19 @@ priv fn draw_graphics(mut v: VicII, i: u64) {
         0x15u8 => COL_D021 + (v.vbuf_reg >> 6u8)
         _ => raw_cc
     }
+
+    // Presentation-only X Tile Mode substitution (8x8 4-color tiles with H/V flip).
+    // `pri_buffer[i]` stays driven by standard VIC-II pixels so $D01B priority and
+    // $D01F sprite-background collisions stay 100% identical to Standard mode.
+    if v.xmode.active && (v.x_tbuf_reg & u64x.xmode.TILE_ATTR_ENABLE) != 0u16 {
+        let col = v.xmode.sample_tile_pixel(v.x_tbuf_reg, v.x_rc_reg, v.x_tile_px)
+        cc = if col == u64x.xmode.TILE_COLOR_BG {
+            COL_D021
+        } else {
+            0x80u8 | (col & 0x1Fu8)
+        }
+    }
+    v.x_tile_px = (v.x_tile_px + 1u8) & 7u8
 
     v.render_buffer[i] = cc
     v.pri_buffer[i] = pixel_pri
@@ -118,6 +134,8 @@ priv fn draw_graphics8(mut v: VicII, cycle_flags: u32) {
     v.vbuf_pipe1_reg = v.vbuf_pipe0_reg
     v.cbuf_pipe1_reg = v.cbuf_pipe0_reg
     v.gbuf_pipe1_reg = v.gbuf_pipe0_reg
+    v.x_tbuf_pipe1_reg = v.x_tbuf_pipe0_reg
+    v.x_rc_pipe1_reg = v.x_rc_pipe0_reg
 
     if vis_en && !v.vborder {
         v.gbuf_pipe0_reg = v.gbuf
@@ -130,12 +148,18 @@ priv fn draw_graphics8(mut v: VicII, cycle_flags: u32) {
         if !v.idle_state {
             v.vbuf_pipe0_reg = v.vbuf[v.dmli]
             v.cbuf_pipe0_reg = v.cbuf[v.dmli]
+            v.x_tbuf_pipe0_reg = v.x_tbuf[v.dmli]
+            v.x_rc_pipe0_reg = v.rc
             v.dmli += 1u64
         } else {
             v.vbuf_pipe0_reg = 0u8
             v.cbuf_pipe0_reg = 0u8
+            v.x_tbuf_pipe0_reg = 0u16
+            v.x_rc_pipe0_reg = 0u8
         }
     } else {
+        v.x_tbuf_pipe0_reg = 0u16
+        v.x_rc_pipe0_reg = 0u8
         v.dmli = 0u64
     }
 }

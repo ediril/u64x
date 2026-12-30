@@ -327,3 +327,300 @@ priv fn run_multiplex_frame_zero_alloc(mut b: u64x.bus.C64Bus, mut rgba: [u8]) {
     }
     b.vic.render_rgba(mut rgba)
 }
+
+priv fn pixel_rgb_at(rgba: [u8], x: u64, y: u64) -> (u8, u8, u8) {
+    let o = (y * u64x.vic.PAL_CROP_W + x) * 4u64
+    (rgba[o], rgba[o + 1u64], rgba[o + 2u64])
+}
+
+test "x-mode tile mode renders 1,024-char 8x8 4-color tiles with H/V flip, $D021 pass-through, REU bulk load, and fallback" {
+    let b = make_io_bus(true)
+    b.write(0xD011u16, 0x1Bu8)
+    b.write(0xD016u16, 0x08u8)
+    b.write(0xD018u16, 0x14u8) // Screen $0400, Charset $1000
+    b.write(0xD020u16, 0x00u8)
+    b.write(0xD021u16, 0x06u8) // Blue background ($D021 = 6)
+
+    // Standard fallback screen: char 0 (blank) in cells 0..3, char 1 (solid 0xFF white) in cell 4
+    for i in 0..1000u64 {
+        b.ram[0x0400u64 + i] = 0u8
+        b.color_ram[i] = 1u8 // white
+    }
+    b.ram[0x0404u64] = 1u8
+    for r in 0..8u64 {
+        b.char_rom[r] = 0x00u8
+        b.char_rom[8u64 + r] = 0xFFu8
+    }
+
+    // Enable X mode, program ext colors 16, 17, 18, and tile palette 2 -> [0xFF ($D021), 16, 17, 18]
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_ENABLE, 1u8])
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_EXT_COLOR, 16u8, 0xEEu8, 0x22u8, 0x11u8]) // red
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_EXT_COLOR, 17u8, 0x22u8, 0xEEu8, 0x33u8]) // green
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_EXT_COLOR, 18u8, 0xEEu8, 0xDDu8, 0x11u8]) // gold
+    let (_, st_tp) = x_send(mut b, [
+        u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_TILE_PALETTE, 2u8,
+        u64x.xmode.TILE_COLOR_BG, 16u8, 17u8, 18u8,
+    ])
+    assert st_tp == "00,OK"
+
+    // Build asymmetric 8x8 2bpp tile #513 (> 255!) in REU at $004000:
+    // Row 0: px0=1 (01_00_00_00 = 0x40), px7=2 (00_00_00_10 = 0x02)
+    // Rows 1..6: all 0 ($D021 pass-through)
+    // Row 7: px0=3 (11_00_00_00 = 0xC0), px7=0 (00_00_00_00 = 0x00)
+    for i in 0..16u64 { b.reu.ram[0x4000u64 + i] = 0u8 }
+    b.reu.ram[0x4000u64 + 0u64] = 0x40u8
+    b.reu.ram[0x4000u64 + 1u64] = 0x02u8
+    b.reu.ram[0x4000u64 + 14u64] = 0xC0u8
+    b.reu.ram[0x4000u64 + 15u64] = 0x00u8
+
+    // Bulk load 1 tile into slot 513 ($0201) from REU $004000
+    let (_, st_lt) = x_send(mut b, [
+        u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_LOAD_TILES_REU,
+        0x01u8, 0x02u8, // first = 513
+        0x01u8, 0x00u8, // count = 1
+        0x00u8, 0x40u8, 0x00u8, 0x00u8,
+    ])
+    assert st_lt == "00,OK"
+
+    // Place tile #513 with palette 2 in cells 0..3: normal, H-flip, V-flip, H+V-flip via REU tilemap load
+    // Cell 4 stays 0 (bit 15 = 0 -> standard VIC white char 1)
+    let base_attr: u16 = u64x.xmode.TILE_ATTR_ENABLE | (2u16 << 10u16) | 513u16
+    let attrs: [u16; 4] = [
+        base_attr,
+        base_attr | u64x.xmode.TILE_ATTR_HFLIP,
+        base_attr | u64x.xmode.TILE_ATTR_VFLIP,
+        base_attr | u64x.xmode.TILE_ATTR_HFLIP | u64x.xmode.TILE_ATTR_VFLIP,
+    ]
+    for i in 0..4u64 {
+        b.reu.ram[0x5000u64 + i * 2u64] = (attrs[i] & 0xFFu16).to_u8()
+        b.reu.ram[0x5000u64 + i * 2u64 + 1u64] = (attrs[i] >> 8u16).to_u8()
+    }
+    let (_, st_lm) = x_send(mut b, [
+        u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_LOAD_TILEMAP_REU,
+        0x00u8, 0x00u8, // first cell = 0
+        0x04u8, 0x00u8, // count = 4
+        0x00u8, 0x50u8, 0x00u8, 0x00u8,
+    ])
+    assert st_lm == "00,OK"
+
+    run_bus_frame(mut b) // complete power-on frame 0
+    run_bus_frame(mut b) // stable steady-state frame with row 0 at raster line 51 (crop y=35)
+    let rgba = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    b.vic.render_rgba(mut rgba)
+
+    // Find top-left origin (x0, y0) of cell 0 by locating the unique red pixel (0xEE, 0x22, 0x11)
+    let found_c0 = false
+    let x0: u64 = 0u64
+    let y0: u64 = 0u64
+    for y in 0..u64x.vic.PAL_CROP_H {
+        for x in 0..u64x.vic.PAL_CROP_W {
+            let (r, g, bl) = pixel_rgb_at(rgba, x, y)
+            if r == 0xEEu8 && g == 0x22u8 && bl == 0x11u8 && !found_c0 {
+                x0 = x; y0 = y; found_c0 = true
+            }
+        }
+    }
+    assert found_c0
+    assert y0 == 35u64
+
+    // Colodore blue (color 6) = (0x2E, 0x2C, 0x9B)
+    let bg_r = b.vic.palette_rgb[18u64]; let bg_g = b.vic.palette_rgb[19u64]; let bg_b = b.vic.palette_rgb[20u64]
+
+    // Cell 0 (normal): (0,0)=red, (7,0)=green, (0,7)=gold, (7,7)=$D021 blue
+    assert pixel_rgb_at(rgba, x0 + 7u64, y0) == (0x22u8, 0xEEu8, 0x33u8)
+    assert pixel_rgb_at(rgba, x0, y0 + 7u64) == (0xEEu8, 0xDDu8, 0x11u8)
+    assert pixel_rgb_at(rgba, x0 + 7u64, y0 + 7u64) == (bg_r, bg_g, bg_b)
+
+    // Cell 1 (H-flip): (0,0)=green, (7,0)=red, (7,7)=gold
+    let c1 = x0 + 8u64
+    assert pixel_rgb_at(rgba, c1, y0) == (0x22u8, 0xEEu8, 0x33u8)
+    assert pixel_rgb_at(rgba, c1 + 7u64, y0) == (0xEEu8, 0x22u8, 0x11u8)
+    assert pixel_rgb_at(rgba, c1 + 7u64, y0 + 7u64) == (0xEEu8, 0xDDu8, 0x11u8)
+
+    // Cell 2 (V-flip): (0,0)=gold, (0,7)=red, (7,7)=green
+    let c2 = x0 + 16u64
+    assert pixel_rgb_at(rgba, c2, y0) == (0xEEu8, 0xDDu8, 0x11u8)
+    assert pixel_rgb_at(rgba, c2, y0 + 7u64) == (0xEEu8, 0x22u8, 0x11u8)
+    assert pixel_rgb_at(rgba, c2 + 7u64, y0 + 7u64) == (0x22u8, 0xEEu8, 0x33u8)
+
+    // Cell 3 (H+V-flip): (7,0)=gold, (7,7)=red, (0,7)=green
+    let c3 = x0 + 24u64
+    assert pixel_rgb_at(rgba, c3 + 7u64, y0) == (0xEEu8, 0xDDu8, 0x11u8)
+    assert pixel_rgb_at(rgba, c3 + 7u64, y0 + 7u64) == (0xEEu8, 0x22u8, 0x11u8)
+    assert pixel_rgb_at(rgba, c3, y0 + 7u64) == (0x22u8, 0xEEu8, 0x33u8)
+
+    // Cell 4 (bit 15 = 0 -> standard VIC white char 1)
+    let c4 = x0 + 32u64
+    assert pixel_rgb_at(rgba, c4, y0) == (0xFFu8, 0xFFu8, 0xFFu8)
+
+    // Disabling X mode cleanly restores standard blank blue background in cell 0
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_ENABLE, 0u8])
+    run_bus_frame(mut b)
+    b.vic.render_rgba(mut rgba)
+    assert pixel_rgb_at(rgba, x0, y0) == (bg_r, bg_g, bg_b)
+    assert pixel_rgb_at(rgba, c4, y0) == (0xFFu8, 0xFFu8, 0xFFu8)
+}
+
+test "x-mode tile mode obeys $D016 fine scroll and preserves standard $D01F sprite-background collisions" {
+    let b = make_io_bus(true)
+    b.write(0xD011u16, 0x1Bu8)
+    b.write(0xD016u16, 0x08u8) // xscroll = 0
+    b.write(0xD018u16, 0x14u8)
+    b.write(0xD020u16, 0x00u8)
+    b.write(0xD021u16, 0x00u8)
+
+    // Standard screen all blank (char 0 = 0x00 -> zero background collision!)
+    for i in 0..1000u64 { b.ram[0x0400u64 + i] = 0u8; b.color_ram[i] = 1u8 }
+    for r in 0..8u64 { b.char_rom[r] = 0u8 }
+
+    // Solid white sprite 0 positioned directly over cell 0 (top-left visible area)
+    b.ram[0x07F8u64] = 0x80u8
+    for i in 0..63u64 { b.ram[0x2000u64 + i] = 0xFFu8 }
+    b.write(0xD000u16, 24u8)
+    b.write(0xD001u16, 50u8)
+    b.write(0xD015u16, 0x01u8)
+
+    // Enable X mode + solid opaque 8x8 tile #1 at cell 0 (col 0, row 0) and cell 41 (col 1, row 1)
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_ENABLE, 1u8])
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_EXT_COLOR, 16u8, 0x33u8, 0xCCu8, 0xFFu8])
+    let _ = x_send(mut b, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_TILE_PALETTE, 0u8, 16u8, 16u8, 16u8, 16u8])
+    let tile_cmd = Vec.filled<u8>(20u64, 0x55u8)
+    tile_cmd[0u64] = u64x.xmode.TARGET_XMODE; tile_cmd[1u64] = u64x.xmode.X_CMD_SET_TILE_INLINE
+    tile_cmd[2u64] = 1u8; tile_cmd[3u64] = 0u8
+    let _ = x_send(mut b, tile_cmd)
+
+    let attr = u64x.xmode.TILE_ATTR_ENABLE | 1u16
+    let _ = x_send(mut b, [
+        u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_TILE_CELL,
+        0u8, 0u8, (attr & 0xFFu16).to_u8(), (attr >> 8u16).to_u8(),
+    ])
+    // Also place tile at row 5, col 5 (cell 205) away from sprite 0 so we can measure $D016 shift cleanly
+    let _ = x_send(mut b, [
+        u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_TILE_CELL,
+        205u8, 0u8, (attr & 0xFFu16).to_u8(), (attr >> 8u16).to_u8(),
+    ])
+
+    run_bus_frame(mut b) // complete power-on frame 0
+    let _ = b.read(0xD01Fu16) // clear any power-on latch
+    run_bus_frame(mut b)
+    // Sprite 0 overlaps solid X tile at cell 0, but base C64 char is blank -> $D01F MUST stay 0!
+    assert b.read(0xD01Fu16) == 0u8
+
+    // Measure leftmost X of cell 205 (row 5 -> y=75..82) at xscroll=0 vs xscroll=3
+    let rgba0 = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    b.vic.render_rgba(mut rgba0)
+    let x_scroll0: u64 = 999u64
+    for x in 0..u64x.vic.PAL_CROP_W {
+        let (r, g, bl) = pixel_rgb_at(rgba0, x, 80u64)
+        if r == 0x33u8 && g == 0xCCu8 && bl == 0xFFu8 && x < x_scroll0 {
+            x_scroll0 = x
+        }
+    }
+    assert x_scroll0 < 999u64
+
+    b.write(0xD016u16, 0x0Bu8) // xscroll = 3
+    run_bus_frame(mut b)
+    let rgba3 = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    b.vic.render_rgba(mut rgba3)
+    let x_scroll3: u64 = 999u64
+    for x in 0..u64x.vic.PAL_CROP_W {
+        let (r, g, bl) = pixel_rgb_at(rgba3, x, 80u64)
+        if r == 0x33u8 && g == 0xCCu8 && bl == 0xFFu8 && x < x_scroll3 {
+            x_scroll3 = x
+        }
+    }
+    assert x_scroll3 == x_scroll0 + 3u64
+}
+
+test "per-scanline raster palette changes work in both Standard Ultimate (UCI $53) and Ultimate X ($14 bulk swap)" {
+    // 1. Standard Ultimate: mid-frame UCI Control $53 changes color 0 from red (top) to blue (bottom)
+    let b_std = make_io_bus(false)
+    b_std.write(0xD020u16, 0x00u8)
+    b_std.write(0xD021u16, 0x00u8)
+    let _ = x_send(mut b_std, [u64x.uci.TARGET_CONTROL, u64x.uci.CTRL_CMD_SET_PALETTE_COLOR, 0u8, 0xE0u8, 0x10u8, 0x20u8])
+
+    let f0 = b_std.vic.frame
+    let swapped = false
+    while b_std.vic.frame == f0 {
+        if !swapped && b_std.vic.raster_line == 150u16 && b_std.vic.raster_cycle == 0u16 {
+            let _ = x_send(mut b_std, [u64x.uci.TARGET_CONTROL, u64x.uci.CTRL_CMD_SET_PALETTE_COLOR, 0u8, 0x10u8, 0x30u8, 0xE0u8])
+            swapped = true
+        }
+        let vbank = b_std.vic_bank_base()
+        let _ = b_std.vic.tick(b_std.ram, b_std.char_rom, b_std.color_ram, vbank)
+    }
+    let rgba_std = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+    b_std.vic.render_rgba(mut rgba_std)
+    // PAL_CROP_Y0=16: y=40 -> raster line 56 (red), y=200 -> raster line 216 (blue)
+    assert pixel_rgb_at(rgba_std, 10u64, 40u64) == (0xE0u8, 0x10u8, 0x20u8)
+    assert pixel_rgb_at(rgba_std, 10u64, 200u64) == (0x10u8, 0x30u8, 0xE0u8)
+
+    // 2. Ultimate X: atomic 32-color bulk swap ($14) mid-frame changes BOTH color 0 and ext color 16 cleanly
+    let b_x = make_io_bus(true)
+    b_x.write(0xD011u16, 0x1Bu8)
+    b_x.write(0xD016u16, 0x08u8)
+    b_x.write(0xD018u16, 0x14u8)
+    b_x.write(0xD020u16, 0x00u8)
+    b_x.write(0xD021u16, 0x00u8)
+    let _ = x_send(mut b_x, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_ENABLE, 1u8])
+    let _ = x_send(mut b_x, [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_SET_TILE_PALETTE, 0u8, 16u8, 16u8, 16u8, 16u8])
+    // Fill entire 40x25 map with tile #0 using ext color 16 via row command ($51)
+    let row_cmd = Vec.with_capacity<u8>(83u64)
+    let a0 = u64x.xmode.TILE_ATTR_ENABLE
+    for r in 0..25u8 {
+        row_cmd.clear()
+        row_cmd.push(u64x.xmode.TARGET_XMODE)
+        row_cmd.push(u64x.xmode.X_CMD_SET_TILE_ROW)
+        row_cmd.push(r)
+        for _ in 0..40u64 {
+            row_cmd.push((a0 & 0xFFu16).to_u8())
+            row_cmd.push((a0 >> 8u16).to_u8())
+        }
+        let (_, st_r) = x_send(mut b_x, row_cmd)
+        assert st_r == "00,OK"
+    }
+
+    // Build two 98-byte X_CMD_SET_PALETTE_ALL payloads: top (sunset orange) vs bottom (deep teal)
+    let pal_top = Vec.filled<u8>(98u64, 0u8)
+    pal_top[0u64] = u64x.xmode.TARGET_XMODE; pal_top[1u64] = u64x.xmode.X_CMD_SET_PALETTE_ALL
+    pal_top[2u64] = 0x40u8; pal_top[3u64] = 0x10u8; pal_top[4u64] = 0x30u8       // color 0 (border) = plum
+    pal_top[50u64] = 0xFFu8; pal_top[51u64] = 0x80u8; pal_top[52u64] = 0x20u8    // color 16 (tiles) = sunset orange
+
+    let pal_bot = Vec.filled<u8>(98u64, 0u8)
+    pal_bot[0u64] = u64x.xmode.TARGET_XMODE; pal_bot[1u64] = u64x.xmode.X_CMD_SET_PALETTE_ALL
+    pal_bot[2u64] = 0x08u8; pal_bot[3u64] = 0x20u8; pal_bot[4u64] = 0x10u8       // color 0 (border) = pine
+    pal_bot[50u64] = 0x10u8; pal_bot[51u64] = 0xB8u8; pal_bot[52u64] = 0xA8u8    // color 16 (tiles) = teal
+
+    let (_, st_pt) = x_send(mut b_x, pal_top)
+    assert st_pt == "00,OK"
+    let rgba_x = Vec.filled<u8>(u64x.vic.PAL_RGBA_LEN, 0u8)
+
+    // Execute mid-frame raster palette swap + render_rgba with zero heap allocations!
+    run_raster_pal_frame_zero_alloc(mut b_x, pal_bot, mut rgba_x)
+
+    // Border (x=4) & tile playfield (x=100) must show top colors at y=70 (line 86) and bottom colors at y=180 (line 196)
+    assert pixel_rgb_at(rgba_x, 4u64, 70u64) == (0x40u8, 0x10u8, 0x30u8)
+    assert pixel_rgb_at(rgba_x, 100u64, 70u64) == (0xFFu8, 0x80u8, 0x20u8)
+    assert pixel_rgb_at(rgba_x, 4u64, 180u64) == (0x08u8, 0x20u8, 0x10u8)
+    assert pixel_rgb_at(rgba_x, 100u64, 180u64) == (0x10u8, 0xB8u8, 0xA8u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_raster_pal_frame_zero_alloc(mut b: u64x.bus.C64Bus, pal_cmd: [u8], mut rgba: [u8]) {
+    let f0 = b.vic.frame
+    let swapped = false
+    while b.vic.frame == f0 {
+        if !swapped && b.vic.raster_line == 150u16 && b.vic.raster_cycle == 0u16 {
+            for i in 0..pal_cmd.len() {
+                b.write(0xDF1Du16, pal_cmd[i])
+            }
+            b.write(0xDF1Cu16, 0x01u8) // PUSH_CMD
+            while (b.read(0xDF1Cu16) & 0x40u8) != 0u8 { let _ = b.read(0xDF1Fu16) }
+            b.write(0xDF1Cu16, 0x02u8) // DATA_ACC
+            swapped = true
+        }
+        let vbank = b.vic_bank_base()
+        let _ = b.vic.tick(b.ram, b.char_rom, b.color_ram, vbank)
+    }
+    b.vic.render_rgba(mut rgba)
+}

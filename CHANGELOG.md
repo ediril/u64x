@@ -4,6 +4,16 @@ All notable completed milestones and changes to `u64x` are recorded here.
 
 ## Unreleased
 
+### Milestone 7 — Ultimate X Tile Mode & Per-Scanline Raster Palettes (2026-12-29)
+- Added presentation-only **X Tile Mode** to `src/xmode.blood` over UCI Target `$58`:
+  - **1,024 `8×8` 4-color tiles** (`16 bytes/tile`, `16 KB` pattern VRAM) loadable inline (`$41` `X_CMD_SET_TILE_INLINE`) or via bulk REU DMA (`$42` `X_CMD_LOAD_TILES_REU`), plus clear (`$43`).
+  - **8 selectable 4-color tile palettes** (`$40` `X_CMD_SET_TILE_PALETTE`), mapping pixel values `0..3` into any of the 32 active colors or `$FF` (pass-through to live VIC-II `$D021` background color).
+  - **16-bit per-cell `40×25` tile attributes** (`$50` single cell, `$51` full 40-column row, `$52` REU bulk tilemap load, `$53` clear): 10-bit tile index (`0..1023`), 3-bit tile palette (`0..7`), H-flip (`bit 13`), V-flip (`bit 14`), and per-cell enable (`bit 15`, allowing standard PETSCII HUDs/text to mix seamlessly with X tiles).
+  - Wired into `VicII.fetch_matrix` (`src/vic.blood`) and `draw_graphics` / `draw_graphics8` (`src/vic_draw.blood`) so `$D011`/`$D016` fine scrolling, 38-col/24-row borders, raster splits, sprite priority (`$D01B`), and `$D01F` sprite-background collisions remain driven by standard C64 screen RAM.
+- Added **per-scanline raster palette resolution** in `src/vic.blood` and atomic 32-color bulk palette load (`$14` `X_CMD_SET_PALETTE_ALL`) so mid-frame palette changes (both Standard Ultimate UCI `$52–$54` and Ultimate X `$58`) take effect on the exact raster line written, with O(1) frame-end swaps and zero per-line overhead on frames with static palettes.
+- Eliminated per-command heap allocations in `Uci.dispatch_pending` (`src/uci.blood`) using a pre-allocated command buffer and `submit_reply_str`, making mid-frame raster UCI palette swaps zero-allocation (`@budget(max_heap_allocs: 0)`).
+- Expanded `src/xmode_tests.blood` with black-box tests for 1,024-char tile rendering, H/V flip, `$D021` pass-through, REU bulk tile/tilemap loading, `$D016` fine scroll, `$D01F` collision parity, and zero-alloc per-scanline raster palette splits.
+
 ### Milestone 6 — X mode (opt-in enhancements with graceful fallback) (2026-12-29)
 - Added `src/xmode.blood` (`u64x.xmode`) implementing opt-in presentation-only X mode via UCI Target `$58` (`'X'`), activated on the host via `--ultimate-x` (implies `--ultimate`) and on the guest via `X_CMD_ENABLE`:
   - **32 active programmable RGB colors:** 16 standard colors (`0..15`, shared single-owner with `VicII.palette_rgb`) plus 16 extended colors (`16..31`) with automatic Euclidean nearest-color fallbacks (`0..15`) and optional developer-specified fallback overrides (`X_CMD_SET_EXT_COLOR`, `X_CMD_SET_EXT_PALETTE`, `X_CMD_GET_FALLBACK`).

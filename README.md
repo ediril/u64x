@@ -21,10 +21,11 @@ A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [
 | **Audio (SID & PCM)** | Single 6581/8580 SID (`$D400`, mono, 44.1 kHz) | Dual SID stereo (`$D400` + `$D420`) + 8-voice REU DMA PCM sampler (`$DF20–$DFFF`) | Same as Ultimate |
 | **Multi-SID (3–8 SIDs) & SFX Sound Expander / Sampler** | | | |
 | **UCI (`$DF1C` / `$DE1C`)** | | DOS (`$01`/`$02`, host dir via `--uci-dir`) + Control (`$04`) | + Target `$58` (`'X'`) |
-| **Color palette** | 16 colors (Colodore, or `--palette <.vpl>`) | 16 programmable RGB colors (UCI `$51–$54`) | 32 programmable RGB colors (16 standard + 16 extended with auto/overridable `0..15` fallbacks) |
+| **Color palette** | 16 colors (Colodore, or `--palette <.vpl>`) | 16 programmable RGB colors (UCI `$51–$54`, per-scanline raster splits) | 32 programmable RGB colors (16 standard + 16 extended with auto/overridable `0..15` fallbacks, atomic bulk swap `$14`, per-scanline raster splits) |
+| **Characters / tiles** | 256 chars (`8×8` 2-color hires / `4×8` 4-color multicolor) | Same as C64 | + X Tile Mode: 1,024 tiles (`8×8` 4-color, 16 bytes/tile), 8 tile palettes (`$FF` = live `$D021`), per-cell H/V flip & enable |
 | **Sprite palettes** | Standard VIC registers (`$D025–$D02E`) | Same as C64 | + 4 programmable 7-color palettes (mapping pixels `1..7` into all 32 colors) |
 | **Sprite formats** | 8 hardware sprites, 63-byte (`24×21` 1-color / `12×21` 3-color) | Same as C64 | + 126-byte enhanced (`24×21` 3-color hires / `16×21` 7-color multicolor) bound to standard sprite pointers |
-| **Timing & collisions** | Cycle-accurate VIC-II (`$D01E`/`$D01F`, BA, X/Y expand, multiplexing) | Same as C64 | Identical (always driven by base 63-byte sprites) |
+| **Timing & collisions** | Cycle-accurate VIC-II (`$D01E`/`$D01F`, BA, `$D011`/`$D016` fine scroll, X/Y expand, multiplexing) | Same as C64 | Identical (always driven by base C64 chars & 63-byte sprites) |
 | **X-mode game fallback** | Runs base 16-color / 63-byte path | Target `$58` returns `80,NO SUCH TARGET`; runs base path | Guest opts in via UCI Target `$58` (`X_CMD_ENABLE`) |
 | **PRG executables (`.prg`)** | `$0801` BASIC pointer fixups & auto-`RUN` | ✅ | ✅ |
 | **1541 disk drive (`.d64`, Drive 8)** | Cycle-accurate 6502 + dual VIAs, real IEC bus, 35–42 tracks (read-only) | ✅ | ✅ |

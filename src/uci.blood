@@ -99,6 +99,7 @@ pub struct Uci {
     pub error_busy: bool,
     pub handshake_in: u8, // b0=new_cmd, b1=data_acc, b2=abort
     pub ram: Vec<u8>,
+    priv cmd_buf: Vec<u8>,
     pub unlock_armed: bool,
     pub unlock_seen: bool,
     pub reboot_requested: bool,
@@ -136,6 +137,7 @@ pub fn Uci.disabled() -> Uci {
         error_busy: false,
         handshake_in: 0u8,
         ram: [],
+        cmd_buf: [],
         unlock_armed: false,
         unlock_seen: false,
         reboot_requested: false,
@@ -158,6 +160,9 @@ pub fn Uci.disabled() -> Uci {
 pub fn Uci.enable_at(mut u: Uci, slot_base: u8) {
     if u.ram.len() != RAM_SIZE {
         u.ram = Vec.filled<u8>(RAM_SIZE, 0u8)
+    }
+    if u.cmd_buf.cap() < 896u64 {
+        u.cmd_buf = Vec.with_capacity<u8>(896u64)
     }
     u.enabled = true
     u.slot_base = slot_base & 0x3Fu8
@@ -361,6 +366,25 @@ pub fn Uci.submit_reply(mut u: Uci, resp: [u8], status: [u8], more: bool) {
     u.state = if more { 0x03u8 } else { 0x02u8 }
 }
 
+/// Load response bytes and a status `str` into UCI RAM with zero heap allocation.
+pub fn Uci.submit_reply_str(mut u: Uci, resp: [u8], status: str, more: bool) {
+    let rlen = if resp.len() > 896u64 { 896u64 } else { resp.len() }
+    for i in 0..rlen {
+        u.ram[RESPONSE_BUFFER_ADDR.to_u64() + i] = resp[i]
+    }
+    let slen = if status.len() > 255u64 { 255u64 } else { status.len() }
+    for i in 0..slen {
+        u.ram[STATUS_BUFFER_ADDR.to_u64() + i] = status.byte(i)
+    }
+    u.response_pointer = RESPONSE_BUFFER_ADDR
+    u.response_length = rlen.to_u16()
+    u.status_pointer = STATUS_BUFFER_ADDR
+    u.status_length = slen.to_u16()
+    u.freeze = false
+    u.trigger = false
+    u.state = if more { 0x03u8 } else { 0x02u8 }
+}
+
 /// Complete an abort request from the C64 and return UCI to IDLE.
 pub fn Uci.complete_abort(mut u: Uci) {
     u.handshake_in &= ~0x07u8
@@ -509,10 +533,11 @@ pub fn dispatch_pending(
     if (u.handshake_in & 0x01u8) == 0u8 {
         return
     }
-    let cmd = Vec.with_capacity<u8>(64u64)
+    let cmd = std.mem.take(mut u.cmd_buf)
     let len = u.accept_command(mut cmd)
     let empty: [u8; 0] = []
     if len < 2u64 {
+        u.cmd_buf = move cmd
         u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
         return
     }
@@ -593,6 +618,7 @@ pub fn dispatch_pending(
         {
             if opcode == DOS_CMD_COPY_UI_PATH || opcode == DOS_CMD_COPY_HOME_PATH {
                 if u.host_root.len() == 0u64 {
+                    u.cmd_buf = move cmd
                     u.submit_reply(empty, std.bytes.of_str("88,NO INFORMATION AVAILABLE"), false)
                     return
                 }
@@ -701,38 +727,39 @@ pub fn dispatch_pending(
             }
         } else if opcode == CTRL_CMD_SET_PALETTE {
             if len != 50u64 {
-                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+                u.submit_reply_str(empty, "81,INVALID PARAMS", false)
             } else {
-                let pal = Vec.with_capacity<u8>(48u64)
+                let pal: [u8; 48] = [0u8; 48]
                 for i in 0..48u64 {
-                    pal.push(cmd[2u64 + i])
+                    pal[i] = cmd[2u64 + i]
                 }
                 let _ = vic.set_palette_rgb(pal)
-                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                u.submit_reply_str(empty, "00,OK", false)
             }
         } else if opcode == CTRL_CMD_SET_PALETTE_COLOR {
             if len != 6u64 || cmd[2u64] >= 16u8 {
-                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+                u.submit_reply_str(empty, "81,INVALID PARAMS", false)
             } else {
                 let _ = vic.set_palette_color(cmd[2u64], cmd[3u64], cmd[4u64], cmd[5u64])
-                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                u.submit_reply_str(empty, "00,OK", false)
             }
         } else if opcode == CTRL_CMD_RESET_PALETTE {
             if len != 2u64 {
-                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+                u.submit_reply_str(empty, "81,INVALID PARAMS", false)
             } else {
                 vic.reset_palette()
-                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                u.submit_reply_str(empty, "00,OK", false)
             }
         } else {
-            u.submit_reply(empty, std.bytes.of_str("21,UNKNOWN COMMAND"), false)
+            u.submit_reply_str(empty, "21,UNKNOWN COMMAND", false)
         }
     } else if target == u64x.xmode.TARGET_XMODE && vic.xmode.host_enabled {
-        let (reply, status_str) = u64x.xmode.handle_uci_command(mut vic.xmode, vic.palette_rgb, reu, cmd)
-        u.submit_reply(reply, std.bytes.of_str(status_str), false)
+        let (reply, status_str) = vic.dispatch_xmode_uci(reu, cmd)
+        u.submit_reply_str(reply, status_str, false)
     } else {
-        u.submit_reply(empty, std.bytes.of_str("80,NO SUCH TARGET"), false)
+        u.submit_reply_str(empty, "80,NO SUCH TARGET", false)
     }
+    u.cmd_buf = move cmd
 }
 
 // =============================================================================
