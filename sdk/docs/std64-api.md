@@ -25,6 +25,8 @@ Games import `std64` (defined in `std64/src/std64.blood`). During `blood check` 
 | `screen_init(border: u8, bg: u8)` | Disables IRQs (`SEI`), sets `$01=$36` (RAM + I/O + KERNAL/stub), selects VIC Bank 2 (`$8000–$BFFF`), configures 40×25 screen at `$8000`, CHARGEN mirror at `$9000`, disables sprites, sets border/bg colors and SID volume. |
 | `screen_clear(ch: u8, color: u8)` | Fills all 1,000 cells of `$8000` and `$D800`. |
 | `screen_put(col: u8, row: u8, ch: u8, color: u8)` | Writes screen code `ch` and color `color` at `(col, row)`. |
+| `charset_init_ram()` | Copies glyphs `0..63` from hardware CHARGEN ROM (`$D000`) into VIC Bank 2 RAM (`$A000–$A7FF`) and selects it via `$D018=$08`, leaving codes `64..255` free for 192 custom C64 `8×8` tiles. |
+| `charset_set_glyph(ch: u8, data: [u8])` | Writes 8 bytes of 1 bpp glyph pixels to custom RAM charset code `ch` (`$A000 + ch * 8`). |
 | `set_border(color: u8)` / `set_bg(color: u8)` | Writes `$D020` / `$D021`. |
 | `wait_vblank()` | Synchronizes to PAL raster line 250 (`$D012`) for steady 50 Hz frame pacing. |
 | `read_input() -> u8` | Polls CIA1 Port 2 joystick (`$DC00`) OR keyboard matrix (`W`/`A`/`S`/`D`, cursor keys, `Space`) without requiring KERNAL IRQs. |

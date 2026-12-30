@@ -14,7 +14,7 @@ A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [
 | --- | --- |
 | ![Star Runner running in Stock C64 mode](social/star-runner-c64.gif) | ![Star Runner running in Ultimate X mode](social/star-runner-ulx.gif) |
 
-*Exact same 9.5 KB `.prg` binary and identical input running in Stock C64 mode (also verified on VICE `x64sc`) vs. opt-in Ultimate X mode (32 colors, `16×21` 7-color sprites, `8×8` 4-color tiles).*
+*Exact same 10 KB `.prg` binary and identical input running in Stock C64 mode (custom 2 KB RAM charset + 3-color multicolor sprites, also verified on VICE `x64sc`) vs. opt-in Ultimate X mode (32 colors, `16×21` 7-color sprites, `8×8` 4-color tiles).*
 
 | Feature | C64 (default) | Ultimate (`--ultimate`) | Ultimate X (`--ultimate-x`) |
 | --- | --- | --- | --- |

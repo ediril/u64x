@@ -85,7 +85,7 @@ const TITLE_SC: [u8; 11] = [19u8, 20u8, 1u8, 18u8, 32u8, 18u8, 21u8, 14u8, 14u8,
 const HI_SC: [u8; 3]     = [8u8, 9u8, 58u8]
 const SCORE_SC: [u8; 6]  = [19u8, 3u8, 15u8, 18u8, 5u8, 58u8]
 
-// Auto-generated pixel art assets (7-color Ultimate X + 3-color C64 fallbacks + 4-color tiles)
+// Auto-generated pixel art assets (7-color Ultimate X + 3-color C64 sprites + 4-color X tiles + 1bpp C64 RAM charset)
 const SHIP_CENTER_A_63: [u8; 63] = [
     0x01u8, 0x40u8, 0x00u8, 0x01u8, 0x40u8, 0x00u8, 0x01u8, 0x40u8, 0x00u8,
     0x05u8, 0x50u8, 0x00u8, 0x05u8, 0x90u8, 0x00u8, 0x06u8, 0x50u8, 0x00u8,
@@ -442,6 +442,56 @@ const TILE_DATA: [u8; 960] = [
     0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, 0x44u8, 0x00u8, 0x10u8, 0x00u8, 0x44u8, 0x40u8,
     0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
 ]
+const C64_GLYPH_COUNT: u8 = 73u8
+const C64_GLYPH_DATA: [u8; 584] = [
+    0xFFu8, 0x00u8, 0x7Eu8, 0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x00u8, 0x7Eu8, 0x00u8, 0xFFu8,
+    0xFFu8, 0x00u8, 0x7Eu8, 0x00u8, 0x24u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x24u8, 0x00u8, 0x7Eu8, 0x00u8, 0xFFu8,
+    0x80u8, 0xA0u8, 0xA8u8, 0xA0u8, 0xA0u8, 0xA8u8, 0xA0u8, 0x80u8, 0x01u8, 0x05u8, 0x15u8, 0x05u8, 0x05u8, 0x15u8, 0x05u8, 0x01u8,
+    0xFFu8, 0x80u8, 0xBFu8, 0xA0u8, 0xACu8, 0xA8u8, 0xA0u8, 0x80u8, 0xFFu8, 0x01u8, 0xFDu8, 0x05u8, 0x35u8, 0x15u8, 0x05u8, 0x01u8,
+    0x80u8, 0xA0u8, 0xA8u8, 0xACu8, 0xA0u8, 0xBFu8, 0x80u8, 0xFFu8, 0x01u8, 0x05u8, 0x15u8, 0x35u8, 0x05u8, 0xFDu8, 0x01u8, 0xFFu8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xF8u8, 0xFCu8,
+    0x00u8, 0x00u8, 0x1Fu8, 0x3Cu8, 0x3Bu8, 0x1Bu8, 0x0Fu8, 0x07u8, 0x01u8, 0x03u8, 0xF7u8, 0x0Fu8, 0xAFu8, 0x1Fu8, 0x9Fu8, 0x3Fu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFAu8, 0xFDu8, 0xFEu8, 0xFFu8, 0xFAu8, 0xFCu8, 0xFAu8, 0xFFu8,
+    0x80u8, 0x00u8, 0xA0u8, 0x00u8, 0xA0u8, 0x00u8, 0xA8u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xBFu8, 0x9Fu8, 0x7Fu8, 0x3Fu8, 0x3Eu8, 0x3Fu8, 0x3Fu8, 0x3Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xEFu8, 0xFDu8,
+    0xFAu8, 0xF4u8, 0xEAu8, 0xFDu8, 0xFAu8, 0xF0u8, 0xAAu8, 0x40u8, 0xA8u8, 0x00u8, 0xA8u8, 0x00u8, 0xA8u8, 0x00u8, 0xA8u8, 0x01u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0xC0u8, 0x3Fu8, 0x1Fu8, 0x0Fu8, 0x0Fu8, 0x0Au8, 0x00u8, 0x02u8, 0x00u8,
+    0xEFu8, 0xFFu8, 0xFAu8, 0xF0u8, 0xAAu8, 0x00u8, 0xAAu8, 0x00u8, 0xAAu8, 0xF0u8, 0xFEu8, 0x04u8, 0xAAu8, 0x00u8, 0xAAu8, 0x00u8,
+    0xA8u8, 0x01u8, 0xA8u8, 0xF5u8, 0xA0u8, 0x05u8, 0x80u8, 0x00u8, 0xE0u8, 0xF0u8, 0xC8u8, 0xD4u8, 0x28u8, 0x50u8, 0x00u8, 0x00u8,
+    0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8, 0x17u8, 0xAFu8, 0x1Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8, 0xFFu8, 0xFFu8, 0xAAu8,
+    0x00u8, 0x00u8, 0xAAu8, 0x05u8, 0xAAu8, 0x77u8, 0xEAu8, 0xBDu8, 0x00u8, 0x00u8, 0xA0u8, 0x40u8, 0xA8u8, 0x40u8, 0xA8u8, 0x40u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x2Fu8, 0x06u8, 0x0Bu8, 0x05u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    0xFFu8, 0xAAu8, 0xFFu8, 0xAAu8, 0xBFu8, 0x7Fu8, 0xAAu8, 0x00u8, 0xFAu8, 0xADu8, 0xFAu8, 0xB4u8, 0xEAu8, 0xD0u8, 0xA8u8, 0x00u8,
+    0xA8u8, 0x00u8, 0xA0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x2Au8, 0x05u8, 0x2Au8, 0x1Eu8, 0x0Au8, 0x01u8, 0x2Au8, 0x1Eu8, 0xAFu8, 0x6Au8, 0xFFu8, 0xAAu8,
+    0xA0u8, 0x50u8, 0xEAu8, 0xBCu8, 0xFAu8, 0xAFu8, 0xFEu8, 0xABu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x80u8, 0x00u8,
+    0x2Bu8, 0x16u8, 0x2Bu8, 0x07u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xAAu8, 0xFEu8, 0xFDu8, 0xAAu8, 0x50u8, 0xA8u8, 0x00u8,
+    0xFEu8, 0xAFu8, 0xAAu8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0xA0u8, 0x00u8, 0xA8u8, 0x00u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x08u8, 0x08u8, 0x3Eu8, 0x08u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x20u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x10u8, 0x38u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x20u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xBAu8, 0x55u8, 0x00u8, 0x00u8, 0x1Fu8, 0x20u8, 0xCAu8, 0x55u8, 0xAAu8, 0x55u8,
+    0x08u8, 0x08u8, 0x08u8, 0x08u8, 0xFFu8, 0x75u8, 0xAAu8, 0x77u8, 0x00u8, 0x00u8, 0xF8u8, 0x04u8, 0x53u8, 0x55u8, 0xEEu8, 0x55u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xBAu8, 0x55u8, 0x3Cu8, 0x24u8, 0x18u8, 0x42u8, 0x14u8, 0xD5u8, 0xAAu8, 0x75u8,
+    0x08u8, 0x08u8, 0x08u8, 0x08u8, 0xFFu8, 0x75u8, 0xAAu8, 0x77u8, 0x00u8, 0x00u8, 0x1Fu8, 0x20u8, 0xCAu8, 0x55u8, 0xAAu8, 0x55u8,
+    0x00u8, 0x00u8, 0xF8u8, 0x04u8, 0x53u8, 0x55u8, 0xEEu8, 0x55u8, 0x3Cu8, 0x24u8, 0x18u8, 0x42u8, 0x28u8, 0xD5u8, 0xAAu8, 0x75u8,
+    0x10u8, 0x10u8, 0x10u8, 0x10u8, 0xFFu8, 0x75u8, 0xAAu8, 0x77u8,
+]
+const C64_CH_WALL_H1: u8 = 64u8
+const C64_CH_WALL_H2: u8 = 66u8
+const C64_CH_WALL_H1_V: u8 = 65u8
+const C64_CH_WALL_H2_V: u8 = 67u8
+const C64_CH_WALL_VL: u8 = 68u8
+const C64_CH_WALL_VR: u8 = 69u8
+const C64_CH_CORNER_TL: u8 = 70u8
+const C64_CH_CORNER_TR: u8 = 71u8
+const C64_CH_CORNER_BL: u8 = 72u8
+const C64_CH_CORNER_BR: u8 = 73u8
 const SCENIC_COUNT: u8 = 113u8
 const SCENIC_COL: [u8; 113] = [
     30u8, 31u8, 28u8, 29u8, 30u8, 31u8, 32u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 29u8, 30u8, 31u8,
@@ -462,6 +512,26 @@ const SCENIC_ROW: [u8; 113] = [
     23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
     23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
     23u8,
+]
+const SCENIC_C64_CH: [u8; 113] = [
+    74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8,
+    90u8, 91u8, 92u8, 93u8, 94u8, 95u8, 96u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8,
+    106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8,
+    122u8, 123u8, 124u8, 122u8, 125u8, 124u8, 124u8, 125u8, 123u8, 122u8, 122u8, 124u8, 125u8, 123u8, 124u8, 123u8,
+    122u8, 124u8, 125u8, 125u8, 124u8, 122u8, 124u8, 125u8, 123u8, 123u8, 123u8, 126u8, 127u8, 128u8, 129u8, 130u8,
+    126u8, 127u8, 131u8, 128u8, 129u8, 126u8, 130u8, 127u8, 132u8, 130u8, 126u8, 133u8, 131u8, 134u8, 126u8, 126u8,
+    127u8, 135u8, 132u8, 129u8, 130u8, 126u8, 132u8, 134u8, 126u8, 127u8, 136u8, 131u8, 129u8, 130u8, 127u8, 132u8,
+    130u8,
+]
+const SCENIC_C64_COL: [u8; 113] = [
+    7u8, 7u8, 7u8, 7u8, 7u8, 8u8, 8u8, 7u8, 7u8, 7u8, 8u8, 8u8, 7u8, 8u8, 8u8, 8u8,
+    8u8, 7u8, 8u8, 8u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8,
+    7u8, 14u8, 3u8, 7u8, 1u8, 3u8, 3u8, 1u8, 14u8, 7u8, 7u8, 3u8, 1u8, 14u8, 3u8, 14u8,
+    7u8, 3u8, 1u8, 1u8, 3u8, 7u8, 3u8, 1u8, 14u8, 14u8, 14u8, 12u8, 12u8, 14u8, 12u8, 14u8,
+    12u8, 12u8, 12u8, 14u8, 12u8, 12u8, 14u8, 12u8, 12u8, 14u8, 12u8, 14u8, 12u8, 14u8, 12u8, 12u8,
+    12u8, 14u8, 12u8, 12u8, 14u8, 12u8, 12u8, 14u8, 12u8, 12u8, 14u8, 12u8, 12u8, 14u8, 12u8, 12u8,
+    14u8,
 ]
 const SCENIC_ATTR: [u16; 113] = [
     0x8810u16, 0x8811u16, 0x8812u16, 0x8813u16, 0x8814u16, 0x8415u16, 0x8416u16, 0x8817u16,
@@ -707,19 +777,25 @@ pub fn step_game(mut g: GameState, input: u8) -> u8 {
     events
 }
 
-priv fn draw_hud(score: u8, hi_score: u8, xmode: bool) {
+priv fn draw_hud(score: u8, hi_score: u8, mode_id: u8) {
     for i in 0u8..11u8 {
         std64.screen_put(1u8 + i, 0u8, TITLE_SC[i], std64.COL_CYAN)
     }
-    if xmode {
+    if mode_id == 2u8 {
         // "U64X"
         std64.screen_put(14u8, 0u8, 21u8, std64.COL_YELLOW)
         std64.screen_put(15u8, 0u8, 54u8, std64.COL_YELLOW)
         std64.screen_put(16u8, 0u8, 52u8, std64.COL_YELLOW)
         std64.screen_put(17u8, 0u8, 24u8, std64.COL_YELLOW)
-    } else {
+    } else if mode_id == 1u8 {
         // "U64"
         std64.screen_put(14u8, 0u8, 21u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(15u8, 0u8, 54u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(16u8, 0u8, 52u8, std64.COL_LIGHT_BLUE)
+        std64.screen_put(17u8, 0u8, 32u8, std64.COL_LIGHT_BLUE)
+    } else {
+        // "C64"
+        std64.screen_put(14u8, 0u8, 3u8, std64.COL_LIGHT_BLUE)
         std64.screen_put(15u8, 0u8, 54u8, std64.COL_LIGHT_BLUE)
         std64.screen_put(16u8, 0u8, 52u8, std64.COL_LIGHT_BLUE)
         std64.screen_put(17u8, 0u8, 32u8, std64.COL_LIGHT_BLUE)
@@ -743,60 +819,60 @@ priv fn draw_hud(score: u8, hi_score: u8, xmode: bool) {
     std64.screen_put(36u8, 0u8, 48u8 + sc_o, std64.COL_WHITE)
 }
 
-priv fn draw_arena(xmode: bool) {
-    // 1. Standard C64 / Standard Ultimate fallback arena (clean frame, colorful starfield, station deck)
-    for c in 0u8..40u8 {
-        std64.screen_put(c, 2u8, 0xA0u8, std64.COL_BLUE)
-        std64.screen_put(c, 24u8, 0xA0u8, std64.COL_BLUE)
-    }
-    for r in 3u8..24u8 {
-        std64.screen_put(0u8, r, 0xA0u8, std64.COL_BLUE)
-        std64.screen_put(39u8, r, 0xA0u8, std64.COL_BLUE)
-    }
-    // Classic C64 / Standard Ultimate fallback starfield & low deck (Ultimate X uses 4-color tiles!)
-    if !xmode {
-        std64.screen_put(4u8, 5u8, 42u8, std64.COL_YELLOW)
-        std64.screen_put(11u8, 7u8, 46u8, std64.COL_LIGHT_BLUE)
-        std64.screen_put(17u8, 5u8, 46u8, std64.COL_WHITE)
-        std64.screen_put(23u8, 6u8, 42u8, std64.COL_CYAN)
-        std64.screen_put(31u8, 7u8, 81u8, std64.COL_ORANGE) // tiny C64 fallback planet dot
-        std64.screen_put(36u8, 5u8, 46u8, std64.COL_LIGHT_GREY)
-        std64.screen_put(6u8, 12u8, 46u8, std64.COL_GREY)
-        std64.screen_put(15u8, 13u8, 42u8, std64.COL_YELLOW)
-        std64.screen_put(26u8, 13u8, 46u8, std64.COL_CYAN)
-        std64.screen_put(35u8, 11u8, 42u8, std64.COL_WHITE)
-        std64.screen_put(8u8, 18u8, 46u8, std64.COL_PURPLE)
-        std64.screen_put(22u8, 18u8, 42u8, std64.COL_YELLOW)
-        std64.screen_put(33u8, 19u8, 46u8, std64.COL_LIGHT_BLUE)
-        for c in 1u8..39u8 {
-            if (c & 3u8) == 0u8 {
-                std64.screen_put(c, 23u8, 0xA0u8, std64.COL_DARK_GREY)
-            } else if (c & 7u8) == 2u8 {
-                std64.screen_put(c, 23u8, 46u8, std64.COL_ORANGE)
-            }
+priv fn setup_c64_charset() {
+    std64.charset_init_ram()
+    let gbuf: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for g in 0u8..C64_GLYPH_COUNT {
+        let base: u16 = g.to_u16() << 3u16
+        for j in 0u8..8u8 {
+            gbuf[j] = C64_GLYPH_DATA[base + j.to_u16()]
         }
-        return
+        std64.charset_set_glyph(64u8 + g, gbuf)
     }
+}
 
-    // 2. Ultimate X 4-color 8x8 Tile Mode Cosmic Arena!
-    // Bulkhead borders (top row 2, bottom row 24, left col 0, right col 39)
+priv fn draw_arena(xmode: bool) {
+    // Unified bulkhead frame: custom 1bpp C64 RAM charset + optional 4-color Ultimate X upgrade
     for c in 1u8..39u8 {
-        let tid: u16 = if (c % 5u8) == 0u8 { 2u16 } else { 1u16 }
-        std64.xmode_set_tile_cell(c, 2u8, std64.TILE_ATTR_ENABLE | tid)
-        std64.xmode_set_tile_cell(c, 24u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_VFLIP | tid)
+        let is_joint: bool = (c % 5u8) == 0u8
+        let c64_top: u8 = if is_joint { C64_CH_WALL_H2 } else { C64_CH_WALL_H1 }
+        let c64_bot: u8 = if is_joint { C64_CH_WALL_H2_V } else { C64_CH_WALL_H1_V }
+        std64.screen_put(c, 2u8, c64_top, std64.COL_LIGHT_BLUE)
+        std64.screen_put(c, 24u8, c64_bot, std64.COL_LIGHT_BLUE)
+        if xmode {
+            let tid: u16 = if is_joint { 2u16 } else { 1u16 }
+            std64.xmode_set_tile_cell(c, 2u8, std64.TILE_ATTR_ENABLE | tid)
+            std64.xmode_set_tile_cell(c, 24u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_VFLIP | tid)
+        }
     }
     for r in 3u8..24u8 {
-        std64.xmode_set_tile_cell(0u8, r, std64.TILE_ATTR_ENABLE | 3u16)
-        std64.xmode_set_tile_cell(39u8, r, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_HFLIP | 3u16)
+        std64.screen_put(0u8, r, C64_CH_WALL_VL, std64.COL_LIGHT_BLUE)
+        std64.screen_put(39u8, r, C64_CH_WALL_VR, std64.COL_LIGHT_BLUE)
+        if xmode {
+            std64.xmode_set_tile_cell(0u8, r, std64.TILE_ATTR_ENABLE | 3u16)
+            std64.xmode_set_tile_cell(39u8, r, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_HFLIP | 3u16)
+        }
     }
-    std64.xmode_set_tile_cell(0u8, 2u8, std64.TILE_ATTR_ENABLE | 4u16)
-    std64.xmode_set_tile_cell(39u8, 2u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_HFLIP | 4u16)
-    std64.xmode_set_tile_cell(0u8, 24u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_VFLIP | 4u16)
-    std64.xmode_set_tile_cell(39u8, 24u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_HFLIP | std64.TILE_ATTR_VFLIP | 4u16)
+    std64.screen_put(0u8, 2u8, C64_CH_CORNER_TL, std64.COL_LIGHT_BLUE)
+    std64.screen_put(39u8, 2u8, C64_CH_CORNER_TR, std64.COL_LIGHT_BLUE)
+    std64.screen_put(0u8, 24u8, C64_CH_CORNER_BL, std64.COL_LIGHT_BLUE)
+    std64.screen_put(39u8, 24u8, C64_CH_CORNER_BR, std64.COL_LIGHT_BLUE)
+    if xmode {
+        std64.xmode_set_tile_cell(0u8, 2u8, std64.TILE_ATTR_ENABLE | 4u16)
+        std64.xmode_set_tile_cell(39u8, 2u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_HFLIP | 4u16)
+        std64.xmode_set_tile_cell(0u8, 24u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_VFLIP | 4u16)
+        std64.xmode_set_tile_cell(39u8, 24u8, std64.TILE_ATTR_ENABLE | std64.TILE_ATTR_HFLIP | std64.TILE_ATTR_VFLIP | 4u16)
+    }
 
-    // Ringed gas giant, seamless dithered nebulae, twinkling stars & orbital dreadnought deck
+    // Unified cosmic backdrop: Ringed Saturn, dithered nebulae, twinkling stars & orbital deck
+    // Rendered in C64 2-color hires RAM charset AND upgraded to 4-color 8x8 tiles in Ultimate X!
     for i in 0u8..SCENIC_COUNT {
-        std64.xmode_set_tile_cell(SCENIC_COL[i], SCENIC_ROW[i], SCENIC_ATTR[i])
+        let col: u8 = SCENIC_COL[i]
+        let row: u8 = SCENIC_ROW[i]
+        std64.screen_put(col, row, SCENIC_C64_CH[i], SCENIC_C64_COL[i])
+        if xmode {
+            std64.xmode_set_tile_cell(col, row, SCENIC_ATTR[i])
+        }
     }
 }
 
@@ -866,6 +942,7 @@ priv fn setup_xmode_art() {
 pub fn main() {
     std64.screen_init(std64.COL_BLACK, std64.COL_BLACK)
     std64.screen_clear(32u8, std64.COL_WHITE)
+    setup_c64_charset()
 
     // Deepen color 0 to lush cosmic midnight navy on Standard Ultimate & Ultimate X (no-op on stock C64)
     std64.uci_set_std_color(std64.COL_BLACK, 0x07u8, 0x0Au8, 0x18u8)
@@ -893,15 +970,17 @@ pub fn main() {
     // Enable 3-color multicolor on sprites 0, 1, 3, 4 (0x1B); keep lasers/orbs crisp hires!
     std64.sprite_set_multicolor(0x1Bu8, std64.COL_LIGHT_GREY, std64.COL_ORANGE)
 
-    // Runtime capability detection: upgrade presentation if Ultimate X is present
+    // Runtime capability detection: C64 (0), Standard Ultimate U64 (1), or Ultimate X U64X (2)
+    let has_uci: bool = std64.peek(0xDF1Du16) == 0xC9u8
     let xmode: bool = std64.xmode_probe()
+    let mode_id: u8 = if xmode { 2u8 } else if has_uci { 1u8 } else { 0u8 }
     if xmode {
         setup_xmode_art()
     }
 
     let g = new_state(xmode)
     draw_arena(xmode)
-    draw_hud(g.score, g.hi_score, xmode)
+    draw_hud(g.score, g.hi_score, mode_id)
 
     // Standard C64 per-sprite unique colors (ignored for bound Ultimate X sprites)
     std64.sprite_set_color(0u8, std64.COL_CYAN)
@@ -929,14 +1008,14 @@ pub fn main() {
             std64.sfx_explode()
         }
         if (ev & EV_SCORED) != 0u8 {
-            draw_hud(g.score, g.hi_score, g.xmode)
+            draw_hud(g.score, g.hi_score, mode_id)
             std64.sfx_hit()
         }
         if (ev & EV_FIRED) != 0u8 {
             std64.sfx_laser()
         }
         if (ev & EV_RESPAWNED) != 0u8 {
-            draw_hud(g.score, g.hi_score, g.xmode)
+            draw_hud(g.score, g.hi_score, mode_id)
             std64.set_border(std64.COL_BLACK)
             std64.sprite_set_color(0u8, std64.COL_CYAN)
         }

@@ -4,7 +4,7 @@ Ordered work queue for `u64x_sdk`. The first unchecked item is next.
 
 Every improvement below aims to make **Ultimate X** development smooth and expressive without sacrificing the single-PRG graceful fallback path to **stock C64** and **Standard C64 Ultimate**.
 
-**Implemented:** MIT-licensed independent workspace (`workspace.blood`, `package.blood`), `std64` Blood API surface, clean-room C99/6502 runtime (`runtime/u64x_rt.h`), `u64x.toml` manifest parser (`[hardware]` vs `[deployment]`), minimal Blood-subset → C99 transpiler with source diagnostics (`src/`), `SUBSET.md` + `docs/`, `examples/star_runner`, and `browser/` WebAssembly shell (see `CHANGELOG.md`).
+**Implemented:** MIT-licensed independent workspace (`workspace.blood`, `package.blood`), `std64` Blood API surface (with collision-free VIC Bank 2 `$8000–$BFFF` memory map, custom `$A000` RAM charset, and multicolor sprite support), clean-room C99/6502 runtime (`runtime/u64x_rt.h`), `u64x.toml` manifest parser (`[hardware]` vs `[deployment]`), minimal Blood-subset → C99 transpiler with source diagnostics (`src/`), `SUBSET.md` + `docs/`, `examples/star_runner`, and `browser/` WebAssembly shell (see `CHANGELOG.md`).
 
 ## Active Milestones
 
@@ -25,8 +25,7 @@ Every improvement below aims to make **Ultimate X** development smooth and expre
     - Expand transpiler subset ergonomics as needed (`match`, inclusive ranges `0..=N`, method calls, `const` bitmask folding, inline 6502 `asm`).
     - Evaluate flat static lowering vs. `mut GameState*` indirection for hot 1 MHz C64 loops while keeping native `blood test` purity.
   - **C64 / Ultimate hardware plumbing to solve once in the SDK (inherent C64 / Ultimate constraints):**
-    - Safe VIC-II memory map & linker region reservation (moving VIC bank to `$C000–$FFFF` or `$4000–$7FFF` so programs >6 KB never collide with sprite/charset RAM at `$2000`).
-    - `std64` wrappers for Ultimate turbo (`$D031`), REU DMA bulk asset streaming (`$DF00–$DF0A`), raster IRQ hooks / per-scanline palette splits, sprite multiplexing (>8 sprites), and a per-frame SID SFX/music voice arbitrator.
+    - `std64` wrappers for Ultimate turbo (`$D031`), REU DMA bulk asset streaming (`$DF00–$DF0A`), raster IRQ hooks / per-scanline palette splits, sprite multiplexing (>8 sprites), and a 50 Hz per-frame SID SFX/music voice arbitrator (pitch envelopes & filter sweeps).
   - **Browser (`u64x.wasm`) polish (U64X deployment choices):**
     - Upgrade `browser/u64x_web.js` audio queueing to an `AudioWorklet` ring buffer for glitch-free continuous SID music.
     - Full C64 keyboard matrix + browser Gamepad API mapping in `u64x_web.js`.

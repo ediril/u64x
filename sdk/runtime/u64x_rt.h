@@ -11,8 +11,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#ifdef __OSCAR64__
-#pragma region( main, 0x0801, 0x8000, , , {code, data, bss, heap, stack} )
+#ifdef __OSCAR64C__
+#pragma region( main, 0x0880, 0x8000, , , {code, data, bss, heap, stack} )
 #pragma stacksize(512)
 #endif
 
@@ -52,10 +52,11 @@
 #define STD64_TILE_ATTR_VFLIP            0x4000u
 #define STD64_TILE_ATTR_ENABLE           0x8000u
 
-/* Hardware register pointers (VIC Bank 2: Screen at $8000, Sprite ptrs at $83F8) */
+/* Hardware register pointers (VIC Bank 2: Screen $8000, Sprites $8400, RAM Charset $A000) */
 #define U64X_MMIO(addr) (*(volatile uint8_t *)(uint16_t)(addr))
 #define U64X_VIC_BASE   0x8000u
 #define U64X_SCREEN_RAM ((volatile uint8_t *)0x8000u)
+#define U64X_CHAR_RAM   ((volatile uint8_t *)0xA000u)
 #define U64X_COLOR_RAM  ((volatile uint8_t *)0xD800u)
 #define U64X_SPR_PTRS   ((volatile uint8_t *)0x83F8u)
 
@@ -82,9 +83,12 @@ static inline void std64_set_bg(uint8_t color) {
 }
 
 static void std64_screen_init(uint8_t border, uint8_t bg) {
-#ifdef __OSCAR64__
+#ifdef __OSCAR64C__
     __asm { sei }
 #endif
+    /* Disable CIA1/CIA2 timer IRQs & NMIs cleanly before banking I/O */
+    U64X_MMIO(0xDC0Du) = 0x7Fu;
+    U64X_MMIO(0xDD0Du) = 0x7Fu;
     /* Bank out BASIC ROM, keep I/O + KERNAL (or clean-room stub) active */
     U64X_MMIO(0x0001u) = 0x36u;
     /* Select VIC-II Bank 2 ($8000-$BFFF): CIA2 DDRA bits 0..1 out, PRA bits 0..1 = 01 */
@@ -117,6 +121,32 @@ static void std64_screen_put(uint8_t col, uint8_t row, uint8_t ch, uint8_t color
     uint16_t idx = (uint16_t)row * 40u + (uint16_t)col;
     U64X_SCREEN_RAM[idx] = ch;
     U64X_COLOR_RAM[idx] = color;
+}
+
+/*
+ * Copy glyphs 0..63 (A-Z, 0-9, punctuation) from hardware CHARGEN ROM ($D000 via
+ * $01=$32) into VIC Bank 2 RAM charset at $A000-$A7FF and point VIC-II ($D018=$08)
+ * at it, leaving codes 64..255 free for 192 custom C64 8x8 fallback tiles.
+ */
+static void std64_charset_init_ram(void) {
+    const volatile uint8_t *rom = (const volatile uint8_t *)0xD000u;
+    U64X_MMIO(0x0001u) = 0x32u; /* expose CHARGEN ROM at $D000 (IRQs already disabled) */
+    for (uint16_t i = 0; i < 512u; ++i) {
+        U64X_CHAR_RAM[i] = rom[i];
+    }
+    U64X_MMIO(0x0001u) = 0x36u; /* restore I/O at $D000 */
+    for (uint16_t i = 512u; i < 2048u; ++i) {
+        U64X_CHAR_RAM[i] = 0u;
+    }
+    /* Screen at Bank 2 + $0000 ($8000), custom RAM charset at Bank 2 + $2000 ($A000) */
+    U64X_MMIO(0xD018u) = 0x08u;
+}
+
+static void std64_charset_set_glyph(uint8_t ch, const uint8_t *data) {
+    volatile uint8_t *dst = U64X_CHAR_RAM + ((uint16_t)ch << 3u);
+    for (uint8_t i = 0; i < 8u; ++i) {
+        dst[i] = data[i];
+    }
 }
 
 static void std64_wait_vblank(void) {

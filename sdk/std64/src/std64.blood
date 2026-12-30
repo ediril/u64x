@@ -47,10 +47,12 @@ pub const TILE_ATTR_ENABLE: u16 = 0x8000u16
 pub fn poke(_addr: u16, _val: u8) {}
 pub fn peek(_addr: u16) -> u8 { 0u8 }
 
-// Screen, timing, and input
+// Screen, custom RAM charset, timing, and input
 pub fn screen_init(_border: u8, _bg: u8) {}
 pub fn screen_clear(_ch: u8, _color: u8) {}
 pub fn screen_put(_col: u8, _row: u8, _ch: u8, _color: u8) {}
+pub fn charset_init_ram() {}
+pub fn charset_set_glyph(_ch: u8, _data: [u8]) {}
 pub fn set_border(_color: u8) {}
 pub fn set_bg(_color: u8) {}
 pub fn wait_vblank() {}
