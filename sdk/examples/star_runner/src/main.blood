@@ -18,11 +18,18 @@ struct GameState {
     ship_y: u8,
     star_x: u16,
     star_y: u8,
+    shot_x: u16,
+    shot_y: u8,
+    shot_active: bool,
+    fire_prev: bool,
     score: u8,
     frame: u8,
     anim: u8,
     xmode: bool,
 }
+
+const EV_FIRED: u8 = 0x01u8
+const EV_SCORED: u8 = 0x02u8
 
 // Lookup table for deterministic star respawn positions (X in 64..260, Y in 96..196)
 const STAR_XS: [u16; 8] = [232u16, 88u16, 200u16, 120u16, 248u16, 152u16, 96u16, 216u16]
@@ -141,6 +148,42 @@ const TILE_WALL: [u8; 16] = [
     0xEAu8, 0xA9u8, 0xEAu8, 0xA9u8, 0xD5u8, 0x55u8, 0x55u8, 0x54u8,
 ]
 
+// Base 63-byte fallback laser bolt (centered 4x12 beam)
+const SHOT_63: [u8; 63] = [
+    0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8,
+    0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8,
+    0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8,
+    0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x18u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+// Ultimate X 126-byte 24x21 3-color glowing plasma bolt (01=white core, 10=cyan glow, 11=orange tip)
+const SHOT_X: [u8; 126] = [
+    0x00u8, 0x00u8, 0x0Fu8, 0xC0u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x2Fu8, 0xE0u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x25u8, 0x60u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x25u8, 0x60u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x25u8, 0x60u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x25u8, 0x60u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x25u8, 0x60u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x25u8, 0x60u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x2Au8, 0xA0u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x2Au8, 0xA0u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x0Au8, 0x80u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x0Cu8, 0xC0u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
 // Screen-code HUD labels ("STAR RUNNER", "SCORE:00", "STD", "ULX")
 const TITLE_SC: [u8; 11] = [19u8, 20u8, 1u8, 18u8, 32u8, 18u8, 21u8, 14u8, 14u8, 5u8, 18u8]
 const SCORE_SC: [u8; 6] = [19u8, 3u8, 15u8, 18u8, 5u8, 58u8]
@@ -163,6 +206,10 @@ pub fn new_state(xmode: bool) -> GameState {
         ship_y: 132u8,
         star_x: STAR_XS[0u8],
         star_y: STAR_YS[0u8],
+        shot_x: 0u16,
+        shot_y: 0u8,
+        shot_active: false,
+        fire_prev: false,
         score: 0u8,
         frame: 0u8,
         anim: 0u8,
@@ -170,16 +217,17 @@ pub fn new_state(xmode: bool) -> GameState {
     }
 }
 
-/// Check axis-aligned overlap between ship (24x21) and gem (16x21).
+/// Check axis-aligned overlap between ship/shot and gem.
 pub fn sprites_overlap(ax: u16, ay: u8, bx: u16, by: u8) -> bool {
     let dx: i16 = ax.to_i16() - bx.to_i16()
     let dy: i16 = ay.to_i16() - by.to_i16()
     dx > -22i16 && dx < 22i16 && dy > -19i16 && dy < 19i16
 }
 
-/// Advance game simulation by one frame for `input` bitmask; returns `true` when a gem is collected.
+/// Advance game simulation by one frame for `input` bitmask; returns `EV_FIRED` / `EV_SCORED` flags.
 @overflow(wrap)
-pub fn step_game(mut g: GameState, input: u8) -> bool {
+pub fn step_game(mut g: GameState, input: u8) -> u8 {
+    let events: u8 = 0u8
     if (input & std64.INPUT_LEFT) != 0u8 && g.ship_x > 34u16 {
         g.ship_x -= 2u16
     }
@@ -192,6 +240,34 @@ pub fn step_game(mut g: GameState, input: u8) -> bool {
     if (input & std64.INPUT_DOWN) != 0u8 && g.ship_y < 210u8 {
         g.ship_y += 2u8
     }
+
+    // Fire laser bolt on rising edge of INPUT_FIRE when no shot is active
+    let fire_now: bool = (input & std64.INPUT_FIRE) != 0u8
+    if fire_now && !g.fire_prev && !g.shot_active && g.ship_y > 82u8 {
+        g.shot_active = true
+        g.shot_x = g.ship_x
+        g.shot_y = g.ship_y - 10u8
+        events |= EV_FIRED
+    }
+    g.fire_prev = fire_now
+
+    // Advance active laser bolt upward and test gem hit
+    if g.shot_active {
+        if g.shot_y <= 80u8 {
+            g.shot_active = false
+        } else {
+            g.shot_y -= 5u8
+            if sprites_overlap(g.shot_x, g.shot_y, g.star_x, g.star_y) {
+                g.shot_active = false
+                g.score += 1u8
+                let next_idx: u8 = g.score & 7u8
+                g.star_x = STAR_XS[next_idx]
+                g.star_y = STAR_YS[next_idx]
+                events |= EV_SCORED
+            }
+        }
+    }
+
     g.frame += 1u8
     if (g.frame & 7u8) == 0u8 {
         g.anim ^= 1u8
@@ -201,9 +277,9 @@ pub fn step_game(mut g: GameState, input: u8) -> bool {
         let next_idx: u8 = g.score & 7u8
         g.star_x = STAR_XS[next_idx]
         g.star_y = STAR_YS[next_idx]
-        return true
+        events |= EV_SCORED
     }
-    false
+    events
 }
 
 priv fn draw_hud(score: u8, xmode: bool) {
@@ -267,10 +343,11 @@ pub fn main() {
     std64.poke(0x033Du16, diff_checksum(13u8))
     std64.poke(0x033Eu16, diff_checksum(255u8))
 
-    // Copy base 63-byte sprites into VIC bank 0 ($2000=ptr $80, $2040=$81, $2080=$82)
+    // Copy base 63-byte sprites into VIC bank 0 ($2000=$80, $2040=$81, $2080=$82, $20C0=$83)
     std64.sprite_copy_63(0x80u8, SHIP_63_A)
     std64.sprite_copy_63(0x81u8, SHIP_63_B)
     std64.sprite_copy_63(0x82u8, GEM_63)
+    std64.sprite_copy_63(0x83u8, SHOT_63)
 
     // Runtime capability detection: upgrade presentation if Ultimate X is present
     let xmode: bool = std64.xmode_probe()
@@ -290,6 +367,7 @@ pub fn main() {
         std64.xmode_bind_sprite(0u8, 0x80u8, std64.SPR_MODE_HIRES_3COLOR, 0u8, SHIP_X_A)
         std64.xmode_bind_sprite(0u8, 0x81u8, std64.SPR_MODE_HIRES_3COLOR, 0u8, SHIP_X_B)
         std64.xmode_bind_sprite(0u8, 0x82u8, std64.SPR_MODE_MULTICOLOR_7COLOR, 0u8, GEM_X)
+        std64.xmode_bind_sprite(0u8, 0x83u8, std64.SPR_MODE_HIRES_3COLOR, 0u8, SHOT_X)
         std64.xmode_set_tile_palette(0u8, std64.COL_BLACK, 23u8, 24u8, 25u8)
         std64.xmode_set_tile(1u16, TILE_WALL)
     }
@@ -300,28 +378,38 @@ pub fn main() {
 
     std64.sprite_set_color(0u8, std64.COL_LIGHT_BLUE)
     std64.sprite_set_color(1u8, std64.COL_YELLOW)
+    std64.sprite_set_color(2u8, std64.COL_CYAN)
     std64.sprite_set_ptr(0u8, 0x80u8)
     std64.sprite_set_ptr(1u8, 0x82u8)
+    std64.sprite_set_ptr(2u8, 0x83u8)
     std64.sprite_expand(0x00u8, 0x00u8)
     std64.sprite_enable(0x03u8)
 
     while true {
         std64.wait_vblank()
         let inp: u8 = std64.read_input()
-        let scored: bool = step_game(mut g, inp)
+        let ev: u8 = step_game(mut g, inp)
         let _hw_col: u8 = std64.sprite_collisions()
-        if scored {
+        if (ev & EV_SCORED) != 0u8 {
             draw_hud(g.score, g.xmode)
             std64.sfx_beep(0x28u8, 0x20u8)
+        } else if (ev & EV_FIRED) != 0u8 {
+            std64.sfx_beep(0x64u8, 0x40u8)
         }
         let ship_ptr: u8 = if g.anim == 0u8 { 0x80u8 } else { 0x81u8 }
         std64.sprite_set_ptr(0u8, ship_ptr)
         std64.sprite_set_pos(0u8, g.ship_x, g.ship_y)
         std64.sprite_set_pos(1u8, g.star_x, g.star_y)
+        if g.shot_active {
+            std64.sprite_set_pos(2u8, g.shot_x, g.shot_y)
+            std64.sprite_enable(0x07u8)
+        } else {
+            std64.sprite_enable(0x03u8)
+        }
     }
 }
 
-test "game movement, animation, collision, and differential arithmetic work identically on host" {
+test "game movement, laser shooting, collision, and differential arithmetic work identically on host" {
     let g = new_state(false)
     assert g.ship_x == 112u16 && g.ship_y == 132u8
     assert g.star_x == 232u16 && g.star_y == 132u8
@@ -329,7 +417,7 @@ test "game movement, animation, collision, and differential arithmetic work iden
     // Move right 60 frames (+2 px/frame) -> collects star at X=232
     let collected = false
     for _ in 0..60u64 {
-        if step_game(mut g, std64.INPUT_RIGHT) {
+        if (step_game(mut g, std64.INPUT_RIGHT) & EV_SCORED) != 0u8 {
             collected = true
             break
         }
@@ -337,7 +425,23 @@ test "game movement, animation, collision, and differential arithmetic work iden
     assert collected
     assert g.score == 1u8
     assert g.star_x == 88u16 && g.star_y == 108u8
-    assert g.anim == 0u8 || g.anim == 1u8
+
+    // Position ship directly below gem (88, 160), fire laser -> zaps gem for score 2!
+    g.ship_x = 88u16
+    g.ship_y = 160u8
+    let ev0 = step_game(mut g, std64.INPUT_FIRE)
+    assert (ev0 & EV_FIRED) != 0u8
+    assert g.shot_active
+    let zapped = false
+    for _ in 0..20u64 {
+        if (step_game(mut g, 0u8) & EV_SCORED) != 0u8 {
+            zapped = true
+            break
+        }
+    }
+    assert zapped
+    assert g.score == 2u8
+    assert !g.shot_active
 
     // Pin differential checksum outputs (also verified bit-for-bit on 6502 inside u64x!)
     assert diff_checksum(0u8) == 211u8

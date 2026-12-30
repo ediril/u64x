@@ -4,8 +4,8 @@ A minimal playable game written in valid [Blood](https://github.com/anomalyco/bl
 
 ## What It Demonstrates
 
-- **2-frame animated spaceship sprite** moving via Port 2 joystick or keyboard (`WASD` / Arrow keys).
-- **Collectible gem** with collision detection, HUD score counter (`SCORE:00`), and SID Voice 1 sound effect.
+- **2-frame animated spaceship sprite** with plasma laser cannon (Sprite 2) controlled via Port 2 joystick or keyboard (`WASD` / Arrow keys + Fire).
+- **Collectible/target gem** that scores on ship collection or laser hit, updating the HUD (`SCORE:00`) with SID Voice 1 sound effects.
 - **Single-PRG graceful fallback (`std64.xmode_probe()`):**
   - **C64 / Standard Ultimate (`STD`):** 16-color palette, 63-byte single-color sprites, solid blue C64 character arena frame.
   - **Ultimate X (`ULX`):** 32-color palette, `24×21` 3-color hires spaceship (2 frames), `16×21` 7-color multicolor jewel, and `8×8` 4-color beveled steel tile border.
@@ -44,7 +44,7 @@ u64x --ultimate build/star_runner.prg
 u64x build/star_runner.prg
 ```
 
-**Controls:** Arrow keys (Port 2 joystick) or `W`/`A`/`S`/`D` (when Joystick is toggled Off via `Cmd+J`/`F9`).
+**Controls:** Arrow keys + **Option (`⌥`) / Control (`⌃`) / Right Shift (`⇧`)** for Fire (Port 2 joystick), or `W`/`A`/`S`/`D` + **Space** (keyboard).
 
 ### 4. Run in a browser via `u64x.wasm` (no Commodore ROMs needed)
 Copy a compiled `u64x.wasm` into `build/web/` alongside the browser shell and `.prg`:
