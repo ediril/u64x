@@ -218,7 +218,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("")
     std.sys.Stdio.eprintln("C64 Ultimate Hardware Options (default: stock C64):")
     std.sys.Stdio.eprintln("  --ultimate             Enable C64 Ultimate profile (turbo regs, 16 MB REU, UCI, Dual SID $$D420, Ultimate Audio)")
-    std.sys.Stdio.eprintln("  --x-mode               Enable opt-in u64x X mode (implies --ultimate; UCI Target $$58 32-color & 126-byte sprites)")
+    std.sys.Stdio.eprintln("  --ultimate-x           Enable opt-in u64x X mode (implies --ultimate; UCI Target $$58 32-color & 126-byte sprites)")
     std.sys.Stdio.eprintln("  --reu <size_kb>        Attach REU (0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)")
     std.sys.Stdio.eprintln("  --sid2 <hex|off>       Second stereo SID base address (e.g. D420, D500, DE00, or off)")
     std.sys.Stdio.eprintln("  --turbo <1..64>        Enable Ultimate turbo at initial multiplier (1..64 MHz)")
@@ -269,7 +269,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         } else if a == "--ultimate" {
             cfg.ultimate = true
             i += 1u64
-        } else if a == "--x-mode" {
+        } else if a == "--ultimate-x" {
             cfg.ultimate = true
             cfg.xmode = true
             i += 1u64

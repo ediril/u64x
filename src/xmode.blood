@@ -2,7 +2,7 @@
 // fallback to Standard C64 Ultimate hardware (UCI Target $58 'X').
 //
 // Design invariants (decisions/2026-12-28-platform-and-porting-strategy.md):
-// 1. Standard mode remains faithful to C64 Ultimate hardware (host opt-in `--x-mode`).
+// 1. Standard mode remains faithful to C64 Ultimate hardware (host opt-in `--ultimate-x`).
 // 2. X mode is opt-in on the guest side too (UCI Target $58 -> $02 X_CMD_ENABLE).
 // 3. Every extended color (16..31) has a nearest-color or developer-overridden fallback (0..15).
 // 4. Every enhanced 126-byte sprite is bound to a standard (vic_bank, sprite_pointer) key
@@ -60,7 +60,7 @@ const DEFAULT_EXT_RGB: [u8; 48] = [
 
 /// Presentation-only X-mode state owned by `VicII`.
 pub struct XModeState {
-    pub host_enabled: bool,          // true when launched with `--x-mode`
+    pub host_enabled: bool,          // true when launched with `--ultimate-x`
     pub active: bool,                // true after guest opts in via X_CMD_ENABLE(1)
     pub ext_palette_rgb: [u8; 48],   // colors 16..31 (R, G, B triplets)
     pub ext_fallback: [u8; 16],      // fallback index (0..15) for each color 16..31
@@ -131,7 +131,7 @@ pub fn XModeState.recompute_fallbacks(mut x: XModeState, base_pal: [u8; 48]) {
     }
 }
 
-/// Enable or disable host-level X-mode availability (`--x-mode`).
+/// Enable or disable host-level X-mode availability (`--ultimate-x`).
 pub fn XModeState.configure_host(mut x: XModeState, enabled: bool, base_pal: [u8; 48]) {
     x.host_enabled = enabled
     x.active = false

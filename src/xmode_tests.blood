@@ -47,7 +47,7 @@ priv fn make_io_bus(xmode: bool) -> u64x.bus.C64Bus {
 }
 
 test "standard Ultimate rejects UCI Target $58 while X mode identifies, enables, and manages 32-color fallbacks" {
-    // Standard Ultimate (no --x-mode): Target $58 cleanly returns 80,NO SUCH TARGET
+    // Standard Ultimate (no --ultimate-x): Target $58 cleanly returns 80,NO SUCH TARGET
     let std_bus = make_io_bus(false)
     let id_cmd: [u8; 2] = [u64x.xmode.TARGET_XMODE, u64x.xmode.X_CMD_IDENTIFY]
     let (_, st_std) = x_send(mut std_bus, id_cmd)
