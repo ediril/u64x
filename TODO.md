@@ -6,11 +6,17 @@ Ordered emulator work queue and milestone roadmap. The first unchecked item is n
 
 ## Active Milestones
 
-- [ ] **GeoUltra & Ultimate ecosystem compatibility (Megabyter CRT, 1351 mouse, UCI DOS writes)**
-  - Add **Megabyter** `.crt` mapper (Hardware Type 86: `$DE00` 8 KB ROML bank select, `$DE02` `$00` on / `$02` off) in `src/cart.blood`.
-  - Add **Commodore 1351 proportional mouse** emulation on Control Port 1 (SID `$D419`/`$D41A` `POTX`/`POTY` + Port 1 left/right buttons) wired to macOS SDL2 mouse capture.
-  - Add **UCI DOS write commands** (`WRITE_DATA`, `SAVE_REU`, `CREATE_DIR`, `DELETE_FILE`, `RENAME_FILE`) in `src/uci.blood` so GeoUltra disk write-back, settings, and hibernation persist to `--uci-dir`.
-  - Optional follow-ups for full GeoUltra features: UCI Network target (`$03`) for `gush`/NTP and IEC printer (Bus ID 4, Epson FX-80/JX-80).
+- [ ] **C64 & Ultimate OS compatibility & showcases (GeoUltra, C64 OS, GEOS / GDOS64 / MegaPatch 3, Contiki, LUnix & newer C64 OSes)**
+  - **GeoUltra (`xahmol/geoultra`) hardware prerequisites:**
+    - Add **Megabyter** `.crt` mapper (Hardware Type 86: `$DE00` 8 KB ROML bank select, `$DE02` `$00` on / `$02` off) in `src/cart.blood`.
+    - Add **Commodore 1351 proportional mouse** emulation on Control Port 1 (SID `$D419`/`$D41A` `POTX`/`POTY` + Port 1 left/right buttons) wired to macOS SDL2 mouse capture (shared by GeoUltra, C64 OS, and GEOS).
+    - Add **UCI DOS write commands** (`WRITE_DATA`, `SAVE_REU`, `CREATE_DIR`, `DELETE_FILE`, `RENAME_FILE`) in `src/uci.blood` so GeoUltra disk write-back, settings, and hibernation persist to `--uci-dir`.
+    - Optional follow-ups for full GeoUltra features: UCI Network target (`$03`) for `gush`/NTP and IEC printer (Bus ID 4, Epson FX-80/JX-80).
+  - **Showcase & validate additional C64 / Ultimate OSes on `u64x`:**
+    - **GeoUltra** (desktop, `gush`, REU drives, Ultimate 64 MHz turbo & theme palettes).
+    - **C64 OS** (modern mouse-driven desktop, REU app switching, mass-storage / IEC drive requirements as needed).
+    - **GEOS 2.0 / GDOS64 / MegaPatch 3** (1351 mouse, REU, and 1581 `.d81` / writable disk support as needed).
+    - **Contiki**, **LUnix (LNG)**, and emerging modern C64 / Ultimate OSes (networking / RR-Net or UCI network as needed).
 
 ## Deferred / Optional Emulator Work (Add Only When Real Software Needs It)
 
