@@ -2,51 +2,50 @@
 
 > *Preserve the constraints that inspire creativity. Remove the ones that merely cause inconvenience.*
 
-A cycle-accurate Commodore 64 and C64 Ultimate emulator in [Blood](https://github.com/anomalyco/blood), ported incrementally from [`Jondalar/TRX64`](https://github.com/Jondalar/TRX64) (itself a source-faithful Rust port of [VICE](https://vice-emu.sourceforge.io/)).
+A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [Blood](https://github.com/anomalyco/blood), ported incrementally from [`Jondalar/TRX64`](https://github.com/Jondalar/TRX64) (itself a source-faithful Rust port of [VICE](https://vice-emu.sourceforge.io/)).
 
 ![u64x booting and running International Karate+ from a 1541 .d64 disk image](social/u64x-ik-plus-demo.gif)
 
-- **Current focus** — faithful Commodore 64 and C64 Ultimate emulation (cycle-accurate stock C64 core plus Ultimate hardware extensions: programmable 16-color palette, turbo up to 64 MHz, REU, Ultimate Audio, and UCI).
-- **Future (deferred)** — optional X-mode presentation enhancements with graceful fallback to stock C64 Ultimate hardware, shelved until C64 + Ultimate emulation works end to end.
-- **Repository and CLI** — `u64x`.
+## Features
 
-## Status & Feature Support
+`u64x` runs three layered hardware profiles on one cycle-accurate core. `--ultimate-x` is opt-in with mandatory graceful fallback so one unmodified `.prg` runs across all three modes and on real C64 Ultimate hardware. Blank cells indicate features not present in that mode or not yet implemented in `u64x` (including VICE `x64sc` features and planned roadmap items).
 
-Core Commodore 64, C64 Ultimate, and opt-in X mode (Milestones 0–6) are implemented and tested.
+| Feature | C64 (default) | Ultimate (`--ultimate`) | Ultimate X (`--ultimate-x`) |
+| --- | --- | --- | --- |
+| **Launch** | `./u64x [media]` | `./u64x --ultimate [media]` | `./u64x --ultimate-x [media]` |
+| **CPU** | 1 MHz cycle-exact MOS 6510 (all 256 opcodes, BCD, `JAM`) | 1–64 MHz turbo (`$D030`/`$D031`/`$D07A`–`$D07B`/`$D0BC`, badline suppression, real-time PHI2) | Same as Ultimate |
+| **Memory & REU** | 64 KB RAM + PLA banking (`$0000`/`$0001`, `EXROM`/`GAME`, Ultimax) | + 16 MB cycle-stealing REU (`$DF00–$DF0A`, `$FF00` trigger, IRQ) | Same as Ultimate |
+| **PAL VIC-II (`viciisc`)** | Cycle-exact 6569 (badlines, BA, raster splits, sprites, collisions) | + Sub-cycle color writes | Same as Ultimate |
+| **NTSC / PAL-N / Drean VIC-II** | | | |
+| **Dual 6526/6526A CIAs** | Timers, TOD, serial shift register, IRQ/NMI delays | Same as C64 | Same as C64 |
+| **Audio (SID & PCM)** | Single 6581/8580 SID (`$D400`, mono, 44.1 kHz) | Dual SID stereo (`$D400` + `$D420`) + 8-voice REU DMA PCM sampler (`$DF20–$DFFF`) | Same as Ultimate |
+| **Multi-SID (3–8 SIDs) & SFX Sound Expander / Sampler** | | | |
+| **UCI (`$DF1C` / `$DE1C`)** | | DOS (`$01`/`$02`, host dir via `--uci-dir`) + Control (`$04`) | + Target `$58` (`'X'`) |
+| **Color palette** | 16 colors (Colodore, or `--palette <.vpl>`) | 16 programmable RGB colors (UCI `$51–$54`) | 32 programmable RGB colors (16 standard + 16 extended with auto/overridable `0..15` fallbacks) |
+| **Sprite palettes** | Standard VIC registers (`$D025–$D02E`) | Same as C64 | + 4 programmable 7-color palettes (mapping pixels `1..7` into all 32 colors) |
+| **Sprite formats** | 8 hardware sprites, 63-byte (`24×21` 1-color / `12×21` 3-color) | Same as C64 | + 126-byte enhanced (`24×21` 3-color hires / `16×21` 7-color multicolor) bound to standard sprite pointers |
+| **Timing & collisions** | Cycle-accurate VIC-II (`$D01E`/`$D01F`, BA, X/Y expand, multiplexing) | Same as C64 | Identical (always driven by base 63-byte sprites) |
+| **X-mode game fallback** | Runs base 16-color / 63-byte path | Target `$58` returns `80,NO SUCH TARGET`; runs base path | Guest opts in via UCI Target `$58` (`X_CMD_ENABLE`) |
+| **PRG executables (`.prg`)** | `$0801` BASIC pointer fixups & auto-`RUN` | ✅ | ✅ |
+| **1541 disk drive (`.d64`, Drive 8)** | Cycle-accurate 6502 + dual VIAs, real IEC bus, 35–42 tracks (read-only) | ✅ | ✅ |
+| **Multi-drive (Drives 8–11) & 1571 / 1581 / IEEE-488 / CMD drives** | | | |
+| **Flux/GCR & extended disk formats (`.g64`, `.p64`, `.d71`, `.d81`, `.d80`, `.d82`)** | | | |
+| **Writable disk & flash save persistence (`.d64`, EasyFlash, REU image)** | | | |
+| **Cartridges (`.crt`) — core mappers** | Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash | ✅ | ✅ |
+| **Cartridges (`.crt`) — freezer & extra mappers (Action Replay, Retro Replay, Final Cartridge, Super Snapshot, GMod2/3, IDE64, MMC64/Replay, etc.)** | | | |
+| **Datasette & tape formats (`.tap`, `.t64`, Tapecart)** | | | |
+| **Keyboard & Joysticks** | 8×8 keyboard matrix, Joystick Ports 1 & 2, `RESTORE` (`/NMI`) | ✅ | ✅ |
+| **Mouse (1351/NEOS), paddles, lightpen, KoalaPad & USB gamepads** | | | |
+| **Userport, RS-232, printer, MIDI & Ethernet (`RR-Net`/`TFE`)** | | | |
+| **Other RAM expansions (`GeoRAM`, `RAMCart`, `DQBB`, `ISEPIC`, `Plus60K`/`256K`)** | | | |
+| **macOS SDL2 app & headless CLI** | Native menu bar, C64-font OSD, volume/mute, auto-warp, PPM screenshots, WAV export | ✅ | ✅ |
+| **CRT video filter / PAL emulation shader** | | | |
+| **Save states / snapshots & history recording** | | | |
+| **Built-in machine-language & remote/binary monitor** | | | |
+| **WebAssembly browser build** | | | |
+| **MCP server / JSON-RPC agent interface** | | | |
 
-- **Core Commodore 64**
-  - [x] Cycle-accurate MOS 6510 CPU (all 256 documented & illegal opcodes, BCD, `JAM`)
-  - [x] C64 PLA memory banking (`$0000`/`$0001`, `EXROM`/`GAME`, Ultimax)
-  - [x] Dual MOS 6526/6526A CIAs (timers, TOD, serial shift register, IRQ/NMI delays)
-  - [x] Single-cycle PAL VIC-II (`viciisc`: badlines, BA stealing, raster splits, sprites, collisions)
-  - [x] Pure-Blood 44.1 kHz MOS 6581/8580 SID synthesizer + WAV export
-  - [x] Bidirectional 8×8 keyboard matrix, Joystick Ports 1 & 2, and `RESTORE` (`/NMI`)
-  - [x] Interactive macOS SDL2 frontend (native menu bar, C64-font OSD, volume/mute, auto-warp) and deterministic headless CLI
-- **Media & Storage**
-  - [x] `.prg` loader (with BASIC `$0801` pointer fixups & auto-`RUN`)
-  - [x] `.crt` cartridges (Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash)
-  - [x] Cycle-accurate 1541 disk drive with `.d64` support (35–42 tracks, real IEC bus & GCR rotation)
-  - [ ] `.g64` flux/GCR disk images
-  - [ ] 1571 / 1581 drives (`.d71` / `.d81`)
-  - [ ] Writable `.d64` / EasyFlash save persistence
-  - [ ] Tape images (`.tap` / `.t64`)
-- **C64 Ultimate Hardware (`--ultimate`)**
-  - [x] Runtime-programmable 16-color RGB palette (UCI `$51–$54` and `--palette <file.vpl>`)
-  - [x] Turbo CPU up to 64 MHz (`$D030`, `$D031`, `$D07A`/`$D07B`, `$D0BC`, badline suppression, sub-cycle VIC color writes, real-time PHI2)
-  - [x] Cycle-stealing 17xx/Ultimate REU (`$DF00–$DF0A`, 128 KB–16 MB, `$FF00` trigger, IRQ)
-  - [x] Ultimate Command Interface (`$DF1C`/`$DE1C`, DOS filesystem & REU loader via `--uci-dir`, Control target)
-  - [x] Dual SID stereo (`$D420` / configurable) & Ultimate Audio 8-voice DMA PCM sampler (`$DF20–$DFFF`)
-- **u64x X Mode (`--ultimate-x`, opt-in with graceful fallback)**
-  - [x] UCI Target `$58` (`'X'`) protocol (cleanly returns `80,NO SUCH TARGET` in Standard mode / real C64 Ultimate)
-  - [x] 32 programmable active RGB colors (16 standard + 16 extended with auto nearest-color and developer-overridable fallbacks)
-  - [x] 4 programmable sprite palettes (mapping pixel values `1..7` to any of the 32 colors)
-  - [x] 126-byte enhanced sprite modes (`24×21` 3-color hires and `16×21` 7-color multicolor) bound to standard VIC sprite pointers (retaining 8 hardware sprites, raster multiplexing, X/Y expansion, priority, and standard 63-byte collision detection)
-- **Planned / Future**
-  - [ ] WebAssembly browser build
-  - [ ] MCP server / JSON-RPC agent development interface
-  - [ ] NTSC VIC-II timing model
-
-See [TODO.md](TODO.md) for the ordered roadmap and [CHANGELOG.md](CHANGELOG.md) for completed milestones.
+Individual hardware overrides (`--reu`, `--sid2`, `--turbo`, `--palette`, `--uci-dir`) can be combined with any mode. See [TODO.md](TODO.md) for the ordered roadmap and [CHANGELOG.md](CHANGELOG.md) for completed milestones.
 
 ## Building & Running (macOS)
 
@@ -55,16 +54,12 @@ Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.26`), Homebrew SDL2 
 ```sh
 blood build --release -o u64x
 
-# Interactive macOS window + live SID audio (boots BASIC, .prg, .crt, or .d64)
+# Stock C64, C64 Ultimate, or Ultimate X mode
 ./u64x --rom-dir /path/to/c64/roms [program.prg | cart.crt | disk.d64]
-
-# Enable C64 Ultimate hardware extensions (64 MHz turbo regs, 16 MB REU, UCI, Dual SID $D420, Ultimate Audio)
 ./u64x --ultimate --rom-dir /path/to/c64/roms [program.prg | cart.crt | disk.d64]
-
-# Enable opt-in u64x X mode (implies --ultimate; adds UCI Target $58 32-color & 126-byte enhanced sprites)
 ./u64x --ultimate-x --rom-dir /path/to/c64/roms [program.prg]
 
-# Granular Ultimate overrides (or custom .vpl palette)
+# Granular hardware overrides
 ./u64x --reu 512 --sid2 D420 --turbo 16 --palette custom.vpl [program.prg]
 
 # Headless deterministic run with typed input, screen dump, screenshot, and WAV
