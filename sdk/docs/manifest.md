@@ -37,7 +37,7 @@ Valid hardware profiles:
 
 Fields:
 - `development` *(default `"ultimatex"`)* — Profile used by default during development.
-- `supported` *(default `[development]`)* — Profiles the project guarantees compatibility with. Single-PRG runtime probing (`std64.xmode_probe()`) lets one `.prg` serve `c64`, `ultimate`, and `ultimatex` when graceful fallback is maintained.
+- `supported` *(default `[development]`)* — Profiles the project targets. By default, builds emit one lean, mode-specific `.prg` per target (`<name>-c64.prg`, `<name>-ultimate.prg`, `<name>-ultimatex.prg`) with compile-time stripping of unused code and art; an optional `--universal` build combines targets into one `.prg` using runtime probing (`std64.xmode_probe()`).
 
 ### `[deployment]`
 Valid deployment formats:

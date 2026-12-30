@@ -1,6 +1,6 @@
 # U64X SDK Architecture & Licensing
 
-- **Date:** 2026-12-29
+- **Date:** 2026-12-29 (updated 2026-12-30)
 - **Status:** Decided (revisable based on end-to-end proof-of-concept and showcase feedback)
 
 ## Decisions
@@ -20,10 +20,11 @@
    - A lightweight Blood-subset → C99 transpiler (`src/`) parses only the statically compilable 6502 subset (`SUBSET.md`) and emits clean, inspectable C with `file:line:col` diagnostics for unsupported constructs (`Vec`, closures, effects, floats, etc.).
    - Differential testing (native `blood test` vs transpiled `.prg` executed headlessly inside `u64x` and `u64x.wasm`) is a core invariant, especially for integer wrapping/overflow, signed arithmetic, casts, and array indexing.
 
-3. **Separate `[hardware]` profiles from `[deployment]` targets (`u64x.toml`).**
+3. **Separate `[hardware]` profiles from `[deployment]` targets (`u64x.toml`), with per-target builds by default (updated 2026-12-30).**
    - Hardware profiles (`c64`, `ultimate`, `ultimatex`) define what machine capabilities a game targets (`development = "ultimatex"`, `supported = [...]`).
    - Deployment formats (`prg`, `browser`) define how it is packaged; the browser runner (`u64x.wasm`) can emulate any of the three hardware profiles (`[browser] hardware = "ultimatex"`).
-   - Prefer a single `.prg` executable with runtime capability detection (UCI `$DF1D == $C9` + Target `$58`) for `ultimate` and `ultimatex`, with graceful fallback to standard 16-color / 63-byte sprites / standard tiles.
+   - **Per-target builds by default:** Write the game once in Blood with common artwork, and compile one lean, mode-specific `.prg` per target (`game-c64.prg`, `game-ultimate.prg`, `game-ultimatex.prg`, plus `browser` packaging the `.prg` for `[browser] hardware`). Compile-time target flags strip unused UCI code and unused art/tile assets so stock C64 and Standard Ultimate never pay a 64 KB RAM tax for Ultimate X data (and vice versa).
+   - **Optional `--universal` build:** Retain runtime `xmode_probe()` single-PRG builds as an explicit opt-in for small games, REU/disk-streamed Ultimate+Ultimate X games, or browser demos that want live mode-switching buttons.
 
 4. **Browser deployment via `u64x.wasm` + clean-room minimal boot stub.**
    - Bundle the compiled `u64x.wasm` emulator with `browser/index.html`, `browser/u64x_web.js`, and the generated `.prg` into a self-contained offline ZIP suitable for itch.io.

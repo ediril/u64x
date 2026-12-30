@@ -9,8 +9,9 @@ Every improvement below aims to make **Ultimate X** development smooth and expre
 ## Active Milestones
 
 - [ ] **SDK Milestone 1 — CLI workflow (`new`/`build`/`run`/`package`), rich asset/fallback pipeline & core SDK fixes**
-  - **CLI & packaging (`u64x_sdk` / `u64x` integration):**
-    - Unified `new` / `build` / `run` / `package` commands honoring `u64x.toml` (`[hardware]` vs `[deployment]`), including offline itch.io ZIP packaging (`index.html`, `u64x_web.js`, `u64x.wasm`, `game.prg`).
+  - **Per-target build pipeline & CLI (`u64x_sdk` / `u64x` integration):**
+    - Unified `new` / `build` / `run` / `package` commands honoring `u64x.toml` (`[hardware]` vs `[deployment]`).
+    - **Per-target builds by default (`--target c64|ultimate|ultimatex|browser`, `--all`):** emit lean, mode-specific `.prg` outputs (`<name>-c64.prg`, `<name>-ultimate.prg`, `<name>-ultimatex.prg`) from one Blood codebase with compile-time target flags stripping unused UCI code and unused assets so stock C64 and Standard Ultimate never waste 64 KB RAM on Ultimate X data; support `--target browser` offline itch.io ZIP packaging (`index.html`, `u64x_web.js`, `u64x.wasm`, `game.prg` built for `[browser] hardware`), plus an optional `--universal` flag for small single-PRG / live multi-mode demos.
     - Build-time memory map and cycle/size reports, plus a dedicated `skill/SKILL.md` for AI-assisted game development.
   - **Common-artwork asset converter & high-quality C64 / Ultimate fallbacks:**
     - Convert common source artwork (PNG/sheets) into Ultimate X assets (`24×21` 3-color hires & `16×21` 7-color multicolor 126-byte sprites, `8×8` 4-color 16-byte tiles, 32-color palettes) **and** genuinely strong Standard fallbacks rather than 1-color silhouettes and raw PETSCII blocks:
