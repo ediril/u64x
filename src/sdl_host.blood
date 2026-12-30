@@ -12,7 +12,11 @@ extern service SdlHost {
     fn joy_mask() -> i32 = "u64x_sdl_joy_mask"
     fn delay(ms: u32) -> () = "u64x_sdl_delay"
     fn set_title(title: std.ffi.CStr) -> () = "u64x_sdl_set_title"
-    fn sync_menu(joy_mode: i32, warp: i32, auto_warp: i32, muted: i32, show_help: i32) -> () = "u64x_sdl_sync_menu"
+    fn sync_menu(joy_mode: i32, warp: i32, auto_warp: i32, muted: i32, show_help: i32, mouse_cap: i32) -> () = "u64x_sdl_sync_menu"
+    fn set_mouse_capture(on: i32) -> () = "u64x_sdl_set_mouse_capture"
+    fn mouse_dx() -> i32 = "u64x_sdl_mouse_dx"
+    fn mouse_dy() -> i32 = "u64x_sdl_mouse_dy"
+    fn mouse_buttons() -> i32 = "u64x_sdl_mouse_buttons"
     fn shutdown() -> () = "u64x_sdl_shutdown"
 }
 
@@ -78,6 +82,7 @@ const EV_TOGGLE_AUTO_WARP: i32 = 14i32
 const EV_TOGGLE_MUTE: i32 = 15i32
 const EV_VOL_UP: i32 = 16i32
 const EV_VOL_DOWN: i32 = 17i32
+const EV_TOGGLE_MOUSE: i32 = 18i32
 
 // Default interactive host volume (0..100, quadratic perceptual curve: 50% -> 0.25x amplitude)
 const DEFAULT_VOLUME_PCT: u32 = 50u32
@@ -219,6 +224,8 @@ priv fn release_all_inputs(mut m: u64x.C64Machine) {
     m.bus.keyboard.release_keys()
     m.bus.joy1 = u64x.input.JoystickState.idle()
     m.bus.joy2 = u64x.input.JoystickState.idle()
+    m.bus.mouse1.left_btn = false
+    m.bus.mouse1.right_btn = false
 }
 
 priv fn title_for(joy_mode: u8, warp: bool) -> std.ffi.CStr {
@@ -287,6 +294,7 @@ priv fn sync_ui_chrome(
     effective_warp: bool,
     muted: bool,
     show_help: bool,
+    mouse_captured: bool,
 ) needs { SdlHost } {
     SdlHost.set_title(title_for(joy_mode, effective_warp))
     SdlHost.sync_menu(
@@ -295,6 +303,7 @@ priv fn sync_ui_chrome(
         if auto_warp { 1i32 } else { 0i32 },
         if muted { 1i32 } else { 0i32 },
         if show_help { 1i32 } else { 0i32 },
+        if mouse_captured { 1i32 } else { 0i32 },
     )
 }
 
@@ -331,6 +340,7 @@ pub fn run_interactive(
     let prev_effective_warp = false
     let volume_pct: u32 = DEFAULT_VOLUME_PCT
     let muted = false
+    let mouse_captured = false
     let rc = SdlHost.init(title_for(joy_mode, warp), w, h, scale, sr)
     if rc != 0i32 {
         return rc
@@ -343,7 +353,7 @@ pub fn run_interactive(
     // Target ~80 ms stereo s16le audio queue cushion (~4 PAL frames) so background jitter never starves CoreAudio
     let target_audio_bytes: u32 = ((sr.to_u64() * 4u64 * 80u64) / 1000u64).to_u32()
     let osd = u64x.osd.OsdState.new(startup_toast(joy_mode))
-    sync_ui_chrome(joy_mode, warp, auto_warp_disk, warp, muted, osd.show_help)
+    sync_ui_chrome(joy_mode, warp, auto_warp_disk, warp, muted, osd.show_help, mouse_captured)
 
     let running = true
     let pending_run = auto_run_after_load
@@ -366,7 +376,7 @@ pub fn run_interactive(
                 joy_mode = toggle_joy_mode(joy_mode, last_joy_port)
                 release_all_inputs(mut m)
                 osd.show_toast(joy_toast(joy_mode))
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_SWAP_JOY_PORT {
@@ -374,7 +384,7 @@ pub fn run_interactive(
                 joy_mode = last_joy_port
                 release_all_inputs(mut m)
                 osd.show_toast(joy_toast(joy_mode))
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_SET_JOY_PORT2 {
@@ -382,7 +392,7 @@ pub fn run_interactive(
                 joy_mode = JOY_MODE_PORT2
                 release_all_inputs(mut m)
                 osd.show_toast(joy_toast(joy_mode))
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_SET_JOY_PORT1 {
@@ -390,14 +400,14 @@ pub fn run_interactive(
                 joy_mode = JOY_MODE_PORT1
                 release_all_inputs(mut m)
                 osd.show_toast(joy_toast(joy_mode))
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_SET_JOY_OFF {
                 joy_mode = JOY_MODE_OFF
                 release_all_inputs(mut m)
                 osd.show_toast(joy_toast(joy_mode))
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_RESET {
@@ -411,7 +421,7 @@ pub fn run_interactive(
                 osd.show_toast(if warp { "WARP: ON" } else { "WARP: OFF" })
                 let eff = warp || (auto_warp_disk && m.bus.drive.activity().transferring)
                 prev_effective_warp = eff
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, eff, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, eff, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_TOGGLE_AUTO_WARP {
@@ -420,13 +430,13 @@ pub fn run_interactive(
                 osd.show_toast(if auto_warp_disk { "DISK AUTO-WARP: ON" } else { "DISK AUTO-WARP: OFF" })
                 let eff = warp || (auto_warp_disk && m.bus.drive.activity().transferring)
                 prev_effective_warp = eff
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, eff, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, eff, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_TOGGLE_MUTE {
                 muted = !muted
                 osd.show_toast(if muted { "AUDIO: MUTED" } else { "VOLUME: ${volume_pct}%" })
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_VOL_UP {
@@ -437,7 +447,7 @@ pub fn run_interactive(
                     volume_pct = 100u32
                 }
                 osd.show_toast("VOLUME: ${volume_pct}%")
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_VOL_DOWN {
@@ -448,7 +458,20 @@ pub fn run_interactive(
                 }
                 muted = volume_pct == 0u32
                 osd.show_toast(if muted { "AUDIO: MUTED" } else { "VOLUME: ${volume_pct}%" })
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
+                continue
+            }
+            if ev == EV_TOGGLE_MOUSE {
+                mouse_captured = !mouse_captured
+                if mouse_captured {
+                    m.bus.mouse1.enabled = true
+                } else {
+                    m.bus.mouse1.left_btn = false
+                    m.bus.mouse1.right_btn = false
+                }
+                SdlHost.set_mouse_capture(if mouse_captured { 1i32 } else { 0i32 })
+                osd.show_toast(if mouse_captured { "1351 MOUSE: CAPTURED (CMD+G)" } else { "1351 MOUSE: RELEASED" })
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_RESTORE_PULSE {
@@ -458,11 +481,13 @@ pub fn run_interactive(
             }
             if ev == EV_TOGGLE_HELP {
                 osd.show_help = !osd.show_help
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             if ev == EV_FOCUS_LOST {
+                mouse_captured = false
                 release_all_inputs(mut m)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
                 continue
             }
             let kind = (ev >> 16i32) & 0xFFFFi32
@@ -473,7 +498,7 @@ pub fn run_interactive(
                 joy_mode = toggle_joy_mode(joy_mode, last_joy_port)
                 release_all_inputs(mut m)
                 osd.show_toast(joy_toast(joy_mode))
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, prev_effective_warp, muted, osd.show_help, mouse_captured)
             } else if down && sc == SC_F11 {
                 m.hardware_reset()
                 osd.show_toast("HARDWARE RESET")
@@ -483,7 +508,7 @@ pub fn run_interactive(
                 osd.show_toast(if warp { "WARP: ON" } else { "WARP: OFF" })
                 let eff = warp || (auto_warp_disk && m.bus.drive.activity().transferring)
                 prev_effective_warp = eff
-                sync_ui_chrome(joy_mode, warp, auto_warp_disk, eff, muted, osd.show_help)
+                sync_ui_chrome(joy_mode, warp, auto_warp_disk, eff, muted, osd.show_help, mouse_captured)
             } else {
                 if down && (sc == SC_F10 || sc == SC_PAGEUP) {
                     osd.show_toast("RESTORE (NMI)")
@@ -499,6 +524,14 @@ pub fn run_interactive(
         // so macOS modifier keys (Option/Ctrl/RShift) never miss Cocoa flagsChanged events.
         if joy_mode != JOY_MODE_OFF {
             apply_joy_mask(mut m, joy_mode, SdlHost.joy_mask())
+        }
+        if mouse_captured {
+            let dx = SdlHost.mouse_dx()
+            let dy = SdlHost.mouse_dy()
+            let btns = SdlHost.mouse_buttons()
+            m.bus.mouse1.apply_delta(dx, dy)
+            m.bus.mouse1.left_btn = (btns & 0x01i32) != 0i32
+            m.bus.mouse1.right_btn = (btns & 0x02i32) != 0i32
         }
 
         if m.run_frame() == .Jammed {

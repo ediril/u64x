@@ -26,7 +26,7 @@ A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [
 | **Dual 6526/6526A CIAs** | Timers, TOD, serial shift register, IRQ/NMI delays | Same as C64 | Same as C64 |
 | **Audio (SID & PCM)** | Single 6581/8580 SID (`$D400`, mono, 44.1 kHz) | Dual SID stereo (`$D400` + `$D420`) + 8-voice REU DMA PCM sampler (`$DF20–$DFFF`) | Same as Ultimate |
 | **Multi-SID (3–8 SIDs) & SFX Sound Expander / Sampler** | | | |
-| **UCI (`$DF1C` / `$DE1C`)** | | DOS (`$01`/`$02`, host dir via `--uci-dir`) + Control (`$04`) | + Target `$58` (`'X'`) |
+| **UCI (`$DF1C` / `$DE1C`)** | | DOS (`$01`/`$02` R/W + REU load/save via `--uci-dir`) + Control (`$04`) | + Target `$58` (`'X'`) |
 | **Color palette** | 16 colors (Colodore, or `--palette <.vpl>`) | 16 programmable RGB colors (UCI `$51–$54`, per-scanline raster splits) | 32 programmable RGB colors (16 standard + 16 extended with auto/overridable `0..15` fallbacks, atomic bulk swap `$14`, per-scanline raster splits) |
 | **Characters / tiles** | 256 chars (`8×8` 2-color hires / `4×8` 4-color multicolor) | Same as C64 | + X Tile Mode: 1,024 tiles (`8×8` 4-color, 16 bytes/tile), 8 tile palettes (`$FF` = live `$D021`), per-cell H/V flip & enable |
 | **Sprite palettes** | Standard VIC registers (`$D025–$D02E`) | Same as C64 | + 4 programmable 7-color palettes (mapping pixels `1..7` into all 32 colors) |
@@ -38,11 +38,11 @@ A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [
 | **Multi-drive (Drives 8–11) & 1571 / 1581 / IEEE-488 / CMD drives** | | | |
 | **Flux/GCR & extended disk formats (`.g64`, `.p64`, `.d71`, `.d81`, `.d80`, `.d82`)** | | | |
 | **Writable disk & flash save persistence (`.d64`, EasyFlash, REU image)** | | | |
-| **Cartridges (`.crt`) — core mappers** | Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash | ✅ | ✅ |
+| **Cartridges (`.crt`) — core mappers** | Normal 8K/16K/Ultimax, Ocean, C64GS, Magic Desk, Magic Desk 16, EasyFlash, Megabyter | ✅ | ✅ |
 | **Cartridges (`.crt`) — freezer & extra mappers (Action Replay, Retro Replay, Final Cartridge, Super Snapshot, GMod2/3, IDE64, MMC64/Replay, etc.)** | | | |
 | **Datasette & tape formats (`.tap`, `.t64`, Tapecart)** | | | |
-| **Keyboard & Joysticks** | 8×8 keyboard matrix, Joystick Ports 1 & 2, `RESTORE` (`/NMI`) | ✅ | ✅ |
-| **Mouse (1351/NEOS), paddles, lightpen, KoalaPad & USB gamepads** | | | |
+| **Keyboard, Joysticks & 1351 Mouse** | 8×8 keyboard matrix, Joystick Ports 1 & 2, 1351 proportional mouse (Port 1, `Cmd+G`), `RESTORE` (`/NMI`) | ✅ | ✅ |
+| **NEOS mouse, paddles, lightpen, KoalaPad & USB gamepads** | | | |
 | **Userport, RS-232, printer, MIDI & Ethernet (`RR-Net`/`TFE`)** | | | |
 | **Other RAM expansions (`GeoRAM`, `RAMCart`, `DQBB`, `ISEPIC`, `Plus60K`/`256K`)** | | | |
 | **macOS SDL2 app & headless CLI** | Native menu bar, C64-font OSD, volume/mute, auto-warp, PPM screenshots, WAV export | ✅ | ✅ |
@@ -76,7 +76,7 @@ blood build --release -o u64x
 
 You can also set `U64X_ROM_DIR=/path/to/c64/roms` instead of passing `--rom-dir`.
 
-**Interactive controls:** Available from the native macOS menu bar (`Machine`, `Input`, `Help`) or press **`Cmd+/`** for the on-screen C64 controls overlay. Joystick starts on **Port 2** (`--joy 2|1|off`), mapped to **Arrow keys + Option (`⌥`), Control (`⌃`), or Right Shift (`⇧`)** for Fire (`Space` stays on the C64 keyboard), and 1541 `.d64` disk loads auto-warp with a green bottom-right drive LED (`Machine → Auto-Warp on Disk Load`). `Cmd+J` / `F9` toggles Joystick On/Off (when Off, Arrow keys act as C64 cursor keys), `Cmd+Shift+J` / `Shift+F9` swaps Port 2 ↔ Port 1, `Cmd+2` / `Cmd+1` / `Cmd+0` select Port 2 / Port 1 / Keyboard directly, `Cmd+Backspace` / `F10` / `PageUp` triggers `RESTORE` (`/NMI`), `Cmd+R` / `F11` triggers hardware `/RESET`, `Cmd+W` / `F12` toggles warp speed, `Cmd+-` / `Cmd+=` / `Cmd+Shift+M` adjust volume or mute, and `Cmd+Q` quits.
+**Interactive controls:** Available from the native macOS menu bar (`Machine`, `Input`, `Help`) or press **`Cmd+/`** for the on-screen C64 controls overlay. Joystick starts on **Port 2** (`--joy 2|1|off`), mapped to **Arrow keys + Option (`⌥`), Control (`⌃`), or Right Shift (`⇧`)** for Fire (`Space` stays on the C64 keyboard), and 1541 `.d64` disk loads auto-warp with a green bottom-right drive LED (`Machine → Auto-Warp on Disk Load`). `Cmd+J` / `F9` toggles Joystick On/Off (when Off, Arrow keys act as C64 cursor keys), `Cmd+Shift+J` / `Shift+F9` swaps Port 2 ↔ Port 1, `Cmd+2` / `Cmd+1` / `Cmd+0` select Port 2 / Port 1 / Keyboard directly, `Cmd+G` toggles **1351 Mouse Capture (Port 1)** (for GeoUltra / GEOS / C64 OS), `Cmd+Backspace` / `F10` / `PageUp` triggers `RESTORE` (`/NMI`), `Cmd+R` / `F11` triggers hardware `/RESET`, `Cmd+W` / `F12` toggles warp speed, `Cmd+-` / `Cmd+=` / `Cmd+Shift+M` adjust volume or mute, and `Cmd+Q` quits.
 
 ## Repository Layout
 

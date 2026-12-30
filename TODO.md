@@ -1,19 +1,17 @@
 # TODO
 
+agy --conversation=360971f4-cecc-465d-a4fd-b33841309bb0
+
 Single ordered work queue and milestone roadmap for `u64x` (emulator + `sdk/`). The first unchecked item is next.
 
-**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`), Milestone 3 SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS SDL2 frontend, Milestone 4 `.crt` cartridges & cycle-accurate 1541 disk drive (`.d64`), Milestone 5 C64 Ultimate hardware extensions + real-world Ultimate software validation, Milestone 6 opt-in Ultimate X sprites/32-color mode, Milestone 7 Ultimate X Tile Mode & per-scanline raster palettes, WebAssembly `u64x.wasm` core build with clean-room standalone `.prg` boot stub, and `sdk/` Milestone 0 (MIT Blood-subset → C99 transpiler, `std64` with safe VIC Bank 2 `$8000–$BFFF` memory map, custom `$A000` RAM charset, multicolor sprites, `examples/star_runner` verified on VICE 3.10, and browser shell) — see `CHANGELOG.md` and `sdk/CHANGELOG.md`.
+**Implemented:** Working directives (`AGENTS.md`), architectural baseline (`decisions/2026-12-28-platform-and-porting-strategy.md`), GPL-3.0 `LICENSE`, `THANKS.md`, Milestone 0 Blood/`TRX64` spike, Milestone 1 cycle-exact 6510 CPU & C64 PLA memory bus, Milestone 2 dual 6526 CIAs & single-cycle VIC-II (`viciisc`), Milestone 3 SID audio, keyboard/joystick, PRG loader & `u64x` CLI / macOS SDL2 frontend, Milestone 4 `.crt` cartridges & cycle-accurate 1541 disk drive (`.d64`), Milestone 5 C64 Ultimate hardware extensions + real-world Ultimate software validation, Milestone 6 opt-in Ultimate X sprites/32-color mode, Milestone 7 Ultimate X Tile Mode & per-scanline raster palettes, WebAssembly `u64x.wasm` core build with clean-room standalone `.prg` boot stub, GeoUltra hardware support (Megabyter `.crt` Type 86, Commodore 1351 mouse on Port 1 + macOS SDL2 capture, UCI DOS write/REU save commands — verified booting `geoultra64.crt` v0.9.6-beta7 to full desktop), and `sdk/` Milestone 0 (MIT Blood-subset → C99 transpiler, `std64` with safe VIC Bank 2 `$8000–$BFFF` memory map, custom `$A000` RAM charset, multicolor sprites, `examples/star_runner` verified on VICE 3.10, and browser shell) — see `CHANGELOG.md` and `sdk/CHANGELOG.md`.
 
 ## Active Milestones
 
 - [ ] **C64 & Ultimate OS compatibility & showcases (GeoUltra, C64 OS, GEOS / GDOS64 / MegaPatch 3, Contiki, LUnix & newer C64 OSes)**
-  - **GeoUltra (`xahmol/geoultra`) hardware prerequisites:**
-    - Add **Megabyter** `.crt` mapper (Hardware Type 86: `$DE00` 8 KB ROML bank select, `$DE02` `$00` on / `$02` off) in `src/cart.blood`.
-    - Add **Commodore 1351 proportional mouse** emulation on Control Port 1 (SID `$D419`/`$D41A` `POTX`/`POTY` + Port 1 left/right buttons) wired to macOS SDL2 mouse capture (shared by GeoUltra, C64 OS, and GEOS).
-    - Add **UCI DOS write commands** (`WRITE_DATA`, `SAVE_REU`, `CREATE_DIR`, `DELETE_FILE`, `RENAME_FILE`) in `src/uci.blood` so GeoUltra disk write-back, settings, and hibernation persist to `--uci-dir`.
-    - Optional follow-ups for full GeoUltra features: UCI Network target (`$03`) for `gush`/NTP and IEC printer (Bus ID 4, Epson FX-80/JX-80).
+  - **GeoUltra (`xahmol/geoultra`) optional follow-ups** *(core boot, desktop, 1351 mouse, 16 MB REU, theme palettes, and UCI DOS persistence implemented)*:
+    - UCI Network target (`$03`) for `gush` networking / NTP sync and IEC printer (Bus ID 4, Epson FX-80/JX-80).
   - **Showcase & validate additional C64 / Ultimate OSes on `u64x`:**
-    - **GeoUltra** (desktop, `gush`, REU drives, Ultimate 64 MHz turbo & theme palettes).
     - **C64 OS** (modern mouse-driven desktop, REU app switching, mass-storage / IEC drive requirements as needed).
     - **GEOS 2.0 / GDOS64 / MegaPatch 3** (1351 mouse, REU, and 1581 `.d81` / writable disk support as needed).
     - **Contiki**, **LUnix (LNG)**, and emerging modern C64 / Ultimate OSes (networking / RR-Net or UCI network as needed).

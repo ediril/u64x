@@ -4,6 +4,12 @@ All notable completed milestones and changes to `u64x` are recorded here.
 
 ## Unreleased
 
+### GeoUltra Compatibility — Megabyter CRT, Commodore 1351 Mouse & UCI DOS Writes (2026-12-30)
+- Added **Megabyter** `.crt` mapper (Hardware Type 86: up to 256 × 8 KB ROML banks via `$DE00`, enable/disable via `$DE02` bit 1) in `src/cart.blood` and regression test in `src/cart_tests.blood`.
+- Added **Commodore 1351 proportional mouse** emulation on Control Port 1 (`Mouse1351State` in `src/input.blood`, SID `$D419`/`$D41A` `POTX`/`POTY` gated by CIA1 PA bits 7..6 = `01` and Port 1 left/right buttons on `$DC01` bits 4/0 in `src/c64_bus.blood`), wired to macOS SDL2 relative mouse capture (`Input → 1351 Mouse Capture (Port 1)`, `Cmd+G`, auto-released on focus loss) in `c/sdl_host.c` and `src/sdl_host.blood`, plus unit tests in `src/input_tests.blood`.
+- Added Gideon-compatible **UCI DOS write & REU save commands** (`OPEN_FILE` write/create FatFs flags, `WRITE_DATA` `$05`, `SAVE_REU` `$22`, `CREATE_DIR` `$16`, `DELETE_FILE` `$09`, `RENAME_FILE` `$0A`, and dirty-buffer flush on `CLOSE_FILE` / frame boundary) in `src/uci.blood`, with `MemFs` persistence tests in `src/uci_tests.blood`.
+- Verified end-to-end against real **`xahmol/geoultra` v0.9.6-beta7 (`geoultra64.crt`)** on `./u64x --ultimate`: boots cleanly from the 804 KB Megabyter cartridge into 16 MB REU, creates `GEOULTRA/THEMES/*.ini` and `GEOULTRA/print/` on `--uci-dir` via UCI DOS writes, reads system time, and renders the full interactive GeoUltra desktop.
+
 ### WebAssembly Emulator Build (`u64x.wasm`) & Clean-Room Standalone Boot Stub (2026-12-29)
 - Added `src/clean_roms.blood` providing a 22-byte clean-room minimal KERNAL boot stub (`SYS` entry parser + safe `$01`/`$00` PLA init) and clean-room 4 KB 8×8 bitmap font (`CHARGEN`) so standalone `.prg` executables boot with zero copyrighted Commodore ROMs.
 - Added `src/wasm_api.blood` (zero `std.Unsafe`) exposing `u64x_wasm_{create,load_prg,step_frame,set_key,set_joy,peek_ram,destroy}` over the `wasm32-unknown-unknown` `cdylib` ABI (`package.blood`), compiling the full cycle-accurate C64 / Ultimate / Ultimate X core to a **217 KB** `u64x.wasm` running at `~2.8 ms/frame` (`~350 max fps`) in Google Chrome.

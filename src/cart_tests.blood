@@ -143,3 +143,34 @@ test "ultimax cartridge exposes ROMH upper 4 KB to VIC-II Phi1 fetches" {
     let _ = bus.vic.tick_with_romh(bus.ram, bus.char_rom, bus.cart.romh, off, true, bus.color_ram, 0u16)
     assert bus.vic.last_read_phi1 == 0x7Eu8
 }
+
+test "megabyter cartridge (type 86) banks 8K ROML via $DE00 and disables via $DE02 bit 1" {
+    let mb = make_crt_header(86u16, 0u8, 1u8)
+    append_chip(mut mb, 0u16, 0x8000u16, 0x10u8, 8192u16)
+    append_chip(mut mb, 1u16, 0x8000u16, 0x21u8, 8192u16)
+    append_chip(mut mb, 64u16, 0x8000u16, 0x64u8, 8192u16)
+
+    let bus = u64x.bus.C64Bus.new()
+    bus.ram[0x8000u64] = 0x99u8
+    bus.attach_cartridge(Cartridge.from_crt(mb)?)
+
+    // Power-on: bank 0 mapped at $8000 (EXROM=0, GAME=1)
+    assert !bus.exrom && bus.game
+    assert bus.read(0x8000u16) == 0x10u8
+
+    // Switch banks via $DE00 (including high bank >= 64)
+    bus.write(0xDE00u16, 1u8)
+    assert bus.read(0x8000u16) == 0x21u8
+    bus.write(0xDE00u16, 64u8)
+    assert bus.read(0x8000u16) == 0x64u8
+
+    // Disable cartridge via $DE02 = $02 -> EXROM=1, GAME=1 -> underlying RAM visible at $8000
+    bus.write(0xDE02u16, 0x02u8)
+    assert bus.exrom && bus.game
+    assert bus.read(0x8000u16) == 0x99u8
+
+    // Re-enable cartridge via $DE02 = $00 -> bank 64 visible again
+    bus.write(0xDE02u16, 0x00u8)
+    assert !bus.exrom && bus.game
+    assert bus.read(0x8000u16) == 0x64u8
+}

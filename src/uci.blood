@@ -47,18 +47,30 @@ pub const DOS_CMD_IDENTIFY: u8 = 0x01u8
 pub const DOS_CMD_OPEN_FILE: u8 = 0x02u8
 pub const DOS_CMD_CLOSE_FILE: u8 = 0x03u8
 pub const DOS_CMD_READ_DATA: u8 = 0x04u8
+pub const DOS_CMD_WRITE_DATA: u8 = 0x05u8
 pub const DOS_CMD_FILE_SEEK: u8 = 0x06u8
 pub const DOS_CMD_FILE_INFO: u8 = 0x07u8
 pub const DOS_CMD_FILE_STAT: u8 = 0x08u8
+pub const DOS_CMD_DELETE_FILE: u8 = 0x09u8
+pub const DOS_CMD_RENAME_FILE: u8 = 0x0Au8
 pub const DOS_CMD_CHANGE_DIR: u8 = 0x11u8
 pub const DOS_CMD_GET_PATH: u8 = 0x12u8
 pub const DOS_CMD_OPEN_DIR: u8 = 0x13u8
 pub const DOS_CMD_READ_DIR: u8 = 0x14u8
 pub const DOS_CMD_COPY_UI_PATH: u8 = 0x15u8
+pub const DOS_CMD_CREATE_DIR: u8 = 0x16u8
 pub const DOS_CMD_COPY_HOME_PATH: u8 = 0x17u8
 pub const DOS_CMD_LOAD_REU: u8 = 0x21u8
+pub const DOS_CMD_SAVE_REU: u8 = 0x22u8
 pub const DOS_CMD_GET_TIME: u8 = 0x26u8
 pub const DOS_CMD_ECHO: u8 = 0xF0u8
+
+// FatFs open-mode flags passed in DOS_CMD_OPEN_FILE byte 2 (dos.cc / ff.h)
+pub const FA_READ: u8 = 0x01u8
+pub const FA_WRITE: u8 = 0x02u8
+pub const FA_CREATE_NEW: u8 = 0x04u8
+pub const FA_CREATE_ALWAYS: u8 = 0x08u8
+pub const FA_OPEN_ALWAYS: u8 = 0x10u8
 
 // Control Target ($04) commands (control_target.h)
 pub const CTRL_CMD_IDENTIFY: u8 = 0x01u8
@@ -110,6 +122,9 @@ pub struct Uci {
     pub pending_fs_cmd: Vec<u8>,
     priv file_open: bool,
     priv open_file_name: str,
+    priv open_file_path: str,
+    priv open_file_writable: bool,
+    priv open_file_dirty: bool,
     priv open_file_data: Vec<u8>,
     priv open_file_pos: u64,
     priv dos_state: u8,
@@ -146,6 +161,9 @@ pub fn Uci.disabled() -> Uci {
         pending_fs_cmd: [],
         file_open: false,
         open_file_name: "",
+        open_file_path: "",
+        open_file_writable: false,
+        open_file_dirty: false,
         open_file_data: [],
         open_file_pos: 0u64,
         dos_state: DOS_STATE_IDLE,
@@ -174,10 +192,10 @@ pub fn Uci.set_host_root(mut u: Uci, dir: str) {
     u.cwd = ""
 }
 
-/// True when a UCI DOS command is waiting for `service_fs` (`std.sys.Fs`).
+/// True when a UCI DOS command or dirty write buffer is waiting for `service_fs` (`std.sys.Fs`).
 @inline
 pub fn Uci.has_pending_fs(u: Uci) -> bool {
-    u.enabled && u.pending_fs_cmd.len() > 0u64
+    u.enabled && (u.pending_fs_cmd.len() > 0u64 || u.open_file_dirty)
 }
 
 /// Abort any in-flight command and close open DOS handles on C64 reset (`Dos::c64_reset`).
@@ -198,6 +216,9 @@ pub fn Uci.on_c64_reset(mut u: Uci) {
     u.pending_fs_cmd.clear()
     u.file_open = false
     u.open_file_name = ""
+    u.open_file_path = ""
+    u.open_file_writable = false
+    u.open_file_dirty = false
     u.open_file_data.clear()
     u.open_file_pos = 0u64
     u.dos_state = DOS_STATE_IDLE
@@ -555,12 +576,20 @@ pub fn dispatch_pending(
             || opcode == DOS_CMD_FILE_STAT
             || opcode == DOS_CMD_CHANGE_DIR
             || opcode == DOS_CMD_OPEN_DIR
+            || opcode == DOS_CMD_DELETE_FILE
+            || opcode == DOS_CMD_RENAME_FILE
+            || opcode == DOS_CMD_CREATE_DIR
         {
             if u.host_root.len() == 0u64 {
                 if opcode == DOS_CMD_CHANGE_DIR {
                     u.submit_reply(empty, std.bytes.of_str("83,NO SUCH DIRECTORY"), false)
                 } else if opcode == DOS_CMD_OPEN_DIR {
                     u.submit_reply(empty, std.bytes.of_str("01,DIRECTORY EMPTY"), false)
+                } else if opcode == DOS_CMD_CREATE_DIR
+                    || opcode == DOS_CMD_DELETE_FILE
+                    || opcode == DOS_CMD_RENAME_FILE
+                {
+                    u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
                 } else {
                     u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
                 }
@@ -573,12 +602,23 @@ pub fn dispatch_pending(
             }
         } else if opcode == DOS_CMD_CLOSE_FILE {
             if u.file_open {
-                u.file_open = false
-                u.open_file_name = ""
-                u.open_file_data.clear()
-                u.open_file_pos = 0u64
-                u.dos_state = DOS_STATE_IDLE
-                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                if u.open_file_dirty && u.host_root.len() > 0u64 {
+                    // Flush dirty write buffer synchronously to host disk before returning 00,OK
+                    u.pending_fs_cmd.clear()
+                    for i in 0..len {
+                        u.pending_fs_cmd.push(cmd[i])
+                    }
+                } else {
+                    u.file_open = false
+                    u.open_file_name = ""
+                    u.open_file_path = ""
+                    u.open_file_writable = false
+                    u.open_file_dirty = false
+                    u.open_file_data.clear()
+                    u.open_file_pos = 0u64
+                    u.dos_state = DOS_STATE_IDLE
+                    u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                }
             } else {
                 u.submit_reply(empty, std.bytes.of_str("84,NO FILE TO CLOSE"), false)
             }
@@ -591,6 +631,27 @@ pub fn dispatch_pending(
                 u.read_remaining = cmd[2u64].to_u64() | (cmd[3u64].to_u64() << 8u64)
                 u.dos_state = DOS_STATE_IN_FILE
                 serve_dos_more_data(mut u)
+            }
+        } else if opcode == DOS_CMD_WRITE_DATA {
+            if !u.file_open {
+                u.submit_reply(empty, std.bytes.of_str("85,NO FILE OPEN"), false)
+            } else if !u.open_file_writable {
+                u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
+            } else if len < 4u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                // Gideon dos.cc:507 — payload begins at command[4], length = len - 4
+                let wlen = len - 4u64
+                let end_pos = u.open_file_pos + wlen
+                if end_pos > u.open_file_data.len() {
+                    u.open_file_data.resize_u8(end_pos, 0u8)
+                }
+                for i in 0..wlen {
+                    u.open_file_data[u.open_file_pos + i] = cmd[4u64 + i]
+                }
+                u.open_file_pos = end_pos
+                u.open_file_dirty = true
+                u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
             }
         } else if opcode == DOS_CMD_FILE_SEEK {
             if !u.file_open {
@@ -669,6 +730,48 @@ pub fn dispatch_pending(
                 msg.push(36u8) // '$'
                 push_hex6(mut msg, count.to_u32())
                 push_str_bytes(mut msg, " BYTES LOADED TO REU $")
+                push_hex6(mut msg, addr)
+                let st = if truncated { "02,REQUEST TRUNCATED" } else { "00,OK" }
+                u.submit_reply(msg, std.bytes.of_str(st), false)
+            }
+        } else if opcode == DOS_CMD_SAVE_REU {
+            if !u.file_open {
+                u.submit_reply(empty, std.bytes.of_str("85,NO FILE OPEN"), false)
+            } else if !u.open_file_writable {
+                u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
+            } else if len < 10u64 {
+                u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            } else {
+                let addr = (cmd[2u64].to_u32()
+                    | (cmd[3u64].to_u32() << 8u32)
+                    | (cmd[4u64].to_u32() << 16u32)
+                    | (cmd[5u64].to_u32() << 24u32)) & 0x00FF_FFFFu32
+                let req_len = (cmd[6u64].to_u32()
+                    | (cmd[7u64].to_u32() << 8u32)
+                    | (cmd[8u64].to_u32() << 16u32)
+                    | (cmd[9u64].to_u32() << 24u32)) & 0x01FF_FFFFu32
+                let truncated = false
+                let cap_len = req_len
+                if (addr.to_u64() + cap_len.to_u64()) > 0x0100_0000u64 {
+                    cap_len = (0x0100_0000u64 - addr.to_u64()).to_u32()
+                    truncated = true
+                }
+                let count = cap_len.to_u64()
+                let end_pos = u.open_file_pos + count
+                if end_pos > u.open_file_data.len() {
+                    u.open_file_data.resize_u8(end_pos, 0u8)
+                }
+                for i in 0..count {
+                    let src = addr.to_u64() + i
+                    let b = if reu.enabled && src < reu.ram.len() { reu.ram[src] } else { 0u8 }
+                    u.open_file_data[u.open_file_pos + i] = b
+                }
+                u.open_file_pos = end_pos
+                u.open_file_dirty = true
+                let msg = Vec.with_capacity<u8>(40u64)
+                msg.push(36u8) // '$'
+                push_hex6(mut msg, count.to_u32())
+                push_str_bytes(mut msg, " BYTES SAVED FROM REU $")
                 push_hex6(mut msg, addr)
                 let st = if truncated { "02,REQUEST TRUNCATED" } else { "00,OK" }
                 u.submit_reply(msg, std.bytes.of_str(st), false)
@@ -955,10 +1058,46 @@ priv fn resolve_file_path(u: Uci, raw_name: str) -> Option<str> needs { std.sys.
     .None
 }
 
-/// Service any pending host-filesystem UCI DOS command (`OPEN_FILE`, `FILE_STAT`,
-/// `CHANGE_DIR`, `OPEN_DIR`). Call at frame boundaries from hosts with `std.sys.Fs`.
+/// Resolve a target path under `host_root` + `cwd` for write/create/delete/rename
+/// (rejecting empty paths and any `..` traversal escaping `host_root`).
+priv fn resolve_write_path(u: Uci, raw_name: str) -> Option<str> {
+    let (had_abs, rel) = strip_ultimate_prefix(raw_name)
+    if rel.len() == 0u64 || contains_parent_escape(rel) {
+        return .None
+    }
+    if !had_abs && u.cwd.len() > 0u64 {
+        .Some(join_path(join_path(u.host_root, u.cwd), rel))
+    } else {
+        .Some(join_path(u.host_root, rel))
+    }
+}
+
+priv fn flush_open_file(mut u: Uci) -> bool needs { std.sys.Fs } {
+    if !u.open_file_dirty || u.open_file_path.len() == 0u64 {
+        u.open_file_dirty = false
+        return true
+    }
+    let ok = try {
+        std.sys.Fs.write(u.open_file_path, u.open_file_data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        u.open_file_dirty = false
+    }
+    ok
+}
+
+/// Service any pending host-filesystem UCI DOS command (`OPEN_FILE`, `CLOSE_FILE` flush,
+/// `FILE_STAT`, `CHANGE_DIR`, `OPEN_DIR`, `CREATE_DIR`, `DELETE_FILE`, `RENAME_FILE`)
+/// and flush dirty write buffers. Call at frame boundaries from hosts with `std.sys.Fs`.
 pub fn service_fs(mut u: Uci) needs { std.sys.Fs } {
     if !u.has_pending_fs() {
+        return
+    }
+    if u.pending_fs_cmd.len() == 0u64 {
+        let _ = flush_open_file(mut u)
         return
     }
     let cmd = Vec.with_capacity<u8>(u.pending_fs_cmd.len())
@@ -974,30 +1113,173 @@ pub fn service_fs(mut u: Uci) needs { std.sys.Fs } {
     }
     let opcode = cmd[1u64]
 
-    if opcode == DOS_CMD_OPEN_FILE {
+    if opcode == DOS_CMD_CLOSE_FILE {
+        let ok = flush_open_file(mut u)
+        u.file_open = false
+        u.open_file_name = ""
+        u.open_file_path = ""
+        u.open_file_writable = false
+        u.open_file_dirty = false
+        u.open_file_data.clear()
+        u.open_file_pos = 0u64
+        u.dos_state = DOS_STATE_IDLE
+        if ok {
+            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+        } else {
+            u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
+        }
+    } else if opcode == DOS_CMD_OPEN_FILE {
         if cmd.len() < 4u64 {
             u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
             return
         }
-        // Close any previously open handle (dos.cc:118)
+        // Flush and close any previously open handle (dos.cc:118)
+        let _ = flush_open_file(mut u)
         u.file_open = false
         u.open_file_data.clear()
         u.open_file_pos = 0u64
         u.open_file_name = ""
+        u.open_file_path = ""
+        u.open_file_writable = false
+        u.open_file_dirty = false
 
+        let flags = cmd[2u64]
         let raw_name = decode_c64_path(cmd, 3u64)
-        match resolve_file_path(u, raw_name) {
-            .Some(full_path) => {
-                match try_read_file_exact(full_path) {
-                    .Some(data) => {
-                        u.file_open = true
-                        u.open_file_name = basename_str(full_path)
-                        u.open_file_data = move data
-                        u.open_file_pos = 0u64
-                        u.dos_state = DOS_STATE_IDLE
-                        u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+        let want_write = (flags & (FA_WRITE | FA_CREATE_NEW | FA_CREATE_ALWAYS | FA_OPEN_ALWAYS)) != 0u8
+        if !want_write {
+            match resolve_file_path(u, raw_name) {
+                .Some(full_path) => {
+                    match try_read_file_exact(full_path) {
+                        .Some(data) => {
+                            u.file_open = true
+                            u.open_file_name = basename_str(full_path)
+                            u.open_file_path = full_path
+                            u.open_file_writable = false
+                            u.open_file_dirty = false
+                            u.open_file_data = move data
+                            u.open_file_pos = 0u64
+                            u.dos_state = DOS_STATE_IDLE
+                            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                        }
+                        .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
                     }
-                    .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+                }
+                .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+            }
+        } else {
+            match resolve_write_path(u, raw_name) {
+                .Some(target_path) => {
+                    let exists = match try_stat_exact(target_path) {
+                        .Some(st) => st.kind is .File
+                        .None => false
+                    }
+                    if (flags & FA_CREATE_NEW) != 0u8 && exists {
+                        u.submit_reply(empty, std.bytes.of_str("89,FILE EXISTS"), false)
+                        return
+                    }
+                    let create_ok = (flags & (FA_CREATE_NEW | FA_CREATE_ALWAYS | FA_OPEN_ALWAYS)) != 0u8
+                    if !exists && !create_ok {
+                        u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+                        return
+                    }
+                    let initial_data = if exists && (flags & FA_CREATE_ALWAYS) == 0u8 {
+                        match try_read_file_exact(target_path) {
+                            .Some(d) => move d
+                            .None => Vec.new<u8>()
+                        }
+                    } else {
+                        Vec.new<u8>()
+                    }
+                    u.file_open = true
+                    u.open_file_name = basename_str(target_path)
+                    u.open_file_path = target_path
+                    u.open_file_writable = true
+                    u.open_file_dirty = !exists || (flags & FA_CREATE_ALWAYS) != 0u8
+                    u.open_file_data = move initial_data
+                    u.open_file_pos = 0u64
+                    u.dos_state = DOS_STATE_IDLE
+                    if u.open_file_dirty {
+                        if !flush_open_file(mut u) {
+                            u.file_open = false
+                            u.open_file_writable = false
+                            u.open_file_dirty = false
+                            u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
+                            return
+                        }
+                    }
+                    u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                }
+                .None => u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
+            }
+        }
+    } else if opcode == DOS_CMD_CREATE_DIR {
+        let raw_name = decode_c64_path(cmd, 2u64)
+        match resolve_write_path(u, raw_name) {
+            .Some(target_path) => {
+                let ok = try {
+                    std.sys.Fs.create_dir_mode(target_path, 493u32)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if ok {
+                    u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                } else {
+                    u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
+                }
+            }
+            .None => u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
+        }
+    } else if opcode == DOS_CMD_DELETE_FILE {
+        let raw_name = decode_c64_path(cmd, 2u64)
+        match resolve_write_path(u, raw_name) {
+            .Some(target_path) => {
+                let ok = try {
+                    std.sys.Fs.remove(target_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if ok {
+                    u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                } else {
+                    u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+                }
+            }
+            .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+        }
+    } else if opcode == DOS_CMD_RENAME_FILE {
+        // Two NUL-separated strings starting at cmd[2]: oldname\0newname
+        let old_name = decode_c64_path(cmd, 2u64)
+        let nul_pos = cmd.len()
+        for i in 2u64..cmd.len() {
+            if cmd[i] == 0u8 {
+                nul_pos = i
+                break
+            }
+        }
+        if nul_pos + 1u64 >= cmd.len() {
+            u.submit_reply(empty, std.bytes.of_str("81,INVALID PARAMS"), false)
+            return
+        }
+        let new_name = decode_c64_path(cmd, nul_pos + 1u64)
+        match resolve_write_path(u, old_name) {
+            .Some(old_path) => {
+                match resolve_write_path(u, new_name) {
+                    .Some(new_path) => {
+                        let ok = try {
+                            std.sys.Fs.rename(old_path, new_path)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if ok {
+                            u.submit_reply(empty, std.bytes.of_str("00,OK"), false)
+                        } else {
+                            u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)
+                        }
+                    }
+                    .None => u.submit_reply(empty, std.bytes.of_str("87,ACCESS DENIED"), false)
                 }
             }
             .None => u.submit_reply(empty, std.bytes.of_str("82,FILE NOT FOUND"), false)

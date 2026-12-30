@@ -51,6 +51,58 @@ pub fn JoystickState.active_low_mask(j: JoystickState) -> u8 {
     m
 }
 
+/// Commodore 1351 proportional mouse state (typically on Control Port 1).
+/// POTX ($D419) and POTY ($D41A) expose 6-bit wrapping counters shifted left by 1
+/// in the 64..190 range (`((pos & 0x3F) << 1) | 0x40`), with POTY increasing upwards.
+/// Left button pulls Port 1 Fire (bit 4) low; right button pulls Port 1 Up (bit 0) low.
+@derive(Copy, Eq, Show)
+pub struct Mouse1351State {
+    pub enabled: bool,
+    pub x: u8,
+    pub y: u8,
+    pub left_btn: bool,
+    pub right_btn: bool,
+}
+
+pub fn Mouse1351State.idle() -> Mouse1351State {
+    Mouse1351State { enabled: false, x: 0u8, y: 0u8, left_btn: false, right_btn: false }
+}
+
+/// Apply relative host pointer motion `(dx, dy)` (screen coords: +x right, +y down).
+/// Clamps each step to [-28, +28] so 7-bit 1351 delta decoding never wraps backwards.
+@overflow(wrap)
+pub fn Mouse1351State.apply_delta(mut ms: Mouse1351State, dx_in: i32, dy_in: i32) {
+    if !ms.enabled {
+        return
+    }
+    let dx = if dx_in > 28i32 { 28i32 } else if dx_in < -28i32 { -28i32 } else { dx_in }
+    let dy = if dy_in > 28i32 { 28i32 } else if dy_in < -28i32 { -28i32 } else { dy_in }
+    ms.x = (ms.x.to_i32() + dx).to_u8() & 0x3Fu8
+    // 1351 POTY grows upwards (+delta = up), opposite of host screen Y
+    ms.y = (ms.y.to_i32() - dy).to_u8() & 0x3Fu8
+}
+
+@inline
+pub fn Mouse1351State.pot_x(ms: Mouse1351State) -> u8 {
+    if ms.enabled { ((ms.x & 0x3Fu8) << 1u8) + 0x40u8 } else { 0xFFu8 }
+}
+
+@inline
+pub fn Mouse1351State.pot_y(ms: Mouse1351State) -> u8 {
+    if ms.enabled { ((ms.y & 0x3Fu8) << 1u8) + 0x40u8 } else { 0xFFu8 }
+}
+
+/// Active-low CIA1 PB pull-down mask for 1351 buttons on Control Port 1.
+@inline
+pub fn Mouse1351State.port1_active_low_mask(ms: Mouse1351State) -> u8 {
+    let m: u8 = 0xFFu8
+    if ms.enabled {
+        if ms.left_btn { m &= ~JOY_BIT_FIRE }
+        if ms.right_btn { m &= ~JOY_BIT_UP }
+    }
+    m
+}
+
 /// Look up a canonical C64 key name in the 8x8 matrix (`None` for RESTORE or unknown).
 pub fn key_matrix(name: str) -> Option<KeyPos> {
     match name {

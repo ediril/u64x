@@ -5,6 +5,7 @@
 //   Type 19 — Magic Desk (8K banked + bit-7 disable)
 //   Type 32 — EasyFlash (64 x 16K ROML+ROMH, $DE00/$DE02 mode, $DF00-$DFFF RAM)
 //   Type 85 — Magic Desk 16 (16K banked + bit-7 disable)
+//   Type 86 — Megabyter (up to 128 x 8K ROML banks via $DE00, $DE02 bit-1 disable)
 //
 // Ported from TRX64 crates/trx64-core/src/cart.rs (GPL-3.0-or-later) and VICE
 // c64/cart/ (GPL-2.0-or-later).
@@ -25,6 +26,7 @@ pub enum CartType {
     MagicDesk,
     MagicDesk16,
     EasyFlash,
+    Megabyter,
 }
 
 @derive(Copy, Eq, Show)
@@ -224,6 +226,7 @@ pub fn Cartridge.from_crt(data: [u8]) -> Cartridge fails { CrtError } {
         19u16 => .MagicDesk
         32u16 => .EasyFlash
         85u16 => .MagicDesk16
+        86u16 => .Megabyter
         _ => fail CrtError.UnknownHardware { hw_type },
     }
 
@@ -293,6 +296,7 @@ pub fn Cartridge.from_crt(data: [u8]) -> Cartridge fails { CrtError } {
         .MagicDesk => bank_mask_for_max(highest_bank, 0x7Fu16)
         .MagicDesk16 => bank_mask_for_max(highest_bank, 0x7Fu16)
         .EasyFlash => 0x3Fu16
+        .Megabyter => bank_mask_for_max(highest_bank, 0xFFu16)
         _ => 0u16,
     }
 
@@ -308,6 +312,7 @@ pub fn Cartridge.from_crt(data: [u8]) -> Cartridge fails { CrtError } {
         .MagicDesk => false
         .MagicDesk16 => false
         .EasyFlash => true // reset reg_ctrl=0 -> Ultimax
+        .Megabyter => false
         .None => true
     }
     let init_game: bool = match kind {
@@ -319,6 +324,7 @@ pub fn Cartridge.from_crt(data: [u8]) -> Cartridge fails { CrtError } {
         .MagicDesk => true
         .MagicDesk16 => false
         .EasyFlash => false
+        .Megabyter => true
         .None => true
     }
 
@@ -387,6 +393,13 @@ pub fn Cartridge.lines(c: Cartridge) -> CartLines {
                 1u8 => CartLines { exrom: false, game: false }  // 16K
                 3u8 => CartLines { exrom: true, game: false }   // Ultimax
                 _ => CartLines { exrom: true, game: true }      // Off
+            }
+        }
+        .Megabyter => {
+            if (c.reg_ctrl & 0x02u8) != 0u8 {
+                CartLines { exrom: true, game: true }  // Off
+            } else {
+                CartLines { exrom: false, game: true } // 8K ROML at $8000-$9FFF
             }
         }
     }
@@ -515,6 +528,18 @@ pub fn Cartridge.io_write(mut c: Cartridge, addr: u16, value: u8) -> bool {
                 c.io_ram[(addr & 0xFFu16).to_u64()] = value
                 return false
             }
+        }
+        .Megabyter => {
+            if addr < 0xDF00u16 {
+                if (addr & 0x0002u16) != 0u16 {
+                    c.reg_ctrl = value & 0x02u8
+                    return true
+                } else {
+                    c.current_bank = value.to_u16() & c.bank_mask
+                    return false
+                }
+            }
+            false
         }
         _ => false,
     }

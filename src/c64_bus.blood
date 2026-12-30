@@ -150,6 +150,7 @@ pub struct C64Bus {
     pub keyboard: u64x.input.KeyboardMatrix,
     pub joy1: u64x.input.JoystickState,
     pub joy2: u64x.input.JoystickState,
+    pub mouse1: u64x.input.Mouse1351State,
     pub port_dir: u8,
     pub port_data: u8,
     pub exrom: bool,
@@ -192,6 +193,7 @@ pub fn C64Bus.new() -> C64Bus {
         keyboard: u64x.input.KeyboardMatrix.new(),
         joy1: u64x.input.JoystickState.idle(),
         joy2: u64x.input.JoystickState.idle(),
+        mouse1: u64x.input.Mouse1351State.idle(),
         port_dir: 0u8,
         port_data: 0u8,
         exrom: true,
@@ -261,6 +263,7 @@ pub fn C64Bus.configure_ultimate_defaults(mut b: C64Bus) {
     b.configure_uci(true)
     b.configure_sid2(0xD420u16)
     b.configure_sampler(true)
+    b.mouse1.enabled = true
 }
 
 /// Enable opt-in u64x X mode (implies C64 Ultimate defaults + UCI Target $58 'X').
@@ -377,6 +380,8 @@ pub fn C64Bus.reset_chips(mut b: C64Bus) {
     b.keyboard.clear()
     b.joy1 = u64x.input.JoystickState.idle()
     b.joy2 = u64x.input.JoystickState.idle()
+    b.mouse1.left_btn = false
+    b.mouse1.right_btn = false
     b.cia1.clk = 0u64
     b.cia2.clk = 0u64
     let p1 = u64x.cia.Cia1Ports.idle()
@@ -408,7 +413,7 @@ pub fn C64Bus.process_cia_alarms(mut b: C64Bus, clk: u64) {
 priv fn C64Bus.cia1_ports(b: C64Bus) -> u64x.cia.Cia1Ports {
     u64x.cia.Cia1Ports {
         mx: b.keyboard.snapshot_at(b.clk),
-        joy1_mask: b.joy1.active_low_mask(),
+        joy1_mask: b.joy1.active_low_mask() & b.mouse1.port1_active_low_mask(),
         joy2_mask: b.joy2.active_low_mask(),
     }
 }
@@ -426,7 +431,15 @@ priv fn C64Bus.io_read(mut b: C64Bus, addr: u16) -> u8 {
         if b.sid2_base != 0u16 && (addr & 0xFFE0u16) == b.sid2_base {
             b.sid2.read((addr & 0x1Fu16).to_u64(), b.clk)
         } else {
-            b.sid.read((addr & 0x1Fu16).to_u64(), b.clk)
+            let reg = (addr & 0x1Fu16).to_u64()
+            if (reg == u64x.sid.SR_POTX || reg == u64x.sid.SR_POTY)
+                && b.mouse1.enabled
+                && (b.cia1.pa_out() & 0xC0u8) == 0x40u8
+            {
+                if reg == u64x.sid.SR_POTX { b.mouse1.pot_x() } else { b.mouse1.pot_y() }
+            } else {
+                b.sid.read(reg, b.clk)
+            }
         }
     } else if addr < 0xDC00u16 {
         (b.color_ram[(addr - 0xD800u16).to_u64()] & 0x0Fu8) | 0xF0u8

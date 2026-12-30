@@ -80,3 +80,38 @@ test "joysticks pull CIA1 PA/PB active-low and RESTORE triggers 6510 NMI once pe
     assert m.run_cycles(200u64) == .Ok
     assert m.bus.ram[0x0004u64] == 2u8
 }
+
+test "commodore 1351 mouse exposes Port 1 POTX/POTY on $D419/$D41A and left/right buttons on $DC01" {
+    let bus = u64x.bus.C64Bus.new()
+    bus.mouse1.enabled = true
+
+    // CIA1 PA bits 7..6 = 01 ($40 / $7F) selects Control Port 1 analog pots
+    bus.write(0xDC02u16, 0xC0u8)
+    bus.write(0xDC00u16, 0x7Fu8)
+
+    let x0 = bus.read(0xD419u16)
+    let y0 = bus.read(0xD41Au16)
+    assert x0 == 0x40u8 && y0 == 0x40u8
+
+    // Move +5 right, +3 down -> POTX grows by +10, POTY shrinks by -6 (mod 128 in 64..190)
+    bus.mouse1.apply_delta(5i32, 3i32)
+    let x1 = bus.read(0xD419u16)
+    let y1 = bus.read(0xD41Au16)
+    assert ((x1.to_i32() - x0.to_i32()) & 0x7Fi32) == 10i32
+    assert ((y0.to_i32() - y1.to_i32()) & 0x7Fi32) == 6i32
+    assert y1 >= 0x40u8 && y1 <= 0xBEu8
+
+    // Deselect Port 1 pots (PA bits 7..6 = 11) -> open $FF
+    bus.write(0xDC00u16, 0xFFu8)
+    assert bus.read(0xD419u16) == 0xFFu8
+    assert bus.read(0xD41Au16) == 0xFFu8
+
+    // Left button pulls Port 1 Fire (bit 4) low; right button pulls Port 1 Up (bit 0) low
+    bus.mouse1.left_btn = true
+    assert (bus.read(0xDC01u16) & 0x10u8) == 0u8
+    assert (bus.read(0xDC01u16) & 0x01u8) != 0u8
+    bus.mouse1.left_btn = false
+    bus.mouse1.right_btn = true
+    assert (bus.read(0xDC01u16) & 0x10u8) != 0u8
+    assert (bus.read(0xDC01u16) & 0x01u8) == 0u8
+}

@@ -20,6 +20,7 @@ static id g_mi_warp = nil;
 static id g_mi_auto_warp = nil;
 static id g_mi_mute = nil;
 static id g_mi_help = nil;
+static id g_mi_mouse = nil;
 static uint8_t g_icon_rgba[256 * 256 * 4];
 
 typedef struct {
@@ -185,6 +186,9 @@ static void u64x_setup_macos_menu(void) {
     u64x_menu_add_sep(inp_menu);
     u64x_menu_add(inp_menu, u64x_make_menu_item("Toggle Joystick On/Off", g_menu_target, act, "j", CMD, 4));
     u64x_menu_add(inp_menu, u64x_make_menu_item("Swap Port 2 / Port 1", g_menu_target, act, "j", CMD | SHIFT, 9));
+    u64x_menu_add_sep(inp_menu);
+    g_mi_mouse = u64x_make_menu_item("1351 Mouse Capture (Port 1)", g_menu_target, act, "g", CMD, 18);
+    u64x_menu_add(inp_menu, g_mi_mouse);
     ((void (*)(id, SEL, id))objc_msgSend)(inp_item, sel_registerName("setSubmenu:"), inp_menu);
     u64x_menu_add(menubar, inp_item);
 
@@ -417,6 +421,10 @@ static SDL_Renderer *g_renderer = NULL;
 static SDL_Texture *g_texture = NULL;
 static SDL_AudioDeviceID g_audio_dev = 0;
 static int32_t g_sample_rate = 44100;
+static int32_t g_mouse_captured = 0;
+static int32_t g_mouse_dx = 0;
+static int32_t g_mouse_dy = 0;
+static int32_t g_mouse_btns = 0;
 
 int32_t u64x_sdl_init(const char *title, int32_t width, int32_t height, int32_t scale, int32_t sample_rate) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
@@ -500,7 +508,7 @@ int32_t u64x_sdl_init(const char *title, int32_t width, int32_t height, int32_t 
     return 0;
 }
 
-void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32_t muted, int32_t show_help) {
+void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32_t muted, int32_t show_help, int32_t mouse_cap) {
 #if defined(__APPLE__)
     SEL set_state = sel_registerName("setState:");
     if (g_mi_joy2 != nil) {
@@ -524,13 +532,43 @@ void u64x_sdl_sync_menu(int32_t joy_mode, int32_t warp, int32_t auto_warp, int32
     if (g_mi_help != nil) {
         ((void (*)(id, SEL, long))objc_msgSend)(g_mi_help, set_state, show_help != 0 ? 1L : 0L);
     }
+    if (g_mi_mouse != nil) {
+        ((void (*)(id, SEL, long))objc_msgSend)(g_mi_mouse, set_state, mouse_cap != 0 ? 1L : 0L);
+    }
 #else
     (void)joy_mode;
     (void)warp;
     (void)auto_warp;
     (void)muted;
     (void)show_help;
+    (void)mouse_cap;
 #endif
+}
+
+void u64x_sdl_set_mouse_capture(int32_t on) {
+    g_mouse_captured = on ? 1 : 0;
+    g_mouse_dx = 0;
+    g_mouse_dy = 0;
+    if (!g_mouse_captured) {
+        g_mouse_btns = 0;
+    }
+    SDL_SetRelativeMouseMode(g_mouse_captured ? SDL_TRUE : SDL_FALSE);
+}
+
+int32_t u64x_sdl_mouse_dx(void) {
+    int32_t d = g_mouse_dx;
+    g_mouse_dx = 0;
+    return d;
+}
+
+int32_t u64x_sdl_mouse_dy(void) {
+    int32_t d = g_mouse_dy;
+    g_mouse_dy = 0;
+    return d;
+}
+
+int32_t u64x_sdl_mouse_buttons(void) {
+    return g_mouse_btns;
 }
 
 void u64x_sdl_present(const uint8_t *rgba, int32_t pitch) {
@@ -618,7 +656,25 @@ int32_t u64x_sdl_poll_event(void) {
             return 1;
         }
         if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            if (g_mouse_captured) {
+                u64x_sdl_set_mouse_capture(0);
+            }
             return 8;
+        }
+        if (ev.type == SDL_MOUSEMOTION && g_mouse_captured) {
+            g_mouse_dx += ev.motion.xrel;
+            g_mouse_dy += ev.motion.yrel;
+            continue;
+        }
+        if (ev.type == SDL_MOUSEBUTTONDOWN && g_mouse_captured) {
+            if (ev.button.button == SDL_BUTTON_LEFT)  g_mouse_btns |= 0x01;
+            if (ev.button.button == SDL_BUTTON_RIGHT) g_mouse_btns |= 0x02;
+            continue;
+        }
+        if (ev.type == SDL_MOUSEBUTTONUP && g_mouse_captured) {
+            if (ev.button.button == SDL_BUTTON_LEFT)  g_mouse_btns &= ~0x01;
+            if (ev.button.button == SDL_BUTTON_RIGHT) g_mouse_btns &= ~0x02;
+            continue;
         }
         if (ev.type == SDL_KEYDOWN) {
             if (ev.key.repeat) {
@@ -647,6 +703,7 @@ int32_t u64x_sdl_poll_event(void) {
                     case SDL_SCANCODE_M: return (ev.key.keysym.mod & KMOD_SHIFT) ? 15 : 0;
                     case SDL_SCANCODE_EQUALS: return 16;
                     case SDL_SCANCODE_MINUS: return 17;
+                    case SDL_SCANCODE_G: return 18;
                     default: continue;
                 }
 #endif
