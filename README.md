@@ -10,6 +10,12 @@ A cycle-accurate Commodore 64, C64 Ultimate, and opt-in Ultimate X emulator in [
 
 `u64x` runs three layered hardware profiles on one cycle-accurate core. `--ultimate-x` is opt-in with mandatory graceful fallback so one unmodified `.prg` runs across all three modes and on real C64 Ultimate hardware. Blank cells indicate features not present in that mode or not yet implemented in `u64x` (including VICE `x64sc` features and planned roadmap items).
 
+| Stock C64 (`./u64x star_runner.prg`) | Ultimate X (`./u64x --ultimate-x star_runner.prg`) |
+| --- | --- |
+| ![Star Runner running in Stock C64 mode](social/star-runner-c64.gif) | ![Star Runner running in Ultimate X mode](social/star-runner-ulx.gif) |
+
+*Exact same 9.5 KB `.prg` binary and identical input running in Stock C64 mode (also verified on VICE `x64sc`) vs. opt-in Ultimate X mode (32 colors, `16×21` 7-color sprites, `8×8` 4-color tiles).*
+
 | Feature | C64 (default) | Ultimate (`--ultimate`) | Ultimate X (`--ultimate-x`) |
 | --- | --- | --- | --- |
 | **Launch** | `./u64x [media]` | `./u64x --ultimate [media]` | `./u64x --ultimate-x [media]` |
