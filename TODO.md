@@ -49,6 +49,12 @@ Single ordered work queue and milestone roadmap for `u64x` (emulator + `sdk/`). 
     - Benchmark 3D techniques on **existing** hardware first (`64 MHz` 6510 + `16 MB REU` + Ultimate X's 1,000-tile `320×200` 4-color-per-cell bitmap via `X_CMD_LOAD_TILES_REU`, degrading to C64 `160×200` multicolor / `320×200` hires bitmap): flat-shaded/dithered polygons (*Another World*, *Stunt Car Racer*, *Frontier*), textured raycasting (*Wolf3D* / *Mood*), pseudo-3D road + sprite scaling (*Lotus* / *OutRun*), and heightmap voxels.
     - Evaluate empirically whether existing tile-bitmap mode is sufficient for smooth 25–50 fps Amiga-class 3D, or whether `8×8` cell ramp clash warrants investigating an optional chunky framebuffer mode with clean C64 multicolor fallback.
 
+- [ ] **Prebuilt binary releases on GitHub (macOS Apple Silicon + Linux `x86_64` / `arm64`)**
+  - Build and upload releases locally (no GitHub Actions) via a local packaging script (`scripts/build-release.sh` + `scripts/Dockerfile.linux`) and `gh release create` with `SHA256SUMS.txt`.
+  - Add `linux: Link` (`c/sdl_host.c`, `SDL2`, `m`) to `package.blood` and build Linux `x86_64` + `arm64` binaries locally via container with `BLOOD_CPU=generic` and system `libSDL2-2.0.so.0`.
+  - Bundle `lib/libSDL2-2.0.0.dylib` (rewritten to `@executable_path/lib/libSDL2-2.0.0.dylib` + ad-hoc `codesign`) in the macOS ARM64 tarball so macOS users don't need Homebrew SDL2 installed.
+  - Document prebuilt downloads, macOS quarantine command, Linux `libsdl2` runtime package, and Linux build steps in `README.md`.
+
 - [ ] **SDK Milestone 3 — Additional 6502 C compiler backends (optional)**
   - Add permissive-runtime backend support (`cc65` zlib or `llvm-mos` Apache-2.0 with LLVM exception) alongside `oscar64` (whose bundled `crt.c` is GPL-3.0 with no runtime exception) for developers shipping closed-source `.prg` releases.
 
