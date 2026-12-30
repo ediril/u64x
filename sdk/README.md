@@ -10,38 +10,23 @@ An independent, **MIT-licensed** game and application development SDK for writin
 - [Oscar64](https://github.com/drmortalwombat/oscar64) (`brew install oscar64`) — default 6502 C backend (replaceable; emitted C is standard C99)
 - [u64x](https://github.com/ediril/u64x) — native emulator (and `lld@19` for building `u64x.wasm`)
 
-## Quickstart (from inside `sdk/`)
+## Building the SDK (from inside `sdk/`)
 
-### 1. Run native SDK & example tests
 ```sh
+# Type-check and run all SDK, std64, and example unit tests natively
 blood check
 blood test
-```
-This type-checks `u64x_sdk`, `std64`, and `examples/star_runner` with Blood's own compiler and executes game-logic + differential arithmetic tests natively on the host.
 
-### 2. Build `star_runner.prg`
-```sh
-mkdir -p /tmp/star_runner
-blood build --release -o /tmp/star_runner/u64x_sdk
-/tmp/star_runner/u64x_sdk check-manifest examples/star_runner/u64x.toml
-/tmp/star_runner/u64x_sdk transpile examples/star_runner/src/main.blood -o /tmp/star_runner/star_runner.c
-oscar64 -O2 -i=runtime -o=/tmp/star_runner/star_runner.prg /tmp/star_runner/star_runner.c
+# Build the u64x_sdk CLI
+blood build --release -o u64x_sdk
+
+# Validate a project manifest and transpile a 6502-subset Blood entry file to C99
+./u64x_sdk check-manifest path/to/u64x.toml
+./u64x_sdk transpile path/to/src/main.blood -o out.c
+oscar64 -O2 -i=runtime -o=game.prg out.c
 ```
 
-### 3. Run in native `u64x` (all three hardware profiles, same `.prg`)
-```sh
-# Ultimate X (32 colors, 3-color hires ship, 7-color gem, 4-color beveled walls)
-u64x --ultimate-x /tmp/star_runner/star_runner.prg
-
-# Standard C64 Ultimate (automatic 16-color / 63-byte sprite / C64 char fallback)
-u64x --ultimate /tmp/star_runner/star_runner.prg
-
-# Stock C64
-u64x /tmp/star_runner/star_runner.prg
-```
-
-### 4. Run in a browser via `u64x.wasm` (zero Commodore ROMs required)
-Copy `u64x.wasm`, `browser/index.html`, `browser/u64x_web.js`, and `star_runner.prg` (as `game.prg`) into a folder, serve it over HTTP (`python3 -m http.server 8080`), and open `http://localhost:8080`. See [docs/browser.md](docs/browser.md) for the full WebAssembly and itch.io guide.
+For a complete playable walkthrough (building a `.prg`, running across Stock C64 / Standard Ultimate / Ultimate X, and running in a browser via `u64x.wasm`), see [examples/star_runner/README.md](examples/star_runner/README.md).
 
 ## Documentation
 

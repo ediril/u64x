@@ -6,7 +6,7 @@ Every SDK project declares its hardware targets and deployment formats in `u64x.
 
 ```toml
 [project]
-name = "star_runner"
+name = "mygame"
 version = "0.1.0"
 entry = "src/main.blood"
 
@@ -51,6 +51,6 @@ Valid deployment formats:
 ## Validating a Manifest
 
 ```sh
-u64x_sdk check-manifest examples/star_runner/u64x.toml
+u64x_sdk check-manifest u64x.toml
 ```
-Invalid profile names, format names, or missing `[project] name` fail with `<path>:<line>: error: ...`.
+Invalid profile names, format names, or missing `[project] name` fail with `<path>:<line>: error: ...`. See [examples/star_runner/u64x.toml](../examples/star_runner/u64x.toml) for a working example.
