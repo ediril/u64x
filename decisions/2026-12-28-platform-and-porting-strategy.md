@@ -1,6 +1,6 @@
 # Platform, Language, and Porting Strategy
 
-- **Date:** 2026-12-28 (updated 2026-12-29: X mode deferred to focus on C64 + Ultimate first)
+- **Date:** 2026-12-28 (updated 2026-12-29: X mode implemented over UCI Target `$58`)
 - **Status:** Decided (revisable if a hard toolchain blocker surfaces)
 
 ## Decisions
@@ -23,8 +23,8 @@
    - License `u64x` under **GPL-3.0-or-later**, preserving upstream copyright and attribution notices from `TRX64` (`GPL-3.0-or-later`) and `VICE` (`GPL-2.0-or-later`).
    - Copyrighted Commodore ROM images (BASIC, KERNAL, CHARGEN, drive ROMs) and commercial media are **never** committed to this repository; they are loaded from user-supplied local paths at runtime and test time.
 
-5. **Current focus, naming, and deferred X mode (updated 2026-12-29).**
+5. **Modes, naming, and X-mode architecture (updated 2026-12-29).**
    - **Guiding principle:** *Preserve the constraints that inspire creativity. Remove the ones that merely cause inconvenience.*
    - **Repository and CLI:** `u64x`.
-   - **Current focus:** Deliver a working, faithful **C64 and C64 Ultimate** emulator first (cycle-accurate stock C64 core plus Ultimate hardware capabilities used by software: turbo up to 64 MHz, REU, runtime-programmable 16-color palette, Ultimate Audio, UCI).
-   - **X mode deferred:** Optional X-mode presentation enhancements (32 active colors, 4 programmable sprite palettes, 126-byte 3-color/7-color sprite modes with graceful fallback to 63-byte sprites so a single PRG runs identically on stock C64 Ultimate hardware) are set aside for now and moved to the deferred queue in `TODO.md`. Revisit only after C64 and C64 Ultimate emulation works end to end.
+   - **Modes:** Three cleanly layered profiles sharing one deterministic core: stock C64 (default), Standard C64 Ultimate (`--ultimate`), and opt-in **X mode** (`--x-mode`, implies `--ultimate`).
+   - **X-mode contract:** Exposed exclusively through **UCI Target `$58` (`'X'`)** so unmodified single-PRG games probe `$58` and receive `"80,NO SUCH TARGET"` on real C64 Ultimate hardware / Standard mode with zero register collisions. Provides 32 programmable active colors (16 standard + 16 extended with automatic nearest-color or developer-overridden `0..15` fallbacks), 4 programmable sprite palettes, and 126-byte enhanced sprite modes (`24×21` 3-color hires, `16×21` 7-color multicolor) bound by `(vic_bank, sprite_pointer)`. Timing, BA steals, raster multiplexing, X/Y expansion, priority, and `$D01E`/`$D01F` collisions remain driven exclusively by the standard 63-byte VIC-II pipeline so gameplay and state stay identical across Standard and X mode.

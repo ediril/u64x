@@ -1,0 +1,454 @@
+// u64x X mode: opt-in presentation-layer enhancements with mandatory graceful
+// fallback to Standard C64 Ultimate hardware (UCI Target $58 'X').
+//
+// Design invariants (decisions/2026-12-28-platform-and-porting-strategy.md):
+// 1. Standard mode remains faithful to C64 Ultimate hardware (host opt-in `--x-mode`).
+// 2. X mode is opt-in on the guest side too (UCI Target $58 -> $02 X_CMD_ENABLE).
+// 3. Every extended color (16..31) has a nearest-color or developer-overridden fallback (0..15).
+// 4. Every enhanced 126-byte sprite is bound to a standard (vic_bank, sprite_pointer) key
+//    while the standard 63-byte sprite stays in C64 RAM to drive collisions, timing, and fallback.
+// 5. Gameplay, timing, and VIC-II collision detection ($D01E/$D01F) stay 100% independent of X mode.
+// 6. Existing C64 and Ultimate software is completely unaffected.
+
+namespace u64x.xmode
+
+pub const TARGET_XMODE: u8 = 0x58u8 // 'X'
+
+// UCI Target $58 commands
+pub const X_CMD_IDENTIFY: u8 = 0x01u8
+pub const X_CMD_ENABLE: u8 = 0x02u8
+pub const X_CMD_GET_STATUS: u8 = 0x03u8
+pub const X_CMD_SET_EXT_COLOR: u8 = 0x10u8
+pub const X_CMD_SET_EXT_PALETTE: u8 = 0x11u8
+pub const X_CMD_GET_FALLBACK: u8 = 0x12u8
+pub const X_CMD_RESET: u8 = 0x13u8
+pub const X_CMD_SET_SPRITE_PALETTE: u8 = 0x20u8
+pub const X_CMD_BIND_SPRITE_INLINE: u8 = 0x30u8
+pub const X_CMD_BIND_SPRITE_REU: u8 = 0x31u8
+pub const X_CMD_UNBIND_SPRITE: u8 = 0x32u8
+pub const X_CMD_CLEAR_SPRITES: u8 = 0x33u8
+
+// Enhanced 126-byte sprite modes
+pub const SPR_MODE_NONE: u8 = 0u8
+pub const SPR_MODE_HIRES_3COLOR: u8 = 1u8     // 24x21, 2 bpp = 6 bytes/row * 21 = 126 bytes
+pub const SPR_MODE_MULTICOLOR_7COLOR: u8 = 2u8 // 16x21, 3 bpp = 6 bytes/row * 21 = 126 bytes
+
+pub const ENH_SPRITE_BYTES: u64 = 126u64
+pub const ENH_ROW_BYTES: u64 = 6u64
+pub const BINDING_TABLE_LEN: u64 = 1024u64 // 4 VIC banks * 256 sprite pointers
+pub const MAX_ENH_SLOTS: u64 = 256u64
+
+// Default extended colors 16..31 (rich secondary tones for X mode until customized)
+const DEFAULT_EXT_RGB: [u8; 48] = [
+    0x1Bu8, 0x1Bu8, 0x2Fu8, // 16 deep midnight
+    0xE0u8, 0xF8u8, 0xFFu8, // 17 ice white
+    0xD9u8, 0x38u8, 0x48u8, // 18 crimson
+    0x2Eu8, 0xB8u8, 0xB0u8, // 19 teal
+    0xC4u8, 0x4Du8, 0xE6u8, // 20 magenta
+    0x22u8, 0x8Bu8, 0x45u8, // 21 forest green
+    0x1Eu8, 0x4Eu8, 0xD8u8, // 22 royal blue
+    0xFFu8, 0xC8u8, 0x25u8, // 23 gold
+    0xF2u8, 0x7Du8, 0x24u8, // 24 bright orange
+    0x8Au8, 0x52u8, 0x20u8, // 25 warm brown
+    0xFFu8, 0x8Cu8, 0x9Au8, // 26 rose pink
+    0x2Cu8, 0x2Cu8, 0x34u8, // 27 charcoal
+    0x5Cu8, 0x64u8, 0x72u8, // 28 steel grey
+    0x5Eu8, 0xE6u8, 0x8Au8, // 29 mint green
+    0x4Eu8, 0xA8u8, 0xFFu8, // 30 sky blue
+    0xD4u8, 0xD8u8, 0xE2u8, // 31 silver
+]
+
+/// Presentation-only X-mode state owned by `VicII`.
+pub struct XModeState {
+    pub host_enabled: bool,          // true when launched with `--x-mode`
+    pub active: bool,                // true after guest opts in via X_CMD_ENABLE(1)
+    pub ext_palette_rgb: [u8; 48],   // colors 16..31 (R, G, B triplets)
+    pub ext_fallback: [u8; 16],      // fallback index (0..15) for each color 16..31
+    pub sprite_palettes: [u8; 28],   // 4 palettes * 7 color entries (0..31) for pixel values 1..7
+    pub binding_table: Vec<i16>,     // 1024 entries: (bank << 8) | ptr -> slot index or -1
+    pub slot_mode: Vec<u8>,          // per-slot mode (SPR_MODE_*)
+    pub slot_pal: Vec<u8>,           // per-slot palette id (0..3)
+    pub slot_pixels: Vec<u8>,        // flat N * 126 bytes of enhanced sprite data
+    pub bound_count: u16,
+}
+
+/// Disabled zero-allocation X-mode state (Stock C64 & Standard Ultimate default).
+pub fn XModeState.disabled() -> XModeState {
+    let sp = default_sprite_palettes()
+    XModeState {
+        host_enabled: false,
+        active: false,
+        ext_palette_rgb: DEFAULT_EXT_RGB,
+        ext_fallback: [0u8; 16],
+        sprite_palettes: sp,
+        binding_table: [],
+        slot_mode: [],
+        slot_pal: [],
+        slot_pixels: [],
+        bound_count: 0u16,
+    }
+}
+
+priv fn default_sprite_palettes() -> [u8; 28] {
+    let sp: [u8; 28] = [0u8; 28]
+    for p in 0..4u64 {
+        let base = p * 7u64
+        sp[base + 0u64] = 1u8  // white
+        sp[base + 1u64] = 2u8  // red
+        sp[base + 2u64] = 7u8  // yellow
+        sp[base + 3u64] = 5u8  // green
+        sp[base + 4u64] = 3u8  // cyan
+        sp[base + 5u64] = 6u8  // blue
+        sp[base + 6u64] = 4u8  // purple
+    }
+    sp
+}
+
+/// Nearest-color match in a 16-color RGB palette (Euclidean RGB² distance).
+pub fn nearest_color_16(base_pal: [u8; 48], r: u8, g: u8, b: u8) -> u8 {
+    let best_idx: u8 = 0u8
+    let best_dist: u32 = 0xFFFF_FFFFu32
+    for i in 0..16u64 {
+        let dr = r.to_i32() - base_pal[i * 3u64].to_i32()
+        let dg = g.to_i32() - base_pal[i * 3u64 + 1u64].to_i32()
+        let db = b.to_i32() - base_pal[i * 3u64 + 2u64].to_i32()
+        let d = (dr * dr + dg * dg + db * db).to_u32()
+        if d < best_dist {
+            best_dist = d
+            best_idx = i.to_u8()
+        }
+    }
+    best_idx
+}
+
+/// Recompute automatic fallback indices for colors 16..31 against `base_pal`.
+pub fn XModeState.recompute_fallbacks(mut x: XModeState, base_pal: [u8; 48]) {
+    for i in 0..16u64 {
+        let r = x.ext_palette_rgb[i * 3u64]
+        let g = x.ext_palette_rgb[i * 3u64 + 1u64]
+        let b = x.ext_palette_rgb[i * 3u64 + 2u64]
+        x.ext_fallback[i] = nearest_color_16(base_pal, r, g, b)
+    }
+}
+
+/// Enable or disable host-level X-mode availability (`--x-mode`).
+pub fn XModeState.configure_host(mut x: XModeState, enabled: bool, base_pal: [u8; 48]) {
+    x.host_enabled = enabled
+    x.active = false
+    if enabled {
+        if x.binding_table.len() != BINDING_TABLE_LEN {
+            x.binding_table = Vec.filled<i16>(BINDING_TABLE_LEN, -1i16)
+        } else {
+            for i in 0..BINDING_TABLE_LEN {
+                x.binding_table[i] = -1i16
+            }
+        }
+        x.slot_mode.clear()
+        x.slot_pal.clear()
+        x.slot_pixels.clear()
+        x.bound_count = 0u16
+        x.ext_palette_rgb = DEFAULT_EXT_RGB
+        x.sprite_palettes = default_sprite_palettes()
+        x.recompute_fallbacks(base_pal)
+    } else {
+        x.binding_table.clear()
+        x.slot_mode.clear()
+        x.slot_pal.clear()
+        x.slot_pixels.clear()
+        x.bound_count = 0u16
+    }
+}
+
+/// Reset guest X-mode state on C64 hardware reset or `X_CMD_RESET` (preserves `host_enabled`).
+pub fn XModeState.reset_guest(mut x: XModeState, base_pal: [u8; 48]) {
+    x.active = false
+    if !x.host_enabled {
+        return
+    }
+    x.ext_palette_rgb = DEFAULT_EXT_RGB
+    x.sprite_palettes = default_sprite_palettes()
+    x.recompute_fallbacks(base_pal)
+    x.clear_sprites()
+}
+
+/// Clear all enhanced sprite bindings.
+pub fn XModeState.clear_sprites(mut x: XModeState) {
+    for i in 0..x.binding_table.len() {
+        x.binding_table[i] = -1i16
+    }
+    x.slot_mode.clear()
+    x.slot_pal.clear()
+    x.slot_pixels.clear()
+    x.bound_count = 0u16
+}
+
+/// Bind a 126-byte enhanced sprite to `(bank, ptr)` (`bank: 0..3`, `mode: 1|2`, `pal_id: 0..3`).
+pub fn XModeState.bind_sprite(
+    mut x: XModeState,
+    bank: u8,
+    ptr: u8,
+    mode: u8,
+    pal_id: u8,
+    pixels: [u8],
+) -> bool {
+    if !x.host_enabled || bank >= 4u8 || (mode != SPR_MODE_HIRES_3COLOR && mode != SPR_MODE_MULTICOLOR_7COLOR)
+        || pal_id >= 4u8 || pixels.len() != ENH_SPRITE_BYTES
+    {
+        return false
+    }
+    let key = (bank.to_u64() << 8u64) | ptr.to_u64()
+    let existing = x.binding_table[key]
+    if existing >= 0i16 {
+        let slot = existing.to_u64()
+        x.slot_mode[slot] = mode
+        x.slot_pal[slot] = pal_id
+        let base = slot * ENH_SPRITE_BYTES
+        for i in 0..ENH_SPRITE_BYTES {
+            x.slot_pixels[base + i] = pixels[i]
+        }
+        return true
+    }
+    // Reuse a previously unbound slot if available before appending.
+    for s in 0..x.slot_mode.len() {
+        if x.slot_mode[s] == SPR_MODE_NONE {
+            x.slot_mode[s] = mode
+            x.slot_pal[s] = pal_id
+            let base = s * ENH_SPRITE_BYTES
+            for i in 0..ENH_SPRITE_BYTES {
+                x.slot_pixels[base + i] = pixels[i]
+            }
+            x.binding_table[key] = s.to_i16()
+            x.bound_count += 1u16
+            return true
+        }
+    }
+    let slot = x.slot_mode.len()
+    if slot >= MAX_ENH_SLOTS {
+        return false
+    }
+    x.slot_mode.push(mode)
+    x.slot_pal.push(pal_id)
+    for i in 0..ENH_SPRITE_BYTES {
+        x.slot_pixels.push(pixels[i])
+    }
+    x.binding_table[key] = slot.to_i16()
+    x.bound_count += 1u16
+    true
+}
+
+/// Unbind `(bank, ptr)` so that sprite pointer falls back to its standard 63-byte data.
+pub fn XModeState.unbind_sprite(mut x: XModeState, bank: u8, ptr: u8) -> bool {
+    if !x.host_enabled || bank >= 4u8 {
+        return false
+    }
+    let key = (bank.to_u64() << 8u64) | ptr.to_u64()
+    let existing = x.binding_table[key]
+    if existing >= 0i16 {
+        x.slot_mode[existing.to_u64()] = SPR_MODE_NONE
+        x.binding_table[key] = -1i16
+        if x.bound_count > 0u16 {
+            x.bound_count -= 1u16
+        }
+    }
+    true
+}
+
+/// O(1) lookup of bound enhanced sprite slot for `(vbank_idx, ptr)` (`-1` if unbound).
+@inline
+pub fn XModeState.lookup_slot(x: XModeState, vbank_idx: u8, ptr: u8) -> i16 {
+    if !x.active || x.binding_table.len() != BINDING_TABLE_LEN {
+        return -1i16
+    }
+    let key = ((vbank_idx & 0x03u8).to_u64() << 8u64) | ptr.to_u64()
+    x.binding_table[key]
+}
+
+/// Sample one enhanced sprite pixel at `(row: 0..20, px: 0..23)`.
+/// Returns `0xFF` for transparent, or a 5-bit palette index `0..31` for opaque pixels.
+@inline
+pub fn XModeState.sample_sprite_pixel(x: XModeState, slot: u64, row: u64, px: u64) -> u8 {
+    if row >= 21u64 || slot >= x.slot_mode.len() {
+        return 0xFFu8
+    }
+    let mode = x.slot_mode[slot]
+    let row_off = slot * ENH_SPRITE_BYTES + row * ENH_ROW_BYTES
+    let pval: u8 = 0u8
+    if mode == SPR_MODE_HIRES_3COLOR {
+        if px >= 24u64 {
+            return 0xFFu8
+        }
+        let b = x.slot_pixels[row_off + (px >> 2u64)]
+        let shift = (6u64 - ((px & 3u64) << 1u64)).to_u8()
+        pval = (b >> shift) & 0x03u8
+    } else if mode == SPR_MODE_MULTICOLOR_7COLOR {
+        if px >= 16u64 {
+            return 0xFFu8
+        }
+        // 16 pixels * 3 bits = 48 bits packed MSB-first across 6 bytes
+        let bit_pos = px * 3u64
+        let byte_idx = bit_pos >> 3u64
+        let bit_in_byte = bit_pos & 7u64
+        let b0 = x.slot_pixels[row_off + byte_idx].to_u16()
+        let b1 = if byte_idx + 1u64 < ENH_ROW_BYTES { x.slot_pixels[row_off + byte_idx + 1u64].to_u16() } else { 0u16 }
+        let pair = (b0 << 8u16) | b1
+        let shift = (13u64 - bit_in_byte).to_u16()
+        pval = ((pair >> shift) & 0x07u16).to_u8()
+    } else {
+        return 0xFFu8
+    }
+    if pval == 0u8 {
+        return 0xFFu8
+    }
+    let pal_base = x.slot_pal[slot].to_u64() * 7u64
+    x.sprite_palettes[pal_base + (pval - 1u8).to_u64()] & 0x1Fu8
+}
+
+/// Dispatch a UCI Target `$58` (`'X'`) command against `x`, `base_pal` (colors `0..15`), and `reu`.
+/// Returns `(reply_bytes, status_str)`.
+pub fn handle_uci_command(
+    mut x: XModeState,
+    base_pal: [u8; 48],
+    reu: u64x.reu.Reu,
+    cmd: [u8],
+) -> (Vec<u8>, str) {
+    let empty = Vec.new<u8>()
+    if cmd.len() < 2u64 {
+        return (empty, "81,INVALID PARAMS")
+    }
+    let op = cmd[1u64]
+    let len = cmd.len()
+
+    if op == X_CMD_IDENTIFY {
+        let out = Vec.new<u8>()
+        for b in std.bytes.of_str("U64X X-MODE V1.0") { out.push(b) }
+        return (out, "00,OK")
+    }
+    if op == X_CMD_ENABLE {
+        if len != 3u64 || (cmd[2u64] != 0u8 && cmd[2u64] != 1u8) {
+            return (empty, "81,INVALID PARAMS")
+        }
+        x.active = cmd[2u64] != 0u8
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_GET_STATUS {
+        if len != 2u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let out = Vec.with_capacity<u8>(4u64)
+        out.push(if x.active { 1u8 } else { 0u8 })
+        out.push(32u8)
+        out.push(4u8)
+        out.push(if x.bound_count > 255u16 { 255u8 } else { x.bound_count.to_u8() })
+        return (out, "00,OK")
+    }
+    if op == X_CMD_SET_EXT_COLOR {
+        if (len != 6u64 && len != 7u64) || cmd[2u64] < 16u8 || cmd[2u64] >= 32u8 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        if len == 7u64 && cmd[6u64] >= 16u8 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let idx = (cmd[2u64] - 16u8).to_u64()
+        let r = cmd[3u64]
+        let g = cmd[4u64]
+        let b = cmd[5u64]
+        x.ext_palette_rgb[idx * 3u64] = r
+        x.ext_palette_rgb[idx * 3u64 + 1u64] = g
+        x.ext_palette_rgb[idx * 3u64 + 2u64] = b
+        x.ext_fallback[idx] = if len == 7u64 {
+            cmd[6u64]
+        } else {
+            nearest_color_16(base_pal, r, g, b)
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_SET_EXT_PALETTE {
+        if len != 50u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        for i in 0..48u64 {
+            x.ext_palette_rgb[i] = cmd[2u64 + i]
+        }
+        x.recompute_fallbacks(base_pal)
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_GET_FALLBACK {
+        if len != 3u64 || cmd[2u64] >= 32u8 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let c = cmd[2u64]
+        let fb = if c < 16u8 { c } else { x.ext_fallback[(c - 16u8).to_u64()] }
+        let out = Vec.with_capacity<u8>(1u64)
+        out.push(fb)
+        return (out, "00,OK")
+    }
+    if op == X_CMD_RESET {
+        if len != 2u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        x.reset_guest(base_pal)
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_SET_SPRITE_PALETTE {
+        if len != 10u64 || cmd[2u64] >= 4u8 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        for i in 0..7u64 {
+            if cmd[3u64 + i] >= 32u8 {
+                return (empty, "81,INVALID PARAMS")
+            }
+        }
+        let base = cmd[2u64].to_u64() * 7u64
+        for i in 0..7u64 {
+            x.sprite_palettes[base + i] = cmd[3u64 + i]
+        }
+        return (empty, "00,OK")
+    }
+    if op == X_CMD_BIND_SPRITE_INLINE {
+        if len != 6u64 + ENH_SPRITE_BYTES {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let pix = Vec.with_capacity<u8>(ENH_SPRITE_BYTES)
+        for i in 0..ENH_SPRITE_BYTES {
+            pix.push(cmd[6u64 + i])
+        }
+        if x.bind_sprite(cmd[2u64], cmd[3u64], cmd[4u64], cmd[5u64], pix) {
+            return (empty, "00,OK")
+        }
+        return (empty, "81,INVALID PARAMS")
+    }
+    if op == X_CMD_BIND_SPRITE_REU {
+        if len != 10u64 || !reu.enabled {
+            return (empty, "81,INVALID PARAMS")
+        }
+        let reu_addr = cmd[6u64].to_u32()
+            | (cmd[7u64].to_u32() << 8u32)
+            | (cmd[8u64].to_u32() << 16u32)
+            | (cmd[9u64].to_u32() << 24u32)
+        let pix = Vec.with_capacity<u8>(ENH_SPRITE_BYTES)
+        for i in 0..ENH_SPRITE_BYTES {
+            pix.push(reu.read_ram_byte(reu_addr + i.to_u32()))
+        }
+        if x.bind_sprite(cmd[2u64], cmd[3u64], cmd[4u64], cmd[5u64], pix) {
+            return (empty, "00,OK")
+        }
+        return (empty, "81,INVALID PARAMS")
+    }
+    if op == X_CMD_UNBIND_SPRITE {
+        if len != 4u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        if x.unbind_sprite(cmd[2u64], cmd[3u64]) {
+            return (empty, "00,OK")
+        }
+        return (empty, "81,INVALID PARAMS")
+    }
+    if op == X_CMD_CLEAR_SPRITES {
+        if len != 2u64 {
+            return (empty, "81,INVALID PARAMS")
+        }
+        x.clear_sprites()
+        return (empty, "00,OK")
+    }
+    (empty, "21,UNKNOWN COMMAND")
+}

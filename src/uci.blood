@@ -727,6 +727,9 @@ pub fn dispatch_pending(
         } else {
             u.submit_reply(empty, std.bytes.of_str("21,UNKNOWN COMMAND"), false)
         }
+    } else if target == u64x.xmode.TARGET_XMODE && vic.xmode.host_enabled {
+        let (reply, status_str) = u64x.xmode.handle_uci_command(mut vic.xmode, vic.palette_rgb, reu, cmd)
+        u.submit_reply(reply, std.bytes.of_str(status_str), false)
     } else {
         u.submit_reply(empty, std.bytes.of_str("80,NO SUCH TARGET"), false)
     }

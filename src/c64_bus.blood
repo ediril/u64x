@@ -263,6 +263,16 @@ pub fn C64Bus.configure_ultimate_defaults(mut b: C64Bus) {
     b.configure_sampler(true)
 }
 
+/// Enable opt-in u64x X mode (implies C64 Ultimate defaults + UCI Target $58 'X').
+pub fn C64Bus.configure_xmode(mut b: C64Bus, enabled: bool) {
+    if enabled {
+        b.configure_ultimate_defaults()
+        b.vic.xmode.configure_host(true, b.vic.palette_rgb)
+    } else {
+        b.vic.xmode.configure_host(false, b.vic.palette_rgb)
+    }
+}
+
 /// Enable an REU of `size_kb` KiB (128, 256, 512, 1024, 2048, 4096, 8192, or 16384),
 /// or disable REU when `size_kb == 0`. Returns `false` for invalid sizes.
 pub fn C64Bus.configure_reu(mut b: C64Bus, size_kb: u32) -> bool {

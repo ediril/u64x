@@ -172,6 +172,11 @@ priv fn trigger_sprites(mut v: VicII, xpos: u16, candidate_bits: u8) {
             v.sbuf_expx_flops |= m
             v.sbuf_mc_flops |= m
             v.sprite_active_bits |= m
+            if v.xmode.active && v.x_spr_slot[s] >= 0i16 {
+                v.x_spr_px[s] = 0u8
+                v.x_spr_expx_flops |= m
+                v.x_spr_active_bits |= m
+            }
         }
     }
 }
@@ -179,65 +184,98 @@ priv fn trigger_sprites(mut v: VicII, xpos: u16, candidate_bits: u8) {
 @overflow(wrap)
 @inline
 priv fn draw_sprites(mut v: VicII, i: u64) {
-    if v.sprite_active_bits == 0u8 {
+    if v.sprite_active_bits == 0u8 && v.x_spr_active_bits == 0u8 {
         return
     }
 
-    let active_sprite: i32 = -1i32
+    let x_active = v.xmode.active
     let collision_mask: u8 = 0u8
+    let vis_sprite: i32 = -1i32
+    let vis_token: u8 = 0u8
+
     for rev in 0..8u64 {
         let s: u64 = 7u64 - rev
         let m: u8 = 1u8 << s.to_u8()
-        if (v.sprite_active_bits & m) == 0u8 {
-            continue
-        }
-        if v.sbuf_reg[s] != 0u32 || v.sbuf_pixel_reg[s] != 0u8 {
-            if (v.sprite_halt_bits & m) == 0u8 {
-                if (v.sbuf_expx_flops & m) != 0u8 {
-                    if (v.sprite_mc_bits & m) != 0u8 {
-                        if (v.sbuf_mc_flops & m) != 0u8 {
-                            v.sbuf_pixel_reg[s] = ((v.sbuf_reg[s] >> 22u32) & 0x03u32).to_u8()
+        if (v.sprite_active_bits & m) != 0u8 {
+            if v.sbuf_reg[s] != 0u32 || v.sbuf_pixel_reg[s] != 0u8 {
+                if (v.sprite_halt_bits & m) == 0u8 {
+                    if (v.sbuf_expx_flops & m) != 0u8 {
+                        if (v.sprite_mc_bits & m) != 0u8 {
+                            if (v.sbuf_mc_flops & m) != 0u8 {
+                                v.sbuf_pixel_reg[s] = ((v.sbuf_reg[s] >> 22u32) & 0x03u32).to_u8()
+                            }
+                            v.sbuf_mc_flops ^= m
+                        } else {
+                            v.sbuf_pixel_reg[s] = (((v.sbuf_reg[s] >> 23u32) & 0x01u32) << 1u32).to_u8()
                         }
-                        v.sbuf_mc_flops ^= m
-                    } else {
-                        v.sbuf_pixel_reg[s] = (((v.sbuf_reg[s] >> 23u32) & 0x01u32) << 1u32).to_u8()
+                        v.sbuf_reg[s] = v.sbuf_reg[s] << 1u32
                     }
-                    v.sbuf_reg[s] = v.sbuf_reg[s] << 1u32
+                    if (v.sprite_expx_bits & m) != 0u8 {
+                        v.sbuf_expx_flops ^= m
+                    } else {
+                        v.sbuf_expx_flops |= m
+                    }
                 }
-                if (v.sprite_expx_bits & m) != 0u8 {
-                    v.sbuf_expx_flops ^= m
-                } else {
-                    v.sbuf_expx_flops |= m
+                if v.sbuf_pixel_reg[s] != 0u8 {
+                    collision_mask |= m
+                    if !x_active || v.x_spr_slot[s] < 0i16 {
+                        let spx = v.sbuf_pixel_reg[s]
+                        vis_sprite = s.to_i32()
+                        vis_token = if spx == 1u8 {
+                            COL_D025
+                        } else if spx == 2u8 {
+                            COL_D027 + s.to_u8()
+                        } else {
+                            COL_D026
+                        }
+                    }
+                }
+            } else {
+                v.sprite_active_bits &= ~m
+            }
+        }
+
+        // Presentation-only enhanced 126-byte sprite shift (never alters collision_mask!)
+        if x_active && (v.x_spr_active_bits & m) != 0u8 {
+            let slot = v.x_spr_slot[s]
+            if slot < 0i16 || v.x_spr_px[s] >= 24u8 {
+                v.x_spr_active_bits &= ~m
+            } else {
+                let col = v.xmode.sample_sprite_pixel(slot.to_u64(), v.x_spr_row[s].to_u64(), v.x_spr_px[s].to_u64())
+                if col != 0xFFu8 {
+                    vis_sprite = s.to_i32()
+                    vis_token = 0x80u8 | (col & 0x1Fu8)
+                }
+                if (v.sprite_halt_bits & m) == 0u8 {
+                    if (v.x_spr_expx_flops & m) != 0u8 {
+                        v.x_spr_px[s] += 1u8
+                        if v.x_spr_px[s] >= 24u8 {
+                            v.x_spr_active_bits &= ~m
+                        }
+                    }
+                    if (v.sprite_expx_bits & m) != 0u8 {
+                        v.x_spr_expx_flops ^= m
+                    } else {
+                        v.x_spr_expx_flops |= m
+                    }
                 }
             }
-            if v.sbuf_pixel_reg[s] != 0u8 {
-                active_sprite = s.to_i32()
-                collision_mask |= m
-            }
-        } else {
-            v.sprite_active_bits &= ~m
         }
     }
 
-    if collision_mask != 0u8 {
-        let pixel_pri = v.pri_buffer[i]
-        let asx = active_sprite.to_u64()
-        let spri = v.sprite_pri_bits & (1u8 << asx.to_u8())
+    let pixel_pri = v.pri_buffer[i]
+    if vis_sprite >= 0i32 {
+        let vsx = vis_sprite.to_u64()
+        let spri = v.sprite_pri_bits & (1u8 << vsx.to_u8())
         if !(pixel_pri != 0u8 && spri != 0u8) {
-            let spx = v.sbuf_pixel_reg[asx]
-            if spx == 1u8 {
-                v.render_buffer[i] = COL_D025
-            } else if spx == 2u8 {
-                v.render_buffer[i] = COL_D027 + asx.to_u8()
-            } else if spx == 3u8 {
-                v.render_buffer[i] = COL_D026
-            }
-        }
-        if pixel_pri != 0u8 {
-            v.sprite_background_collisions |= collision_mask
+            v.render_buffer[i] = vis_token
         }
     }
 
+    // Standard 63-byte collisions always stay authoritative (Rule 5: gameplay independent of X visuals)
+    if collision_mask != 0u8 && pixel_pri != 0u8 {
+        v.sprite_background_collisions |= collision_mask
+    }
     if (collision_mask & (collision_mask - 1u8)) != 0u8 {
         v.sprite_sprite_collisions |= collision_mask
     }
@@ -268,6 +306,7 @@ priv fn draw_sprites8(mut v: VicII, cycle_flags: u32) {
     draw_sprites(mut v, 1u64)
     // pixel 2
     v.sprite_active_bits &= ~dma_cycle_2
+    v.x_spr_active_bits &= ~dma_cycle_2
     trigger_sprites(mut v, xpos + 2u16, candidate_bits)
     draw_sprites(mut v, 2u64)
     // pixel 3
@@ -281,6 +320,10 @@ priv fn draw_sprites8(mut v: VicII, cycle_flags: u32) {
     if cycle_is_sprite_dma1_dma2(cycle_flags) {
         let s = cycle_get_sprite_num(cycle_flags)
         v.sbuf_reg[s] = v.sprite[s].data
+        if v.xmode.active {
+            v.x_spr_slot[s] = v.xmode.lookup_slot(v.x_vbank_idx, v.sprite[s].pointer)
+            v.x_spr_row[s] = v.sprite[s].mcbase / 3u8
+        }
     }
     trigger_sprites(mut v, xpos + 4u16, candidate_bits)
     draw_sprites(mut v, 4u64)
@@ -347,6 +390,9 @@ priv fn draw_border8(mut v: VicII) {
 
 @inline
 priv fn resolve_color_token(v: VicII, token: u64, px: u64) -> u8 {
+    if (token & 0x80u64) != 0u64 {
+        return (token & 0x1Fu64).to_u8()
+    }
     if v.subcycle_mask != 0u16 && token >= 0x20u64 && token <= 0x2Eu64 {
         let r = token - 0x20u64
         if (v.subcycle_mask & (1u16 << r.to_u16())) != 0u16 {

@@ -441,6 +441,15 @@ pub struct VicII {
     // Initialized to Colodore; survives C64 reset until explicitly changed or reset.
     pub palette_rgb: [u8; 48],
 
+    // Optional presentation-only X mode (32 colors, 4 sprite palettes, 126-byte sprites)
+    pub xmode: u64x.xmode.XModeState,
+    priv x_vbank_idx: u8,
+    priv x_spr_slot: [i16; 8],
+    priv x_spr_row: [u8; 8],
+    priv x_spr_px: [u8; 8],
+    priv x_spr_active_bits: u8,
+    priv x_spr_expx_flops: u8,
+
     // C64 Ultimate turbo registers & sub-cycle color state (TRX64 vic.rs / T29)
     pub u64_turbo_enabled: bool,
     pub u64_regs_en: u8,
@@ -546,6 +555,13 @@ pub fn VicII.new_with_model(model: VideoModel) -> VicII {
         dbuf_offset: 0u64,
         dbuf_line: 0u64,
         palette_rgb: COLODORE_RGB,
+        xmode: u64x.xmode.XModeState.disabled(),
+        x_vbank_idx: 0u8,
+        x_spr_slot: [-1i16; 8],
+        x_spr_row: [0u8; 8],
+        x_spr_px: [0u8; 8],
+        x_spr_active_bits: 0u8,
+        x_spr_expx_flops: 0u8,
         u64_turbo_enabled: false,
         u64_regs_en: 0u8,
         u64_speed_prefer: 0x80u8,
@@ -615,6 +631,15 @@ pub fn VicII.reset(mut v: VicII) {
     v.cbuf_reg = 0u8
     v.vbuf_reg = 0u8
     v.dmli = 0u64
+    v.xmode.reset_guest(v.palette_rgb)
+    v.x_vbank_idx = 0u8
+    for i in 0..8u64 {
+        v.x_spr_slot[i] = -1i16
+        v.x_spr_row[i] = 0u8
+        v.x_spr_px[i] = 0u8
+    }
+    v.x_spr_active_bits = 0u8
+    v.x_spr_expx_flops = 0u8
     v.turbo_div = 1u32
     v.turbo_phase = 0u32
     v.subcycle_mask = 0u16
@@ -993,6 +1018,7 @@ pub fn VicII.tick_with_romh(
     vbank: u16,
 ) -> bool {
     let ba_low = false
+    v.x_vbank_idx = ((vbank >> 14u16) & 0x03u16).to_u8()
 
     // End of Phi2: sprite data fetches for previous cycle's flags
     v.fetch_sprites_phi2(v.cycle_flags, ram, char_rom, romh, romh_off, ultimax_romh, vbank)
@@ -1558,13 +1584,35 @@ pub fn parse_vpl(text: str) -> Option<[u8; 48]> {
 /// `out` must have length >= `PAL_RGBA_LEN` (417,792 bytes). Zero heap allocation.
 pub fn VicII.render_rgba(v: VicII, mut out: [u8]) {
     let dst: u64 = 0u64
+    if !v.xmode.active {
+        for y in 0..PAL_CROP_H {
+            let row_base = (PAL_CROP_Y0 + y) * FB_W + PAL_CROP_X0
+            for x in 0..PAL_CROP_W {
+                let ci = (v.displayed[row_base + x] & 0x0Fu8).to_u64() * 3u64
+                out[dst] = v.palette_rgb[ci]
+                out[dst + 1u64] = v.palette_rgb[ci + 1u64]
+                out[dst + 2u64] = v.palette_rgb[ci + 2u64]
+                out[dst + 3u64] = 0xFFu8
+                dst += 4u64
+            }
+        }
+        return
+    }
     for y in 0..PAL_CROP_H {
         let row_base = (PAL_CROP_Y0 + y) * FB_W + PAL_CROP_X0
         for x in 0..PAL_CROP_W {
-            let ci = (v.displayed[row_base + x] & 0x0Fu8).to_u64() * 3u64
-            out[dst] = v.palette_rgb[ci]
-            out[dst + 1u64] = v.palette_rgb[ci + 1u64]
-            out[dst + 2u64] = v.palette_rgb[ci + 2u64]
+            let c5 = (v.displayed[row_base + x] & 0x1Fu8).to_u64()
+            if c5 < 16u64 {
+                let ci = c5 * 3u64
+                out[dst] = v.palette_rgb[ci]
+                out[dst + 1u64] = v.palette_rgb[ci + 1u64]
+                out[dst + 2u64] = v.palette_rgb[ci + 2u64]
+            } else {
+                let ci = (c5 - 16u64) * 3u64
+                out[dst] = v.xmode.ext_palette_rgb[ci]
+                out[dst + 1u64] = v.xmode.ext_palette_rgb[ci + 1u64]
+                out[dst + 2u64] = v.xmode.ext_palette_rgb[ci + 2u64]
+            }
             out[dst + 3u64] = 0xFFu8
             dst += 4u64
         }

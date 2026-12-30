@@ -12,7 +12,7 @@ A cycle-accurate Commodore 64 and C64 Ultimate emulator in [Blood](https://githu
 
 ## Status & Feature Support
 
-Core Commodore 64 and C64 Ultimate emulation (Milestones 0–5) is implemented and tested.
+Core Commodore 64, C64 Ultimate, and opt-in X mode (Milestones 0–6) are implemented and tested.
 
 - **Core Commodore 64**
   - [x] Cycle-accurate MOS 6510 CPU (all 256 documented & illegal opcodes, BCD, `JAM`)
@@ -36,8 +36,12 @@ Core Commodore 64 and C64 Ultimate emulation (Milestones 0–5) is implemented a
   - [x] Cycle-stealing 17xx/Ultimate REU (`$DF00–$DF0A`, 128 KB–16 MB, `$FF00` trigger, IRQ)
   - [x] Ultimate Command Interface (`$DF1C`/`$DE1C`, DOS filesystem & REU loader via `--uci-dir`, Control target)
   - [x] Dual SID stereo (`$D420` / configurable) & Ultimate Audio 8-voice DMA PCM sampler (`$DF20–$DFFF`)
+- **u64x X Mode (`--x-mode`, opt-in with graceful fallback)**
+  - [x] UCI Target `$58` (`'X'`) protocol (cleanly returns `80,NO SUCH TARGET` in Standard mode / real C64 Ultimate)
+  - [x] 32 programmable active RGB colors (16 standard + 16 extended with auto nearest-color and developer-overridable fallbacks)
+  - [x] 4 programmable sprite palettes (mapping pixel values `1..7` to any of the 32 colors)
+  - [x] 126-byte enhanced sprite modes (`24×21` 3-color hires and `16×21` 7-color multicolor) bound to standard VIC sprite pointers (retaining 8 hardware sprites, raster multiplexing, X/Y expansion, priority, and standard 63-byte collision detection)
 - **Planned / Future**
-  - [ ] X mode (optional 32-color / enhanced-sprite extensions with stock C64 Ultimate fallback)
   - [ ] WebAssembly browser build
   - [ ] MCP server / JSON-RPC agent development interface
   - [ ] NTSC VIC-II timing model
@@ -56,6 +60,9 @@ blood build --release -o u64x
 
 # Enable C64 Ultimate hardware extensions (64 MHz turbo regs, 16 MB REU, UCI, Dual SID $D420, Ultimate Audio)
 ./u64x --ultimate --rom-dir /path/to/c64/roms [program.prg | cart.crt | disk.d64]
+
+# Enable opt-in u64x X mode (implies --ultimate; adds UCI Target $58 32-color & 126-byte enhanced sprites)
+./u64x --x-mode --rom-dir /path/to/c64/roms [program.prg]
 
 # Granular Ultimate overrides (or custom .vpl palette)
 ./u64x --reu 512 --sid2 D420 --turbo 16 --palette custom.vpl [program.prg]
